@@ -1,0 +1,200 @@
+Internal ctest changing into directory: /build/r6-qualification-asan-20261009
+Test project /build/r6-qualification-asan-20261009
+      Start  1: largefile_onaccess_threadpool
+ 1/32 Test  #1: largefile_onaccess_threadpool ................   Passed    0.09 sec
+      Start  2: largefile_onaccess_config_admission
+ 2/32 Test  #2: largefile_onaccess_config_admission ..........   Passed    0.27 sec
+      Start  3: largefile_clamd_threadpool
+ 3/32 Test  #3: largefile_clamd_threadpool ...................   Passed    0.09 sec
+      Start  4: largefile_clamd_writen
+ 4/32 Test  #4: largefile_clamd_writen .......................   Passed    0.09 sec
+      Start  5: largefile_milter_connpool
+ 5/32 Test  #5: largefile_milter_connpool ....................   Passed    0.06 sec
+      Start  6: largefile_milter_skipauth
+ 6/32 Test  #6: largefile_milter_skipauth ....................   Passed    0.09 sec
+      Start  7: libclamav
+ 7/32 Test  #7: libclamav ....................................   Passed  139.98 sec
+      Start  8: largefile_poc_fail_closed
+ 8/32 Test  #8: largefile_poc_fail_closed ....................   Passed    0.34 sec
+      Start  9: largefile_source_guards
+ 9/32 Test  #9: largefile_source_guards ......................   Passed   29.14 sec
+      Start 10: largefile_runtime_evidence_check
+10/32 Test #10: largefile_runtime_evidence_check .............***Failed    0.66 sec
+copied release scanner is not executable
+
+      Start 11: largefile_service_evidence_check
+11/32 Test #11: largefile_service_evidence_check .............***Failed    1.72 sec
+test_actual_size_must_match_oracle (__main__.InputPolicyTests.test_actual_size_must_match_oracle) ... ok
+test_allocation_missing_invalid_or_short_fails_before_hole_query (__main__.InputPolicyTests.test_allocation_missing_invalid_or_short_fails_before_hole_query) ... ok
+test_before_after_provenance_tampering (__main__.InputPolicyTests.test_before_after_provenance_tampering) ... ok
+test_clamdscan_mode_combinations_are_report_bindings (__main__.InputPolicyTests.test_clamdscan_mode_combinations_are_report_bindings) ... ok
+test_fuzzy_image_report_uses_whole_object_not_fabricated_offset (__main__.InputPolicyTests.test_fuzzy_image_report_uses_whole_object_not_fabricated_offset) ... ok
+test_hash_mismatch (__main__.InputPolicyTests.test_hash_mismatch) ... ok
+test_input_preflight_rejects_unknown_file_type_before_inputs (__main__.InputPolicyTests.test_input_preflight_rejects_unknown_file_type_before_inputs) ... ok
+test_interior_hole_rejected_even_with_sufficient_blocks (__main__.InputPolicyTests.test_interior_hole_rejected_even_with_sufficient_blocks) ... ok
+test_invalid_role_rejected (__main__.InputPolicyTests.test_invalid_role_rejected) ... ok
+test_legacy_edge_workloads_are_not_report_bindings (__main__.InputPolicyTests.test_legacy_edge_workloads_are_not_report_bindings) ... ok
+test_legacy_verifier_rejects_status_that_disagrees_with_oracle (__main__.InputPolicyTests.test_legacy_verifier_rejects_status_that_disagrees_with_oracle) ... ok
+test_malformed_tsv_quoting_is_rejected (__main__.InputPolicyTests.test_malformed_tsv_quoting_is_rejected) ... ok
+test_matching_but_forged_provenance_rechecked_against_input (__main__.InputPolicyTests.test_matching_but_forged_provenance_rechecked_against_input) ... ok
+test_matching_provenance_and_missing_phases (__main__.InputPolicyTests.test_matching_provenance_and_missing_phases) ... ok
+test_materialized_must_be_nonempty (__main__.InputPolicyTests.test_materialized_must_be_nonempty) ... ok
+test_missing_hole_api_fails_closed (__main__.InputPolicyTests.test_missing_hole_api_fails_closed) ... ok
+test_nonregular_descriptor_rejected_before_hashing (__main__.InputPolicyTests.test_nonregular_descriptor_rejected_before_hashing) ... ok
+test_oracle_rejects_file_type_not_emitted_by_candidate (__main__.InputPolicyTests.test_oracle_rejects_file_type_not_emitted_by_candidate) ... ok
+test_oracle_requires_exact_edge (__main__.InputPolicyTests.test_oracle_requires_exact_edge) ... ok
+test_path_replaced_after_open_rejected (__main__.InputPolicyTests.test_path_replaced_after_open_rejected) ... ok
+test_provenance_duplicate_json_keys_are_rejected (__main__.InputPolicyTests.test_provenance_duplicate_json_keys_are_rejected) ... ok
+test_provenance_schema (__main__.InputPolicyTests.test_provenance_schema) ... ok
+test_real_sparse_materialized_file_rejected_before_hashing (__main__.InputPolicyTests.test_real_sparse_materialized_file_rejected_before_hashing) ... ok
+test_real_written_materialized_file (__main__.InputPolicyTests.test_real_written_materialized_file) ... ok
+test_same_descriptor_mutation_rejected (__main__.InputPolicyTests.test_same_descriptor_mutation_rejected) ... ok
+test_symlinked_service_evidence_path_is_rejected (__main__.InputPolicyTests.test_symlinked_service_evidence_path_is_rejected) ... ok
+test_tsv_empty_field_is_rejected_at_ingress (__main__.InputPolicyTests.test_tsv_empty_field_is_rejected_at_ingress) ... ok
+test_tsv_row_width_is_rejected_at_ingress (__main__.InputPolicyTests.test_tsv_row_width_is_rejected_at_ingress) ... ok
+test_unmodified_cli_rejects_tiny_edge_before_scanning (__main__.InputPolicyTests.test_unmodified_cli_rejects_tiny_edge_before_scanning) ... ok
+test_unmodified_evidence_cli_rejects_tiny_edge (__main__.InputPolicyTests.test_unmodified_evidence_cli_rejects_tiny_edge) ... ok
+test_unsupported_hole_query_fails_closed (__main__.InputPolicyTests.test_unsupported_hole_query_fails_closed) ... ok
+test_valid_exact_edge_with_test_local_filesystem_metadata (__main__.InputPolicyTests.test_valid_exact_edge_with_test_local_filesystem_metadata)
+Exercise real binding/hash logic while mocking only giant-file metadata. ... ok
+
+----------------------------------------------------------------------
+Ran 32 tests in 0.247s
+
+OK
+test_clean_log_requires_an_explicit_ok_outcome (__main__.ResultChecks.test_clean_log_requires_an_explicit_ok_outcome) ... ok
+test_complete_result_cannot_have_skipped_operations (__main__.ResultChecks.test_complete_result_cannot_have_skipped_operations) ... ok
+test_debug_offset_belongs_to_exact_signature_and_number (__main__.ResultChecks.test_debug_offset_belongs_to_exact_signature_and_number) ... ok
+test_detection_precedence_keeps_earlier_skipped_operations (__main__.ResultChecks.test_detection_precedence_keeps_earlier_skipped_operations) ... ok
+test_detection_report_requires_actual_nonclean_verdict (__main__.ResultChecks.test_detection_report_requires_actual_nonclean_verdict) ... ok
+test_direct_report_protocol_binds_logical_budget (__main__.ResultChecks.test_direct_report_protocol_binds_logical_budget) ... ok
+test_exact_signature_field_formats (__main__.ResultChecks.test_exact_signature_field_formats) ... ok
+test_explicit_unofficial_suffix_cannot_be_duplicated (__main__.ResultChecks.test_explicit_unofficial_suffix_cannot_be_duplicated) ... ok
+test_limit_log_requires_an_explicit_size_limit_outcome (__main__.ResultChecks.test_limit_log_requires_an_explicit_size_limit_outcome) ... ok
+test_oracle_cannot_repeat_a_contradiction_to_make_it_valid (__main__.ResultChecks.test_oracle_cannot_repeat_a_contradiction_to_make_it_valid) ... ok
+test_signature_regex_characters_are_literal (__main__.ResultChecks.test_signature_regex_characters_are_literal) ... ok
+test_signature_substrings_and_unrelated_lines_do_not_count (__main__.ResultChecks.test_signature_substrings_and_unrelated_lines_do_not_count) ... ok
+test_typed_report_log_allows_empty_no_summary_log (__main__.ResultChecks.test_typed_report_log_allows_empty_no_summary_log) ... ok
+test_typed_report_log_allows_signature_before_found (__main__.ResultChecks.test_typed_report_log_allows_signature_before_found) ... ok
+test_typed_report_log_can_use_bare_found_after_report_binding (__main__.ResultChecks.test_typed_report_log_can_use_bare_found_after_report_binding) ... ok
+test_typed_report_log_does_not_replace_exact_report_binding (__main__.ResultChecks.test_typed_report_log_does_not_replace_exact_report_binding) ... ok
+test_typed_report_log_rejects_contradictory_outcome_lines (__main__.ResultChecks.test_typed_report_log_rejects_contradictory_outcome_lines) ... ok
+test_typed_report_log_rejects_unrelated_found_text (__main__.ResultChecks.test_typed_report_log_rejects_unrelated_found_text) ... ok
+test_typed_report_log_requires_clean_outcome_line (__main__.ResultChecks.test_typed_report_log_requires_clean_outcome_line) ... ok
+test_valid_outcomes_remain_accepted (__main__.ResultChecks.test_valid_outcomes_remain_accepted) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.010s
+
+OK
+test_bad_report_still_gets_health_check_and_cleanup (__main__.OversizeTests.test_bad_report_still_gets_health_check_and_cleanup) ... ok
+test_both_alert_modes_bind_to_their_expected_completion (__main__.OversizeTests.test_both_alert_modes_bind_to_their_expected_completion) ... ok
+test_both_size_rejection_contracts (__main__.OversizeTests.test_both_size_rejection_contracts) ... ok
+test_cleanup_after_protocol_failure (__main__.OversizeTests.test_cleanup_after_protocol_failure) ... ok
+test_cli_combine_rejects_duplicate_json_keys (__main__.OversizeTests.test_cli_combine_rejects_duplicate_json_keys) ... ok
+test_cli_combines_alert_on_and_off_evidence (__main__.OversizeTests.test_cli_combines_alert_on_and_off_evidence) ... ok
+test_cli_has_no_fixture_size_override (__main__.OversizeTests.test_cli_has_no_fixture_size_override) ... ALERT_MODE must be 'off' or 'on'
+ok
+test_cli_publishes_validated_json (__main__.OversizeTests.test_cli_publishes_validated_json) ... ok
+test_fixed_production_boundary (__main__.OversizeTests.test_fixed_production_boundary) ... ok
+test_incomplete_cannot_carry_alert (__main__.OversizeTests.test_incomplete_cannot_carry_alert) ... ok
+test_invalid_timeout (__main__.OversizeTests.test_invalid_timeout) ... ok
+test_probe_binds_alert_mode (__main__.OversizeTests.test_probe_binds_alert_mode) ... ok
+test_probe_passes_real_exact_size_descriptor_and_removes_fixture (__main__.OversizeTests.test_probe_passes_real_exact_size_descriptor_and_removes_fixture) ... ok
+test_reject_bad_report_fields (__main__.OversizeTests.test_reject_bad_report_fields) ... ok
+test_reject_evidence_without_health_cleanup_or_separate_purpose (__main__.OversizeTests.test_reject_evidence_without_health_cleanup_or_separate_purpose) ... ok
+test_reject_materialized_or_unmeasured_allocation (__main__.OversizeTests.test_reject_materialized_or_unmeasured_allocation) ... ok
+test_reject_missing_admission_counters (__main__.OversizeTests.test_reject_missing_admission_counters) ... ok
+test_reject_missing_or_altered_fixture_metadata (__main__.OversizeTests.test_reject_missing_or_altered_fixture_metadata) ... ok
+test_reject_numeric_strings_bools_and_negatives (__main__.OversizeTests.test_reject_numeric_strings_bools_and_negatives) ... ok
+test_reject_other_limits_errors_and_generic_found (__main__.OversizeTests.test_reject_other_limits_errors_and_generic_found) ... ok
+test_saved_evidence_does_not_need_retained_fixture (__main__.OversizeTests.test_saved_evidence_does_not_need_retained_fixture) ... ok
+test_shared_wire_frame_decoder_with_fragmented_response (__main__.OversizeTests.test_shared_wire_frame_decoder_with_fragmented_response) ... ok
+test_status_constant_matches_public_header (__main__.OversizeTests.test_status_constant_matches_public_header) ... ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 0.021s
+
+OK
+service qualification executable is missing: /tmp/clamav-largefile-service-evidence.SLwCuF/build/clamscan/clamscan
+
+      Start 12: largefile_acceptance_case_schema
+12/32 Test #12: largefile_acceptance_case_schema .............   Passed    0.20 sec
+      Start 13: largefile_binary_literal_oracle
+13/32 Test #13: largefile_binary_literal_oracle ..............   Passed    0.12 sec
+      Start 14: largefile_acceptance_case_resources
+14/32 Test #14: largefile_acceptance_case_resources ..........   Passed    0.08 sec
+      Start 15: largefile_acceptance_resource_capture
+15/32 Test #15: largefile_acceptance_resource_capture ........   Passed    0.71 sec
+      Start 16: largefile_acceptance_case_producer
+16/32 Test #16: largefile_acceptance_case_producer ...........   Passed    0.17 sec
+      Start 17: largefile_runtime_acceptance_case_producer
+17/32 Test #17: largefile_runtime_acceptance_case_producer ...   Passed    0.22 sec
+      Start 18: largefile_development_acceptance_capture
+18/32 Test #18: largefile_development_acceptance_capture .....***Failed    0.11 sec
+test_capture_writes_real_bound_records_and_retained_artifacts (__main__.DevelopmentAcceptanceCaptureTests.test_capture_writes_real_bound_records_and_retained_artifacts) ... ERROR
+test_cvd_certificate_directory_defaults_and_fails_early (__main__.DevelopmentAcceptanceCaptureTests.test_cvd_certificate_directory_defaults_and_fails_early) ... ok
+
+======================================================================
+ERROR: test_capture_writes_real_bound_records_and_retained_artifacts (__main__.DevelopmentAcceptanceCaptureTests.test_capture_writes_real_bound_records_and_retained_artifacts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/source/tools/largefile_development_acceptance_capture_test.py", line 85, in test_capture_writes_real_bound_records_and_retained_artifacts
+    count = capture.capture(
+            ^^^^^^^^^^^^^^^^
+  File "/source/tools/largefile_development_acceptance_capture.py", line 322, in capture
+    fail(f"clamscan is not executable: {scanner}")
+  File "/source/tools/largefile_development_acceptance_capture.py", line 40, in fail
+    raise ValueError(message)
+ValueError: clamscan is not executable: /tmp/largefile-r04-capture-xlgof2qs/fake-clamscan
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.002s
+
+FAILED (errors=1)
+
+      Start 19: largefile_clamscan_admission
+19/32 Test #19: largefile_clamscan_admission .................   Passed    0.27 sec
+      Start 20: largefile_clamd_report_protocol
+20/32 Test #20: largefile_clamd_report_protocol ..............   Passed    0.14 sec
+      Start 21: largefile_zip_late_member
+21/32 Test #21: largefile_zip_late_member ....................   Passed    0.35 sec
+      Start 22: largefile_clamonacc_stream_deadline
+22/32 Test #22: largefile_clamonacc_stream_deadline ..........***Failed    0.12 sec
+/source/tools/largefile_clamonacc_stream_deadline_regression.sh: 176: /tmp/clamav-clamonacc-stream.a3eYEa/test: Permission denied
+
+      Start 23: largefile_procfs_tree_rss
+23/32 Test #23: largefile_procfs_tree_rss ....................   Passed    0.06 sec
+      Start 24: largefile_procfs_tree_metrics
+24/32 Test #24: largefile_procfs_tree_metrics ................   Passed   10.06 sec
+      Start 25: largefile_procfs_tree_oom
+25/32 Test #25: largefile_procfs_tree_oom ....................   Passed    0.20 sec
+      Start 26: clamav_milter_quota
+26/32 Test #26: clamav_milter_quota ..........................   Passed    0.02 sec
+      Start 27: clamav_milter_protocol
+27/32 Test #27: clamav_milter_protocol .......................   Passed    5.56 sec
+      Start 28: libclamav_rust
+28/32 Test #28: libclamav_rust ...............................   Passed  260.74 sec
+      Start 29: clamscan
+29/32 Test #29: clamscan .....................................   Passed   40.02 sec
+      Start 30: clamd
+30/32 Test #30: clamd ........................................   Passed   42.52 sec
+      Start 31: freshclam
+31/32 Test #31: freshclam ....................................   Passed    4.50 sec
+      Start 32: sigtool
+32/32 Test #32: sigtool ......................................   Passed    2.81 sec
+
+88% tests passed, 4 tests failed out of 32
+
+Label Time Summary:
+largefile           =  50.54 sec*proc (24 tests)
+release-controls    =  50.54 sec*proc (24 tests)
+
+Total Test time (real) = 541.53 sec
+
+The following tests FAILED:
+	 10 - largefile_runtime_evidence_check (Failed)
+	 11 - largefile_service_evidence_check (Failed)
+	 18 - largefile_development_acceptance_capture (Failed)
+	 22 - largefile_clamonacc_stream_deadline (Failed)
+Errors while running CTest

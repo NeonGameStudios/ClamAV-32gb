@@ -1,0 +1,16 @@
+schema=r09-direct-ffi-configuration-v1
+harness_build_type=Release
+harness_c_compiler=/usr/bin/cc
+harness_cxx_compiler=/usr/bin/c++
+harness_c_flags=
+harness_cxx_flags=
+harness_cmakecache_sha256=f5274c67198dd62f5195d8636b6f42ba46d35e79e07bea010db6d39bd0d61aa0
+linked_release_build_root=/build/r5-qualification-release-20261009
+linked_release_cmakecache_sha256=e9fccbb415fc575f01b9434195febe57d3f751ec1d697e7da82af0e6195f0396
+linked_c_archive_sha256=9d8a0368300220553e67789aecf371970bad1c2a833cd3bc7826ab08bf67e464
+linked_rust_archive_sha256=91549ec66cbdd3cbc3a590f68c84a10b1b22a4a962d8f57f1c4886706781c684
+sanitizer=none
+scope=single-target harness build linked to pre-existing frozen R5 Release static libraries; not a clean rebuild of those libraries
+sampler_hold=1000ms after each case assertion completes and before harness cleanup; sampling is supplemental, not the FFI internal peak counter
+source_mount=/source (read-only)
+build_mount=/build (writable isolated scratch)

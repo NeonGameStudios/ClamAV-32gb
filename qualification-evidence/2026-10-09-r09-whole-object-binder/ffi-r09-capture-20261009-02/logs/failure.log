@@ -1,0 +1,6 @@
+LibClamAV Warning: Scan incomplete: contiguous matcher subject exceeded the configured resource limit
+PASS r09_failure_resource_admission status=Shared scan resource limit exceeded
+PASS r09_failure_resource_admission contiguous_current=0 contiguous_peak=0
+R09_FFI_CASE case_id=matcher:rust-fuzzy-image-ffi-admission:required-failure operation_status=CL_ERESOURCE completion=RESOURCE_FAILURE normalized_exit_code=2
+INFO r09_process_sample_hold_ms=1500
+SUMMARY passed=2 failed=0

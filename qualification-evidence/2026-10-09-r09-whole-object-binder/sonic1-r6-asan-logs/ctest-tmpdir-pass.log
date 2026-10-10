@@ -1,0 +1,22 @@
+[OUTPUT] 
+Internal ctest changing into directory: /build/r6-qualification-asan-20261009
+
+[HANDLER_OUTPUT] 
+Test project /build/r6-qualification-asan-20261009
+
+    Start 12: largefile_runtime_evidence_check
+1/4 Test #12: largefile_runtime_evidence_check ...........   Passed   11.56 sec
+    Start 13: largefile_service_evidence_check
+2/4 Test #13: largefile_service_evidence_check ...........   Passed   12.88 sec
+    Start 20: largefile_development_acceptance_capture
+3/4 Test #20: largefile_development_acceptance_capture ...   Passed    6.37 sec
+    Start 24: largefile_clamonacc_stream_deadline
+4/4 Test #24: largefile_clamonacc_stream_deadline ........   Passed    0.24 sec
+
+100% tests passed, 0 tests failed out of 4
+
+Label Time Summary:
+largefile           =  31.05 sec*proc (4 tests)
+release-controls    =  31.05 sec*proc (4 tests)
+
+Total Test time (real) =  31.06 sec

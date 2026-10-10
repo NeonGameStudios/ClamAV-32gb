@@ -1,0 +1,7 @@
+PASS r09_behavior_image_hash status=No viruses detected
+PASS r09_behavior_image_hash contiguous_current=0 contiguous_peak=1622016
+PASS r09_behavior_hashmap_load result=true
+PASS r09_behavior_hashmap_match subsig_count=1
+PASS r09_behavior_hashmap_null_map result=false
+R09_FFI_CASE case_id=matcher:rust-fuzzy-image-ffi-admission:required-behavior operation_status=CL_SUCCESS completion=COMPLETE normalized_exit_code=0
+SUMMARY passed=5 failed=0
