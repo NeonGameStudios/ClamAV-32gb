@@ -59,6 +59,8 @@ const BINDGEN_FUNCTIONS: &[&str] = &[
     "cli_magic_scan_desc_type_reserved",
     "cli_gentempfd",
     "cli_unlink",
+    "cli_scan_reserve_contiguous",
+    "cli_scan_release_contiguous",
     "cli_scan_reserve_temporary",
     "cli_scan_release_temporary",
     "cli_checklimits",
@@ -118,6 +120,32 @@ fn main() -> Result<(), &'static str> {
     // We only want to generate bindings for `cargo build`, not `cargo test`.
     // FindRust.cmake defines $CARGO_CMD so we can differentiate.
     let cargo_cmd = env::var("CARGO_CMD").unwrap_or_else(|_| "".into());
+    if cargo_cmd == "test" {
+        let rustflags = env::var("RUSTFLAGS")
+            .or_else(|_| env::var("CARGO_ENCODED_RUSTFLAGS"))
+            .unwrap_or_default();
+        let rust_sanitizers = rustflags
+            // Cargo encodes build-script flags with U+001F; directly supplied
+            // RUSTFLAGS uses ordinary whitespace.
+            .split(|separator: char| {
+                separator.is_whitespace() || separator == '\u{1f}'
+            })
+            .filter_map(|flag| flag.strip_prefix("-Zsanitizer="))
+            .flat_map(|sanitizers| sanitizers.split(','))
+            .collect::<Vec<_>>();
+
+        // Rust's compiler sanitizer supplies its own runtime. Do not also link
+        // GNU libasan/libubsan for sanitizers enabled with -Zsanitizer: those
+        // runtimes can be incompatible. C/C++ sanitizer flags arrive as
+        // -C link-arg=-fsanitize=..., which rust-lld does not expand into the
+        // native runtime libraries needed by instrumented C archives.
+        if rustflags.contains("address") && !rust_sanitizers.contains(&"address") {
+            println!("cargo:rustc-link-lib=asan");
+        }
+        if rustflags.contains("undefined") && !rust_sanitizers.contains(&"undefined") {
+            println!("cargo:rustc-link-lib=ubsan");
+        }
+    }
     if cargo_cmd == "build" {
         // Always generate the C-headers when CMake kicks off a build.
         execute_cbindgen()?;

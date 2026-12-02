@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <limits.h>
 #include <sys/types.h>
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -99,6 +100,19 @@ static struct cl_stat dbstat;
 
 void *event_wake_recv   = NULL;
 void *event_wake_accept = NULL;
+static int syncpipe_wake_recv_w = -1;
+
+static void wake_recvloop(void *data)
+{
+    (void)data;
+#ifdef _WIN32
+    if (event_wake_recv)
+        SetEvent(event_wake_recv);
+#else
+    if (syncpipe_wake_recv_w != -1 && write(syncpipe_wake_recv_w, "", 1) != 1 && errno != EAGAIN && errno != EWOULDBLOCK)
+        logg(LOGG_DEBUG, "Failed to wake receive loop for queued stream admission\n");
+#endif
+}
 
 static void scanner_thread(void *arg)
 {
@@ -140,7 +154,13 @@ static void scanner_thread(void *arg)
             report_status = CL_VIRUS;
         else if (report_status == CL_SUCCESS && errors)
             report_status = CL_ERROR;
-        (void)conn_reply_scan_report(conn, report_status, virus);
+        if (conn_reply_scan_report(conn, report_status, virus) == -1) {
+            /* A clean worker must not be counted as successful when the
+             * required structured completion frame could not be delivered. */
+            if (virus == 0 && errors == 0)
+                errors = 1;
+            thrmgr_group_terminate(conn->group);
+        }
     }
 
     if (conn->structured_scan_report) {
@@ -174,8 +194,6 @@ static void scanner_thread(void *arg)
     free(conn);
     return;
 }
-
-static int syncpipe_wake_recv_w = -1;
 
 void sighandler_th(int sig)
 {
@@ -722,6 +740,58 @@ static void reply_structured_dispatch_failure(client_conn_t *conn,
         buf->response_sent = 1;
 }
 
+static int is_stream_admission_command(enum commands cmd)
+{
+    return cmd == COMMAND_INSTREAM || cmd == COMMAND_INSTREAMREPORT;
+}
+
+static void defer_stream_until_admitted(client_conn_t *conn,
+                                        struct fd_buf *buf,
+                                        size_t *ppos,
+                                        size_t pos,
+                                        int readtimeout,
+                                        enum commands cmd)
+{
+    int already_waiting = (buf->mode == MODE_WAITQUEUE);
+
+    if (pos) {
+        memmove(buf->buffer, buf->buffer + pos, buf->off - pos);
+        buf->off -= pos;
+    }
+
+    *ppos                         = 0;
+    buf->mode                     = MODE_WAITQUEUE;
+    buf->id                       = conn->id;
+    buf->group                    = conn->group;
+    buf->term                     = conn->term;
+    buf->quota                    = conn->quota;
+    buf->stream_bytes             = conn->stream_bytes;
+    buf->quota_source             = conn->quota_source;
+    buf->structured_report        = (cmd == COMMAND_INSTREAMREPORT);
+    buf->stream_admission_reserved = 0;
+    if (!already_waiting) {
+        if (readtimeout > 0) {
+            time(&buf->timeout_at);
+            buf->timeout_at += readtimeout;
+        } else {
+            /* ReadTimeout=0 means wait indefinitely. */
+            buf->timeout_at = 0;
+        }
+    }
+    logg(LOGG_DEBUG_NV, "INSTREAM admission pending: waiting for an available scan worker\n");
+}
+
+static void set_read_timeout(struct fd_buf *buf, int readtimeout)
+{
+    if (readtimeout > 0) {
+        time(&buf->timeout_at);
+        buf->timeout_at += readtimeout;
+    } else {
+        /* Keep the fd_buf zero sentinel: ReadTimeout=0 disables the deadline. */
+        buf->timeout_at = 0;
+    }
+}
+
 static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, size_t *ppos, int *error, const struct optstruct *opts, int readtimeout)
 {
     const char *cmd = NULL;
@@ -774,6 +844,14 @@ static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, s
         if (!is_structured_report_command(cmdtype) &&
             (cmdtype != COMMAND_INSTREAMSCAN))
             conn->structured_report = 0;
+
+        if (is_stream_admission_command(cmdtype)) {
+            if (!thrmgr_try_reserve(conn->thrpool)) {
+                defer_stream_until_admitted(conn, buf, ppos, pos, readtimeout, cmdtype);
+                return NULL;
+            }
+            conn->stream_admission_reserved = 1;
+        }
 
         if ((rc = execute_or_dispatch_command(conn, cmdtype, argument)) < 0) {
             logg(LOGG_ERROR, "Command dispatch failed\n");
@@ -829,9 +907,8 @@ static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, s
                 buf->fd = -1;
             }
         }
-        /* we received a command, set readtimeout */
-        time(&buf->timeout_at);
-        buf->timeout_at += readtimeout;
+        /* We received a command, set or clear the read timeout. */
+        set_read_timeout(buf, readtimeout);
         pos += cmdlen + 1;
         if (conn->mode == MODE_STREAM) {
             /* TODO: this doesn't belong here */
@@ -860,9 +937,11 @@ static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, s
     buf->stream_bytes      = conn->stream_bytes;
     buf->quota_source      = conn->quota_source;
     buf->structured_report = conn->structured_report;
+    buf->stream_admission_reserved = conn->stream_admission_reserved;
     if (conn->scanfd != -1 && conn->scanfd != buf->dumpfd) {
         logg(LOGG_DEBUG_NV, "Unclaimed file descriptor received, closing: %d\n", conn->scanfd);
         close(conn->scanfd);
+        conn->scanfd = -1;
         /* protocol error */
         conn_reply_error(conn, "PROTOCOL ERROR: ancillary data sent without FILDES.");
         *error = 1;
@@ -895,9 +974,8 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
 
     logg(LOGG_DEBUG_NV, "mode == MODE_STREAM\n");
     buf->response_sent = 0;
-    /* we received some data, set readtimeout */
-    time(&buf->timeout_at);
-    buf->timeout_at += readtimeout;
+    /* We received some data, set or clear the read timeout. */
+    set_read_timeout(buf, readtimeout);
     while (pos <= buf->off) {
         if (!buf->chunksize) {
             /* read chunksize */
@@ -919,6 +997,18 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                     buf->dumpname = NULL;
                     conn->stream_bytes = buf->stream_bytes;
                     if ((rc = execute_or_dispatch_command(conn, COMMAND_INSTREAMSCAN, NULL)) < 0) {
+                        if (conn->scanfd != -1) {
+                            if (close(conn->scanfd) != 0)
+                                logg(LOGG_WARNING, "Failed to close INSTREAM input after dispatch failure: %s\n", strerror(errno));
+                            conn->scanfd = -1;
+                        }
+                        if (conn->filename != NULL) {
+                            if (cli_unlink(conn->filename) != CL_SUCCESS)
+                                logg(LOGG_WARNING, "Failed to remove INSTREAM input after dispatch failure\n");
+                            free(conn->filename);
+                            conn->filename = NULL;
+                        }
+                        buf->stream_admission_reserved = conn->stream_admission_reserved;
                         logg(LOGG_ERROR, "Command dispatch failed\n");
                         reply_structured_dispatch_failure(conn, buf, rc);
                         if (rc == -1 && optget(opts, "ExitOnOOM")->enabled) {
@@ -928,6 +1018,7 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                         }
                         *error = 1;
                     } else {
+                        buf->stream_admission_reserved = conn->stream_admission_reserved;
                         memmove(buf->buffer, &buf->buffer[pos], buf->off - pos);
                         buf->off -= pos;
                         *ppos = 0;
@@ -968,7 +1059,7 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
         }
         cmdlen = clamd_stream_chunk_length(pos, buf->off, buf->chunksize);
         buf->chunksize -= cmdlen;
-        if (cli_writen(buf->dumpfd, buf->buffer + pos, cmdlen) == (size_t)-1) {
+        if (cli_writen(buf->dumpfd, buf->buffer + pos, cmdlen) != cmdlen) {
             if (buf->structured_report)
                 (void)conn_reply_scan_report(conn, CL_EWRITE, 0);
             else
@@ -1256,7 +1347,7 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
             temporary_directory = "/tmp";
 
         clamd_largefile_log_capabilities(engine);
-        if (!clamd_largefile_admission_check(engine, temporary_directory, admission_reason, sizeof(admission_reason))) {
+        if (!clamd_largefile_admission_check(engine, opts, temporary_directory, admission_reason, sizeof(admission_reason))) {
             logg(LOGG_ERROR, "Large-file daemon admission failed: %s\n", admission_reason[0] ? admission_reason : "unknown reason");
             cl_engine_free(engine);
             return 1;
@@ -1548,8 +1639,19 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
     }
 
     logg(LOGG_DEBUG, "Listening daemon: PID: %u\n", (unsigned int)getpid());
-    max_threads               = optget(opts, "MaxThreads")->numarg;
-    max_queue                 = optget(opts, "MaxQueue")->numarg;
+    {
+        const long long configured_max_threads = optget(opts, "MaxThreads")->numarg;
+        const long long configured_max_queue   = optget(opts, "MaxQueue")->numarg;
+
+        if (configured_max_threads <= 0 || configured_max_threads > INT_MAX ||
+            configured_max_queue <= 0 || configured_max_queue > INT_MAX) {
+            logg(LOGG_ERROR, "MaxThreads and MaxQueue must be positive values representable by the daemon thread pool\n");
+            cl_engine_free(engine);
+            return 1;
+        }
+        max_threads = (int)configured_max_threads;
+        max_queue   = (int)configured_max_queue;
+    }
     acceptdata.commandtimeout = optget(opts, "CommandReadTimeout")->numarg;
     readtimeout               = optget(opts, "ReadTimeout")->numarg;
 
@@ -1557,9 +1659,9 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
     if (getrlimit(RLIMIT_NOFILE, &rlim) == 0) {
         /* don't warn if default value is too high, silently fix it */
         unsigned maxrec;
-        int max_max_queue;
+        uint64_t max_max_queue;
+        uint64_t effective_max_queue;
         unsigned warn             = optget(opts, "MaxQueue")->active;
-        const unsigned clamdfiles = 6;
 #ifdef C_SOLARIS
         int solaris_has_extended_stdio = 0;
 #endif
@@ -1613,28 +1715,34 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
 #endif
         opt           = optget(opts, "MaxRecursion");
         maxrec        = opt->numarg;
-        max_max_queue = rlim.rlim_cur - maxrec * max_threads - clamdfiles + max_threads;
+        if (!clamd_queue_limit_calculate(
+                (uint64_t)rlim.rlim_cur,
+                (uint64_t)maxrec,
+                (uint64_t)max_threads,
+                (uint64_t)max_queue,
+                &max_max_queue,
+                &effective_max_queue)) {
+            logg(LOGG_ERROR, "Unable to calculate a representable MaxQueue limit\n");
+            cl_engine_free(engine);
+            return 1;
+        }
         if (max_queue < max_threads) {
-            max_queue = max_threads;
             if (warn)
-                logg(LOGG_WARNING, "MaxQueue value too low, increasing to: %d\n", max_queue);
+                logg(LOGG_WARNING, "MaxQueue value too low, increasing to: %llu\n", (unsigned long long)effective_max_queue);
         }
-        if (max_max_queue < max_threads) {
-            logg(LOGG_WARNING, "MaxThreads * MaxRecursion is too high: %d, open file descriptor limit is: %lu\n",
-                 maxrec * max_threads, (unsigned long)rlim.rlim_cur);
-            max_max_queue = max_threads;
+        if (max_max_queue < (uint64_t)max_threads) {
+            logg(LOGG_WARNING, "MaxThreads * MaxRecursion is too high: %llu, open file descriptor limit is: %lu\n",
+                 (unsigned long long)((uint64_t)maxrec * (uint64_t)max_threads), (unsigned long)rlim.rlim_cur);
         }
-        if (max_queue > max_max_queue) {
-            max_queue = max_max_queue;
+        if ((uint64_t)max_queue > max_max_queue) {
             if (warn)
-                logg(LOGG_WARNING, "MaxQueue value too high, lowering to: %d\n", max_queue);
-        } else if (max_queue < 2 * max_threads && max_queue < max_max_queue) {
-            max_queue = 2 * max_threads;
-            if (max_queue > max_max_queue)
-                max_queue = max_max_queue;
+                logg(LOGG_WARNING, "MaxQueue value too high, lowering to: %llu\n", (unsigned long long)effective_max_queue);
+        } else if ((uint64_t)max_queue < 2ULL * (uint64_t)max_threads &&
+                   (uint64_t)max_queue < max_max_queue) {
             /* always warn here */
-            logg(LOGG_WARNING, "MaxQueue is lower than twice MaxThreads, increasing to: %d\n", max_queue);
+            logg(LOGG_WARNING, "MaxQueue is lower than twice MaxThreads, increasing to: %llu\n", (unsigned long long)effective_max_queue);
         }
+        max_queue = (int)effective_max_queue;
     }
 #endif
     logg(LOGG_DEBUG, "MaxQueue set to: %d\n", max_queue);
@@ -1695,6 +1803,11 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
         exit(-1);
     }
     syncpipe_wake_recv_w = acceptdata.syncpipe_wake_recv[1];
+    {
+        int wake_flags = fcntl(syncpipe_wake_recv_w, F_GETFL, 0);
+        if (wake_flags == -1 || fcntl(syncpipe_wake_recv_w, F_SETFL, wake_flags | O_NONBLOCK) == -1)
+            logg(LOGG_WARNING, "Failed to make receive wake pipe nonblocking\n");
+    }
 
     if (fds_add(fds, acceptdata.syncpipe_wake_recv[0], 1, 0) == -1 ||
         fds_add(&acceptdata.fds, acceptdata.syncpipe_wake_accept[0], 1, 0)) {
@@ -1707,6 +1820,7 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
         logg(LOGG_ERROR, "thrmgr_new failed\n");
         exit(-1);
     }
+    thrmgr_set_wakeup(thr_pool, wake_recvloop, NULL);
 
     if (pthread_create(&accept_th, NULL, acceptloop_th, &acceptdata)) {
         logg(LOGG_ERROR, "pthread_create failed\n");
@@ -1744,6 +1858,14 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
             pthread_mutex_unlock(&exit_mutex);
         }
 
+        if (new_sd >= 0) {
+            for (j = 0; j < fds->nfds; j++) {
+                if (fds->buf[j].fd >= 0 && fds->buf[j].mode == MODE_WAITQUEUE &&
+                    fds->buf[j].got_newdata == 0)
+                    fds->buf[j].got_newdata = 1;
+            }
+        }
+
         if (fds->nfds) i = (rr_last + 1) % fds->nfds;
         for (j = 0; j < fds->nfds && new_sd >= 0; j++, i = (i + 1) % fds->nfds) {
             size_t pos         = 0;
@@ -1774,7 +1896,22 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
                 }
             }
 
-            if (buf->fd != -1 && buf->got_newdata == -2) {
+            if (buf->fd != -1 && buf->got_newdata == -2 && buf->mode == MODE_WAITQUEUE) {
+                logg(LOGG_DEBUG_NV, "Queued INSTREAM request timed out before worker admission\n");
+                if (buf->structured_report) {
+                    client_conn_t timeout_conn;
+                    memset(&timeout_conn, 0, sizeof(timeout_conn));
+                    timeout_conn.sd                = buf->fd;
+                    timeout_conn.id                = buf->id;
+                    timeout_conn.term              = buf->term;
+                    timeout_conn.structured_report = 1;
+                    (void)conn_reply_scan_report(&timeout_conn, CL_ETIMEOUT, 0);
+                    buf->response_sent = 1;
+                } else {
+                    mdprintf(buf->fd, "COMMAND READ TIMED OUT%c", buf->term ? buf->term : '\n');
+                }
+                error = 1;
+            } else if (buf->fd != -1 && buf->got_newdata == -2) {
                 logg(LOGG_DEBUG_NV, "Client read timed out\n");
                 mdprintf(buf->fd, "COMMAND READ TIMED OUT\n");
                 error = 1;
@@ -1784,6 +1921,10 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
             if (buf->mode == MODE_WAITANCILL) {
                 buf->mode = MODE_COMMAND;
                 logg(LOGG_DEBUG_NV, "mode -> MODE_COMMAND\n");
+            }
+            if (!error && buf->mode == MODE_WAITQUEUE) {
+                buf->mode = MODE_COMMAND;
+                logg(LOGG_DEBUG_NV, "INSTREAM admission available: mode -> MODE_COMMAND\n");
             }
             while (!error && buf->fd != -1 && buf->buffer && pos < buf->off &&
                    buf->mode != MODE_WAITANCILL) {
@@ -1806,6 +1947,7 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
                 conn.stream_bytes      = buf->stream_bytes;
                 conn.quota_source      = buf->quota_source;
                 conn.structured_report = buf->structured_report;
+                conn.stream_admission_reserved = buf->stream_admission_reserved;
                 conn.structured_status = CL_SUCCESS;
                 conn.filename          = buf->dumpname;
                 conn.mode              = buf->mode;
@@ -1814,6 +1956,8 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
                 /* Parse & dispatch command */
                 cmd = parse_dispatch_cmd(&conn, buf, &pos, &error, opts, readtimeout);
 
+                if (conn.mode == MODE_WAITQUEUE)
+                    break;
                 if (conn.mode == MODE_COMMAND && !cmd)
                     break;
                 if (!error) {
@@ -1831,11 +1975,20 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
                             continue;
                     }
                 }
+                if (error && conn.scanfd != -1) {
+                    if (close(conn.scanfd) != 0)
+                        logg(LOGG_WARNING, "Failed to close received descriptor after command failure: %s\n", strerror(errno));
+                    conn.scanfd = -1;
+                }
                 if (error && error != CL_ETIMEOUT && !buf->response_sent) {
                     conn_reply_error(&conn, "Error processing command.");
                 }
             }
             if (error) {
+                if (buf->stream_admission_reserved) {
+                    thrmgr_release_reservation(thr_pool);
+                    buf->stream_admission_reserved = 0;
+                }
                 if (buf->dumpfd != -1) {
                     close(buf->dumpfd);
                     if (buf->dumpname) {
@@ -1871,6 +2024,10 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
                     if (fds->buf[i].fd == -1)
                         continue;
                     thrmgr_group_terminate(fds->buf[i].group);
+                    if (fds->buf[i].stream_admission_reserved) {
+                        thrmgr_release_reservation(thr_pool);
+                        fds->buf[i].stream_admission_reserved = 0;
+                    }
                     if (thrmgr_group_finished(fds->buf[i].group, EXIT_ERROR)) {
                         logg(LOGG_DEBUG_NV, "Shutdown closed fd %d\n", fds->buf[i].fd);
                         shutdown(fds->buf[i].fd, 2);

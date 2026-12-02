@@ -4,7 +4,7 @@
 
 The default wire fixture deliberately uses a small limit so the test remains
 fast and does not allocate a multi-gigabyte message.  Set MILTER_EXACT_EDGE=1
-for a manual, literal 32 GiB body transfer; that mode streams fixed-size
+for a manual, literal 32 GiB message transfer; that mode streams fixed-size
 chunks and is not part of the default CTest run.  The 4 GiB/32 GiB arithmetic
 and overflow boundaries remain covered by check_clamfi_quota.  For bounded
 diagnostics, MILTER_WIRE_LIMIT_BYTES can select a smaller manual limit and
@@ -12,7 +12,9 @@ MILTER_WIRE_FILL_BYTE selects the repeated body byte.
 """
 
 import os
+import hashlib
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -24,7 +26,13 @@ import time
 
 DEFAULT_MAX_FILE_SIZE = 256
 EXACT_EDGE_FILE_SIZE = 32 * 1024 * 1024 * 1024
+CERTIFIED_MAX_SCAN_SIZE = 64 * 1024 * 1024 * 1024
 MARKER = bytes.fromhex("434c414d41562d4d494c5445522d5445535400")
+MILTER_WIRE_HEADERS = (
+    b"From clamav-milter\n",
+    b"Subject: protocol integration\r\n",
+    b"\r\n",
+)
 DATABASE_SUFFIXES = {
     ".cdb",
     ".crtdb",
@@ -173,6 +181,23 @@ def send_body_chunk(sock, protocol, body):
         raise RuntimeError("unexpected body action: {!r}".format(command))
 
 
+def expected_exact_stream_sha256(body_size, marker, fill_byte):
+    """Hash the deterministic logical message independently of socket chunking."""
+    if body_size < len(marker):
+        raise RuntimeError("exact-edge body is shorter than the marker")
+    stream_hash = hashlib.sha256()
+    for header in MILTER_WIRE_HEADERS:
+        stream_hash.update(header)
+    filler = bytes([fill_byte]) * (1024 * 1024)
+    remaining = body_size - len(marker)
+    while remaining:
+        length = min(remaining, len(filler))
+        stream_hash.update(filler[:length])
+        remaining -= length
+    stream_hash.update(marker)
+    return stream_hash.hexdigest()
+
+
 def run_exact_edge_case(milter_socket, body_size, marker, chunk_size, fill_byte):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(300)
@@ -183,6 +208,9 @@ def run_exact_edge_case(milter_socket, body_size, marker, chunk_size, fill_byte)
             raise RuntimeError("exact-edge body is shorter than the marker")
 
         filler = bytes([fill_byte]) * chunk_size
+        stream_hash = hashlib.sha256()
+        for header in MILTER_WIRE_HEADERS:
+            stream_hash.update(header)
         remaining = body_size - len(marker)
         sent = 0
         next_report = 256 * 1024 * 1024
@@ -190,6 +218,7 @@ def run_exact_edge_case(milter_socket, body_size, marker, chunk_size, fill_byte)
             while remaining:
                 length = min(remaining, len(filler))
                 send_body_chunk(sock, protocol, filler[:length])
+                stream_hash.update(filler[:length])
                 remaining -= length
                 sent += length
                 if sent >= next_report:
@@ -197,6 +226,7 @@ def run_exact_edge_case(milter_socket, body_size, marker, chunk_size, fill_byte)
                     next_report += 256 * 1024 * 1024
 
             send_body_chunk(sock, protocol, marker)
+            stream_hash.update(marker)
         except BrokenPipeError as error:
             raise RuntimeError("milter socket broke after {} body bytes: {}".format(sent, error)) from error
 
@@ -208,7 +238,7 @@ def run_exact_edge_case(milter_socket, body_size, marker, chunk_size, fill_byte)
                 if command != "r":
                     raise RuntimeError("unexpected exact-edge final action: {!r}".format(command))
                 send(sock, "Q")
-                return sent, command
+                return sent, command, stream_hash.hexdigest()
     finally:
         sock.close()
 
@@ -243,6 +273,19 @@ def stop_process(process, graceful_signal=None):
         process.wait(timeout=10)
 
 
+def require_config_value(path, key, expected):
+    """Require one exact configuration value in an evidence-producing run."""
+    matches = []
+    for line in path.read_text(errors="replace").splitlines():
+        fields = line.split()
+        if fields and fields[0] == key:
+            matches.append(fields[1:] if len(fields) > 1 else [])
+    if len(matches) != 1 or matches[0] != [expected]:
+        raise RuntimeError(
+            "{} must contain exactly '{} {}'".format(path, key, expected)
+        )
+
+
 def main():
     clamd = os.environ.get("CLAMD")
     milter = os.environ.get("CLAMAV_MILTER")
@@ -258,6 +301,8 @@ def main():
             raise RuntimeError("MILTER_WIRE_LIMIT_BYTES must be between 256 and 34359738368")
     else:
         max_file_size = EXACT_EDGE_FILE_SIZE if exact_edge else DEFAULT_MAX_FILE_SIZE
+    if exact_edge and max_file_size != EXACT_EDGE_FILE_SIZE:
+        raise RuntimeError("MILTER_EXACT_EDGE requires the literal 32-GiB message limit")
     manual_wire = exact_edge or wire_limit is not None
     chunk_size = int(os.environ.get("MILTER_WIRE_CHUNK_BYTES", 32 * 1024))
     # Keep the payload below libmilter's maximum frame once the protocol
@@ -275,6 +320,36 @@ def main():
     max_scan_time_ms = int(os.environ.get("MILTER_MAX_SCAN_TIME_MS", "600000"))
     if max_scan_time_ms <= 0 or max_scan_time_ms > 4294967295:
         raise RuntimeError("MILTER_MAX_SCAN_TIME_MS must be between 1 and 4294967295")
+    development_legacy_limits = os.environ.get("MILTER_DEVELOPMENT_LEGACY_LIMITS") == "1"
+    if development_legacy_limits:
+        clamd_file_limit = "100M"
+        clamd_scan_limit = "400M"
+        clamd_limit_lines = [
+            "MaxFileSize 100M",
+            "MaxScanSize 400M",
+            "PCREMaxFileSize 100M",
+            "StreamMaxLength 100M",
+            "OnAccessMaxFileSize 100M",
+        ]
+    else:
+        clamd_file_limit = "32G"
+        clamd_scan_limit = "64G"
+        clamd_limit_lines = [
+            "MaxFileSize 32G",
+            "MaxScanSize 64G",
+            "PCREMaxFileSize 32G",
+            "StreamMaxLength 32G",
+        ]
+    # The manual wire oracle is a raw ingress/offset test.  The protocol
+    # fixture has mail-like headers, so leave the ordinary milter cases on
+    # the normal mail-parser path but keep this exact-boundary case on one
+    # root scan.  Otherwise the marker is detected in a child mail layer,
+    # where a root-message offset is intentionally unavailable and the
+    # child bytes are correctly added to logical work a second time.
+    manual_wire_clamd_lines = ["ScanMail no", "Debug yes"] if manual_wire else []
+    expected_max_scan_size = (
+        400 * 1024 * 1024 if development_legacy_limits else CERTIFIED_MAX_SCAN_SIZE
+    )
     test_root = os.environ.get("MILTER_TEST_ROOT", "/tmp")
     Path(test_root).mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="clamav-milter-", dir=test_root))
@@ -321,13 +396,17 @@ def main():
                 "DisableCache yes",
                 "ConcurrentDatabaseReload no",
                 "MaxThreads 1",
-                "MaxQueue 4",
+                "MaxQueue 2",
                 "ReadTimeout {}".format(read_timeout),
                 "CommandReadTimeout {}".format(command_read_timeout),
                 "MaxScanTime {}".format(max_scan_time_ms),
-                "MaxFileSize 32G",
-                "MaxScanSize 32G",
-                "StreamMaxLength 32G",
+            ]
+            + manual_wire_clamd_lines
+            + clamd_limit_lines
+            + [
+                "MaxMatcherWork 256G",
+                "MaxTemporarySize 64G",
+                "MaxContiguousSize 32G",
                 "AlertExceedsMax yes",
                 "",
             ]
@@ -350,6 +429,8 @@ def main():
                 "LogFileUnlock yes",
                 "LogTime yes",
                 "LogVerbose yes",
+                "LogInfected Basic",
+                "LogClean Basic",
                 "OnFail Defer",
                 "OnClean Accept",
                 "OnInfected Reject",
@@ -358,6 +439,16 @@ def main():
             ]
         )
     )
+    require_config_value(clamd_config, "MaxThreads", "1")
+    require_config_value(clamd_config, "MaxQueue", "2")
+    if development_legacy_limits:
+        require_config_value(clamd_config, "MaxFileSize", clamd_file_limit)
+        require_config_value(clamd_config, "MaxScanSize", clamd_scan_limit)
+    else:
+        require_config_value(clamd_config, "MaxFileSize", "32G")
+        require_config_value(clamd_config, "MaxScanSize", "64G")
+    require_config_value(clamd_config, "AlertExceedsMax", "yes")
+    require_config_value(milter_config, "MaxFileSize", str(max_file_size))
 
     environment = os.environ.copy()
     clamd_process = None
@@ -386,12 +477,63 @@ def main():
         before_body = len(b"From clamav-milter\n") + len(b"Subject: protocol integration\r\n") + 2
         if manual_wire:
             body_size = max_file_size - before_body
-            sent, result = run_exact_edge_case(milter_socket, body_size, MARKER, chunk_size, fill_byte)
+            sent, result, stream_sha256 = run_exact_edge_case(
+                milter_socket, body_size, MARKER, chunk_size, fill_byte
+            )
             if sent != body_size:
                 raise RuntimeError("exact-edge body byte count mismatch: {} != {}".format(sent, body_size))
+            expected_stream_sha256 = expected_exact_stream_sha256(body_size, MARKER, fill_byte)
+            if stream_sha256 != expected_stream_sha256:
+                raise RuntimeError(
+                    "milter exact-edge stream digest did not match deterministic wire oracle"
+                )
+            message_size = sent + before_body
+            expected_offset = message_size - len(MARKER)
+            clamd_text = clamd_log.read_text(errors="replace")
+            milter_text = milter_log.read_text(errors="replace")
+            signature_matches = re.findall(
+                r"signature Milter\.Protocol\.Test(?:\.UNOFFICIAL)? matched at ([0-9]+)",
+                clamd_text,
+            )
+            if signature_matches != [str(expected_offset)]:
+                raise RuntimeError(
+                    "clamd log does not prove the expected tail signature offset {}".format(expected_offset)
+                )
+            report_metadata = re.search(
+                r"Structured clamd report: completion=DETECTION_TERMINATED "
+                r"root_size={} logical_bytes=(\d+) max_scan_size={} "
+                r"skipped_operations=(\d+) last_alert_offset={}".format(
+                    message_size, expected_max_scan_size, expected_offset
+                ),
+                milter_text,
+            )
+            if report_metadata is None:
+                raise RuntimeError("milter log does not prove the exact root size and detection completion")
+            logical_bytes = report_metadata.group(1)
+            skipped_operations = report_metadata.group(2)
+            if int(logical_bytes) != message_size or int(logical_bytes) > CERTIFIED_MAX_SCAN_SIZE:
+                raise RuntimeError("milter exact-edge logical-byte accounting or budget was invalid")
+            if int(skipped_operations) != 0:
+                raise RuntimeError("milter exact-edge scan skipped a required operation")
+            if "infected by Milter.Protocol.Test" not in milter_text:
+                raise RuntimeError("milter log does not prove the expected infection name")
+            if "MailMaterialization" in milter_text or "Limits.Exceeded" in milter_text:
+                raise RuntimeError("milter exact-edge result was accompanied by a limit/materialization heuristic")
             print(
-                "milter manual wire: body_bytes={} message_bytes={} limit_bytes={} result={} chunk_bytes={} fill_byte={} (extra database: {})".format(
-                    sent, sent + before_body, max_file_size, result, chunk_size, fill_byte, extra_database or "none"
+                "milter manual wire: body_bytes={} message_bytes={} limit_bytes={} result={} signature={} offset={} sha256={} completion=DETECTION_TERMINATED root_size={} logical_bytes={} max_scan_size={} skipped_operations={} last_alert_offset={} (extra database: {})".format(
+                    sent,
+                    message_size,
+                    max_file_size,
+                    result,
+                    "Milter.Protocol.Test",
+                    expected_offset,
+                    stream_sha256,
+                    message_size,
+                    logical_bytes,
+                    expected_max_scan_size,
+                    skipped_operations,
+                    expected_offset,
+                    extra_database or "none",
                 )
             )
         else:

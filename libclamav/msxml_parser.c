@@ -72,6 +72,8 @@ struct msxml_ictx {
 
 struct key_entry blank_key = {NULL, NULL, 0};
 
+static int msxml_attribute_limit_exceeded(cli_ctx *ctx, xmlTextReaderPtr reader, int num_attribs);
+
 static int msxml_base64_is_valid(const unsigned char *data, size_t len)
 {
     size_t compact_len = 0;
@@ -109,6 +111,88 @@ static int msxml_base64_is_valid(const unsigned char *data, size_t len)
     }
 
     return 1;
+}
+
+static cl_error_t msxml_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static cl_error_t msxml_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret;
+
+    if (!ctx)
+        return CL_ENULLARG;
+
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
+static void msxml_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
+                                       cl_error_t cleanup_status, const char *reason)
+{
+    if (ctx)
+        cli_mark_scan_incomplete(ctx, reason);
+    if (status)
+        *status = cli_merge_cleanup_status(*status, cleanup_status);
+}
+
+static cl_error_t msxml_record_json_status(cli_ctx *ctx, cl_error_t status, const char *reason)
+{
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t msxml_scan_empty_child(struct msxml_ctx *mxctx, int num_attribs,
+                                         struct attrib_entry *attribs, bool callback_mode)
+{
+    cli_ctx *ctx;
+    char name[1024];
+    char *tempfile = name;
+    int fd;
+    cl_error_t ret;
+
+    if (!mxctx || !mxctx->ictx || !mxctx->ictx->ctx)
+        return CL_ENULLARG;
+
+    ctx = mxctx->ictx->ctx;
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (callback_mode && !mxctx->scan_cb)
+        return CL_SUCCESS;
+
+    if ((ret = msxml_checktimelimit(ctx, "MSXML empty child handoff reached the configured time limit")) != CL_SUCCESS)
+        return ret;
+
+    ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &fd);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "MSXML empty child temporary output could not be created");
+        return ret;
+    }
+
+    ret = msxml_checktimelimit(ctx, "MSXML empty child temporary output reached the configured time limit");
+    if (ret == CL_SUCCESS) {
+        if (callback_mode)
+            ret = mxctx->scan_cb(fd, tempfile, ctx, num_attribs, attribs, mxctx->scan_data);
+        else
+            ret = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+    }
+
+    if (close(fd) != 0)
+        msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE, "MSXML empty child temporary output could not be closed");
+    if (!ctx->engine->keeptmp && cli_unlink(tempfile) != 0)
+        msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "MSXML empty child temporary output could not be removed");
+    free(tempfile);
+    return ret;
 }
 
 static const struct key_entry *msxml_check_key(struct msxml_ictx *ictx, const xmlChar *key, size_t keylen)
@@ -195,7 +279,10 @@ static int msxml_parse_value(json_object *wrkptr, const char *arrname, const xml
         return CL_EMEM;
     }
 
-    json_object_array_add(arrobj, newobj);
+    if (json_object_array_add(arrobj, newobj) != 0) {
+        json_object_put(newobj);
+        return CL_EMEM;
+    }
     return CL_SUCCESS;
 }
 
@@ -291,11 +378,17 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                     json_object *counter = NULL;
 
                     if (!json_object_object_get_ex(thisjobj, "Count", &counter)) { /* object not found */
-                        cli_jsonint(thisjobj, "Count", 1);
+                        ret = msxml_record_json_status(
+                            ctx, cli_jsonint(thisjobj, "Count", 1),
+                            "MSXML JSON count metadata could not be recorded");
                     } else {
                         int value = json_object_get_int(counter);
-                        cli_jsonint(thisjobj, "Count", value + 1);
+                        ret = msxml_record_json_status(
+                            ctx, cli_jsonint(thisjobj, "Count", value + 1),
+                            "MSXML JSON count metadata could not be recorded");
                     }
+                    if (ret != CL_SUCCESS)
+                        return ret;
                     cli_msxmlmsg("msxml_parse_element: retrieved json object [Count]\n");
                 }
 
@@ -332,7 +425,11 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                             value = xmlTextReaderConstValue(reader);
 
                             cli_msxmlmsg("\t%s: %s\n", name, value);
-                            cli_jsonstr(attributes, (char *)name, (const char *)value);
+                            ret = msxml_record_json_status(
+                                ctx, cli_jsonstr(attributes, (char *)name, (const char *)value),
+                                "MSXML JSON attribute metadata could not be recorded");
+                            if (ret != CL_SUCCESS)
+                                return ret;
                         }
                     } else if (state == -1)
                         return CL_EPARSE;
@@ -363,6 +460,9 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                         attribs[num_attribs].value = (const char *)xmlTextReaderConstValue(reader);
                         num_attribs++;
                     }
+
+                    if (msxml_attribute_limit_exceeded(ctx, reader, num_attribs))
+                        return CL_EPARSE;
                 } else if (state == -1) {
                     return CL_EPARSE;
                 }
@@ -376,6 +476,21 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
             state = xmlTextReaderIsEmptyElement(reader);
             if (state == 1) {
                 cli_msxmlmsg("msxml_parse_element: SELF-CLOSING\n");
+
+                /* A recognized self-closing element has a logical empty
+                 * child even though no text node will be emitted. Preserve
+                 * the same callback/descriptor admission used by non-empty
+                 * elements so MaxFiles and cache taint cannot be bypassed. */
+                if ((keyinfo->type & MSXML_SCAN_CB) && mxctx->scan_cb) {
+                    ret = msxml_scan_empty_child(mxctx, num_attribs, attribs, true);
+                    if (ret != CL_SUCCESS)
+                        return ret;
+                }
+                if (keyinfo->type & MSXML_SCAN_B64) {
+                    ret = msxml_scan_empty_child(mxctx, num_attribs, attribs, false);
+                    if (ret != CL_SUCCESS)
+                        return ret;
+                }
 
                 state = xmlTextReaderNext(reader);
                 check_state(state);
@@ -410,7 +525,9 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
 
                         if (thisjobj && (keyinfo->type & MSXML_JSON_VALUE)) {
 
-                            ret = msxml_parse_value(thisjobj, "Value", node_value);
+                            ret = msxml_record_json_status(
+                                ctx, msxml_parse_value(thisjobj, "Value", node_value),
+                                "MSXML JSON value metadata could not be recorded");
                             if (ret != CL_SUCCESS)
                                 return ret;
 
@@ -422,7 +539,6 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                             char name[1024];
                             char *tempfile = name;
                             int of;
-                            int cleanup_failed = 0;
                             size_t vlen = strlen((const char *)node_value);
                             uint64_t temporary_reserved = (uint64_t)vlen;
 
@@ -433,36 +549,60 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                                 return CL_ERESOURCE;
                             }
 
-                            if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &of)) != CL_SUCCESS) {
-                                cli_warnmsg("msxml_parse_element: failed to create temporary file %s\n", tempfile);
+                            if ((ret = msxml_checktimelimit(ctx, "MSXML callback temporary admission reached the configured time limit")) !=
+                                CL_SUCCESS) {
                                 cli_scan_release_temporary(ctx, temporary_reserved);
                                 return ret;
                             }
 
+                            if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &of)) != CL_SUCCESS) {
+                                cli_warnmsg("msxml_parse_element: failed to create temporary file %s\n", tempfile);
+                                cli_mark_scan_incomplete(ctx, "MSXML callback temporary output could not be created");
+                                cli_scan_release_temporary(ctx, temporary_reserved);
+                                return ret;
+                            }
+
+                            if ((ret = msxml_checktimelimit(ctx, "MSXML callback temporary output reached the configured time limit")) !=
+                                CL_SUCCESS) {
+                                if (close(of) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                                "MSXML callback temporary output could not be closed");
+                                if (!(ctx->engine->keeptmp) && cli_unlink(tempfile) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                                "MSXML callback temporary output could not be removed");
+                                cli_scan_release_temporary(ctx, temporary_reserved);
+                                free(tempfile);
+                                return ret;
+                            }
+
                             if (cli_writen(of, (char *)node_value, vlen) != vlen) {
-                                close(of);
+                                ret = CL_EWRITE;
+                                if (close(of) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                                "MSXML callback temporary output could not be closed");
                                 if (!(ctx->engine->keeptmp))
-                                    cli_unlink(tempfile);
+                                    if (cli_unlink(tempfile) != 0)
+                                        msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                                    "MSXML callback temporary output could not be removed");
                                 cli_scan_release_temporary(ctx, temporary_reserved);
                                 free(tempfile);
                                 cli_mark_scan_incomplete(ctx, "MSXML callback temporary output could not be written completely");
-                                return CL_EWRITE;
+                                return ret;
                             }
 
                             cli_dbgmsg("msxml_parse_element: extracted binary data to %s\n", tempfile);
 
-                            ret = mxctx->scan_cb(of, tempfile, ctx, num_attribs, attribs, mxctx->scan_data);
+                            ret = msxml_checktimelimit(ctx, "MSXML callback nested-scan handoff reached the configured time limit");
+                            if (ret == CL_SUCCESS)
+                                ret = mxctx->scan_cb(of, tempfile, ctx, num_attribs, attribs, mxctx->scan_data);
                             if (close(of) != 0)
-                                cleanup_failed = 1;
+                                msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                            "MSXML callback temporary output could not be closed");
                             if (!(ctx->engine->keeptmp) && cli_unlink(tempfile) != 0)
-                                cleanup_failed = 1;
+                                msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                            "MSXML callback temporary output could not be removed");
                             cli_scan_release_temporary(ctx, temporary_reserved);
                             free(tempfile);
-                            if (cleanup_failed) {
-                                cli_mark_scan_incomplete(ctx, "MSXML callback temporary output cleanup failed");
-                                if (ret == CL_SUCCESS)
-                                    ret = CL_EUNLINK;
-                            }
                             if (ret != CL_SUCCESS) {
                                 return ret;
                             }
@@ -475,7 +615,6 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                             size_t encodedlen;
                             size_t decodedlen;
                             int of;
-                            int cleanup_failed = 0;
                             uint64_t temporary_reserved;
 
                             cli_msxmlmsg("BINARY DATA!\n");
@@ -501,39 +640,65 @@ static cl_error_t msxml_parse_element(struct msxml_ctx *mxctx, xmlTextReaderPtr 
                                 return CL_ERESOURCE;
                             }
 
-                            if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &of)) != CL_SUCCESS) {
-                                cli_warnmsg("msxml_parse_element: failed to create temporary file %s\n", tempfile);
+                            if ((ret = msxml_checktimelimit(ctx, "MSXML base64 temporary admission reached the configured time limit")) !=
+                                CL_SUCCESS) {
                                 cli_scan_release_temporary(ctx, temporary_reserved);
                                 free(decoded);
                                 return ret;
                             }
 
+                            if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &of)) != CL_SUCCESS) {
+                                cli_warnmsg("msxml_parse_element: failed to create temporary file %s\n", tempfile);
+                                cli_mark_scan_incomplete(ctx, "MSXML base64 temporary output could not be created");
+                                cli_scan_release_temporary(ctx, temporary_reserved);
+                                free(decoded);
+                                return ret;
+                            }
+
+                            if ((ret = msxml_checktimelimit(ctx, "MSXML base64 temporary output reached the configured time limit")) !=
+                                CL_SUCCESS) {
+                                free(decoded);
+                                if (close(of) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                                "MSXML base64 temporary output could not be closed");
+                                if (!(ctx->engine->keeptmp) && cli_unlink(tempfile) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                                "MSXML base64 temporary output could not be removed");
+                                cli_scan_release_temporary(ctx, temporary_reserved);
+                                free(tempfile);
+                                return ret;
+                            }
+
                             if (cli_writen(of, decoded, decodedlen) != decodedlen) {
                                 free(decoded);
-                                close(of);
+                                ret = CL_EWRITE;
+                                if (close(of) != 0)
+                                    msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                                "MSXML base64 temporary output could not be closed");
                                 if (!(ctx->engine->keeptmp))
-                                    cli_unlink(tempfile);
+                                    if (cli_unlink(tempfile) != 0)
+                                        msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                                    "MSXML base64 temporary output could not be removed");
                                 cli_scan_release_temporary(ctx, temporary_reserved);
                                 free(tempfile);
                                 cli_mark_scan_incomplete(ctx, "MSXML base64 temporary output could not be written completely");
-                                return CL_EWRITE;
+                                return ret;
                             }
                             free(decoded);
 
                             cli_dbgmsg("msxml_parse_element: extracted binary data to %s\n", tempfile);
 
-                            ret = cli_magic_scan_desc_type_reserved(of, tempfile, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+                            ret = msxml_checktimelimit(ctx, "MSXML base64 nested-scan handoff reached the configured time limit");
+                            if (ret == CL_SUCCESS)
+                                ret = cli_magic_scan_desc_type_reserved(of, tempfile, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
                             if (close(of) != 0)
-                                cleanup_failed = 1;
+                                msxml_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                            "MSXML base64 temporary output could not be closed");
                             if (!(ctx->engine->keeptmp) && cli_unlink(tempfile) != 0)
-                                cleanup_failed = 1;
+                                msxml_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                            "MSXML base64 temporary output could not be removed");
                             cli_scan_release_temporary(ctx, temporary_reserved);
                             free(tempfile);
-                            if (cleanup_failed) {
-                                cli_mark_scan_incomplete(ctx, "MSXML base64 temporary output cleanup failed");
-                                if (ret == CL_SUCCESS)
-                                    ret = CL_EUNLINK;
-                            }
                             if (ret != CL_SUCCESS) {
                                 return ret;
                             }
@@ -624,9 +789,12 @@ cl_error_t cli_msxml_parse_document(cli_ctx *ctx, xmlTextReaderPtr reader, const
     int state;
     cl_error_t ret = CL_SUCCESS;
 
-    if (!ctx) {
+    if (!ctx || !reader || !keys) {
         return CL_ENULLARG;
     }
+
+    if ((flags & MSXML_FLAG_JSON) && !ctx->options)
+        return CL_ENULLARG;
 
     if (!mxctx) {
         memset(&reserve, 0, sizeof(reserve));
@@ -721,7 +889,7 @@ cl_error_t cli_msxml_parse_document(cli_ctx *ctx, xmlTextReaderPtr reader, const
         ret = CL_SUCCESS;
     }
 
-    return ret;
+    return msxml_reconcile_status(ctx, ret);
 }
 
 /*
@@ -792,6 +960,20 @@ static void msxml_stream_fail(struct msxml_stream_state *state, cl_error_t ret, 
         xmlStopParser(state->parser);
 }
 
+static cl_error_t msxml_stream_checktimelimit(struct msxml_stream_state *state, const char *reason)
+{
+    cl_error_t ret;
+
+    if (!state)
+        return CL_ENULLARG;
+
+    ret = cli_checktimelimit(state->ctx);
+    if (ret != CL_SUCCESS)
+        msxml_stream_fail(state, ret, reason);
+
+    return ret;
+}
+
 static int msxml_stream_copy_xml_string(char *dst, size_t dst_size, const xmlChar *begin, const xmlChar *end)
 {
     size_t len;
@@ -821,9 +1003,17 @@ static cl_error_t msxml_stream_reserve_write(struct msxml_stream_state *state, i
     while (offset < len) {
         size_t chunk = MIN((size_t)MSXML_STREAM_IO_SIZE, len - offset);
 
+        if (msxml_stream_checktimelimit(state, "MSXML streaming output reached the configured time limit") != CL_SUCCESS)
+            return state->ret;
+
         if (cli_scan_reserve_temporary(state->ctx, (uint64_t)chunk) != CL_SUCCESS) {
             msxml_stream_fail(state, CL_ERESOURCE, "MSXML streaming spool exceeded the temporary-space limit");
             return CL_ERESOURCE;
+        }
+
+        if (msxml_stream_checktimelimit(state, "MSXML streaming output reached the configured time limit") != CL_SUCCESS) {
+            cli_scan_release_temporary(state->ctx, (uint64_t)chunk);
+            return state->ret;
         }
 
         if (cli_writen(fd, cursor + offset, chunk) != chunk) {
@@ -867,6 +1057,9 @@ static cl_error_t msxml_stream_decode_base64(struct msxml_stream_state *state, s
     size_t i;
 
     for (i = 0; i < (size_t)len; i++) {
+        if (msxml_stream_checktimelimit(state, "MSXML base64 decoding reached the configured time limit") != CL_SUCCESS)
+            return state->ret;
+
         unsigned char value = data[i];
         unsigned char output[3];
         int a, b, c, d;
@@ -926,8 +1119,6 @@ static cl_error_t msxml_stream_decode_base64(struct msxml_stream_state *state, s
 
 static void msxml_stream_dispose_fd(struct msxml_stream_state *state, int *fd, char **name, uint64_t *reserved)
 {
-    int cleanup_failed = 0;
-
     if (!state || !fd || !name || !reserved)
         return;
 
@@ -936,17 +1127,15 @@ static void msxml_stream_dispose_fd(struct msxml_stream_state *state, int *fd, c
         *reserved = 0;
     }
     if (*fd >= 0 && close(*fd) != 0)
-        cleanup_failed = 1;
+        msxml_stream_fail(state, CL_EWRITE, "MSXML streaming temporary output could not be closed");
     if (*name) {
         if (!state->ctx->engine->keeptmp && cli_unlink(*name) != 0)
-            cleanup_failed = 1;
+            msxml_stream_fail(state, CL_EUNLINK, "MSXML streaming temporary output could not be removed");
         free(*name);
     }
     *fd   = -1;
     *name = NULL;
 
-    if (cleanup_failed)
-        msxml_stream_fail(state, CL_EUNLINK, "MSXML streaming temporary output cleanup failed");
 }
 
 static void msxml_stream_cleanup_frame(struct msxml_stream_state *state, struct msxml_stream_frame *frame)
@@ -971,18 +1160,31 @@ static cl_error_t msxml_stream_finish_frame(struct msxml_stream_state *state, st
             return CL_EPARSE;
         }
 
-        if (frame->b64_saw_data) {
-            if (state->mxctx->decoded_cb)
-                ret = state->mxctx->decoded_cb(frame->b64_fd, frame->b64_name, state->ctx, state->mxctx->scan_data);
-            else
-                ret = cli_magic_scan_desc_type_reserved(frame->b64_fd, frame->b64_name, state->ctx, CL_TYPE_ANY, NULL,
-                                                        LAYER_ATTRIBUTES_NONE);
-            if (ret != CL_SUCCESS)
-                return ret;
-        }
+        /* The temporary file is created when the recognized element starts,
+         * so an empty or whitespace-only Base64 value is still a logical
+         * extracted child. Route it through the callback/admission path just
+         * like a non-empty value; otherwise inclusive MaxFiles accounting
+         * and cache-taint propagation can be bypassed. */
+        if (msxml_stream_checktimelimit(state, "MSXML streaming base64 nested-scan handoff reached the configured time limit") !=
+            CL_SUCCESS)
+            return state->ret;
+        if (state->mxctx->decoded_cb)
+            ret = state->mxctx->decoded_cb(frame->b64_fd, frame->b64_name, state->ctx, state->mxctx->scan_data);
+        else
+            ret = cli_magic_scan_desc_type_reserved(frame->b64_fd, frame->b64_name, state->ctx, CL_TYPE_ANY, NULL,
+                                                    LAYER_ATTRIBUTES_NONE);
+        if (ret != CL_SUCCESS)
+            return ret;
     }
 
-    if (frame->cb_fd >= 0 && frame->cb_saw_data && state->mxctx->scan_cb) {
+    /* The callback spool is created when the recognized element starts, so
+     * an empty callback element is still a logical extracted child. Invoke
+     * the callback even when no character data was emitted; callback owners
+     * perform the shared descriptor admission and must see the empty child. */
+    if (frame->cb_fd >= 0 && state->mxctx->scan_cb) {
+        if (msxml_stream_checktimelimit(state, "MSXML streaming callback nested-scan handoff reached the configured time limit") !=
+            CL_SUCCESS)
+            return state->ret;
         ret                = state->mxctx->scan_cb(frame->cb_fd, frame->cb_name, state->ctx, frame->num_attribs,
                                                    frame->attribs, state->mxctx->scan_data);
         if (ret != CL_SUCCESS)
@@ -1005,11 +1207,14 @@ static void msxml_stream_add_json_value(struct msxml_stream_state *state, struct
         size_t chunk = MIN(sizeof(value) - 1, (size_t)len - offset);
         cl_error_t ret;
 
+        if (msxml_stream_checktimelimit(state, "MSXML JSON value processing reached the configured time limit") != CL_SUCCESS)
+            return;
+
         memcpy(value, data + offset, chunk);
         value[chunk] = '\0';
         ret          = msxml_parse_value(frame->json_obj, "Value", value);
         if (ret != CL_SUCCESS) {
-            msxml_stream_fail(state, ret, "MSXML JSON value could not be retained");
+            msxml_stream_fail(state, ret, "MSXML JSON value metadata could not be recorded");
             return;
         }
         offset += chunk;
@@ -1022,6 +1227,7 @@ static void msxml_sax_start_element_ns(void *arg, const xmlChar *localname, cons
 {
     struct msxml_stream_state *state = (struct msxml_stream_state *)arg;
     struct msxml_stream_frame *frame;
+    cl_error_t ret;
     const struct key_entry *keyinfo;
     int i;
 
@@ -1032,6 +1238,9 @@ static void msxml_sax_start_element_ns(void *arg, const xmlChar *localname, cons
     UNUSEDPARAM(nb_defaulted);
 
     if (!state || state->ret == CL_VIRUS || state->ret == CL_BREAK || state->ret != CL_SUCCESS)
+        return;
+
+    if (msxml_stream_checktimelimit(state, "MSXML element processing reached the configured time limit") != CL_SUCCESS)
         return;
 
     if (state->skipped_depth) {
@@ -1089,9 +1298,13 @@ static void msxml_sax_start_element_ns(void *arg, const xmlChar *localname, cons
         if (keyinfo->type & MSXML_JSON_COUNT) {
             json_object *counter = NULL;
             if (!json_object_object_get_ex(frame->json_obj, "Count", &counter))
-                cli_jsonint(frame->json_obj, "Count", 1);
+                ret = cli_jsonint(frame->json_obj, "Count", 1);
             else
-                cli_jsonint(frame->json_obj, "Count", json_object_get_int(counter) + 1);
+                ret = cli_jsonint(frame->json_obj, "Count", json_object_get_int(counter) + 1);
+            if (ret != CL_SUCCESS) {
+                msxml_stream_fail(state, ret, "MSXML JSON count metadata could not be recorded");
+                return;
+            }
         }
 
         if (keyinfo->type & MSXML_JSON_MULTI) {
@@ -1103,8 +1316,14 @@ static void msxml_sax_start_element_ns(void *arg, const xmlChar *localname, cons
         }
     }
 
-    if (nb_attributes > MAX_ATTRIBS)
-        nb_attributes = MAX_ATTRIBS;
+    if (nb_attributes < 0 || (nb_attributes > 0 && !attributes)) {
+        msxml_stream_fail(state, CL_EPARSE, "MSXML attribute metadata was malformed");
+        return;
+    }
+    if (nb_attributes > MAX_ATTRIBS) {
+        msxml_stream_fail(state, CL_EPARSE, "MSXML element exceeded the bounded attribute limit");
+        return;
+    }
 
     for (i = 0; i < nb_attributes; i++) {
         const xmlChar *attr_name   = attributes[5 * i];
@@ -1127,8 +1346,13 @@ static void msxml_sax_start_element_ns(void *arg, const xmlChar *localname, cons
             msxml_stream_fail(state, CL_EMEM, "MSXML JSON attribute object allocation failed");
             return;
         }
-        for (i = 0; i < frame->num_attribs; i++)
-            cli_jsonstr(json_attrs, frame->attribs[i].key, frame->attribs[i].value);
+        for (i = 0; i < frame->num_attribs; i++) {
+            ret = cli_jsonstr(json_attrs, frame->attribs[i].key, frame->attribs[i].value);
+            if (ret != CL_SUCCESS) {
+                msxml_stream_fail(state, ret, "MSXML JSON attribute metadata could not be recorded");
+                return;
+            }
+        }
     }
 
     if (keyinfo->type & MSXML_SCAN_CB) {
@@ -1155,6 +1379,9 @@ static void msxml_sax_characters(void *arg, const xmlChar *ch, int len)
     cl_error_t ret;
 
     if (!state || !ch || len <= 0 || state->ret != CL_SUCCESS || state->skipped_depth || state->depth == 0)
+        return;
+
+    if (msxml_stream_checktimelimit(state, "MSXML character processing reached the configured time limit") != CL_SUCCESS)
         return;
 
     frame = &state->frames[state->depth - 1];
@@ -1193,6 +1420,9 @@ static void msxml_sax_end_element_ns(void *arg, const xmlChar *localname, const 
     if (!state || state->ret == CL_VIRUS || state->ret == CL_BREAK || state->ret != CL_SUCCESS)
         return;
 
+    if (msxml_stream_checktimelimit(state, "MSXML element processing reached the configured time limit") != CL_SUCCESS)
+        return;
+
     if (state->skipped_depth) {
         state->skipped_depth--;
         return;
@@ -1219,6 +1449,9 @@ static void msxml_sax_comment(void *arg, const xmlChar *value)
     cl_error_t ret;
 
     if (!state || !value || state->ret != CL_SUCCESS || state->skipped_depth || state->depth == 0)
+        return;
+
+    if (msxml_stream_checktimelimit(state, "MSXML comment processing reached the configured time limit") != CL_SUCCESS)
         return;
 
     frame = &state->frames[state->depth - 1];
@@ -1263,6 +1496,15 @@ cl_error_t cli_msxml_parse_document_streaming(cli_ctx *ctx, fmap_t *map, const s
 
     if (!ctx || !map || !keys)
         return CL_ENULLARG;
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if ((flags & MSXML_FLAG_JSON) && !ctx->options)
+        return CL_ENULLARG;
+
+    if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "MSXML streaming inspection reached the configured time limit");
+        return CL_ETIMEOUT;
+    }
 
     if (!mxctx) {
         memset(&reserve, 0, sizeof(reserve));
@@ -1306,6 +1548,9 @@ cl_error_t cli_msxml_parse_document_streaming(cli_ctx *ctx, fmap_t *map, const s
     memset(&input, 0, sizeof(input));
     input.map = map;
     for (;;) {
+        if (msxml_stream_checktimelimit(&state, "MSXML streaming inspection reached the configured time limit") != CL_SUCCESS)
+            break;
+
         nread = msxml_read_cb(&input, (char *)buffer, sizeof(buffer));
         if (nread < 0) {
             msxml_stream_fail(&state, CL_EREAD, "MSXML fmap input could not be read completely");
@@ -1341,5 +1586,18 @@ cl_error_t cli_msxml_parse_document_streaming(cli_ctx *ctx, fmap_t *map, const s
 
     if (state.ret == CL_BREAK)
         state.ret = CL_SUCCESS;
-    return state.ret;
+    return msxml_reconcile_status(ctx, state.ret);
+}
+
+static int msxml_attribute_limit_exceeded(cli_ctx *ctx, xmlTextReaderPtr reader, int num_attribs)
+{
+    /* A callback receives the complete attribute set as its metadata contract.
+     * Do not silently truncate a valid element when the fixed callback
+     * representation is full. The reader is still positioned on the last
+     * retained attribute, so one additional advance detects an omission. */
+    if (num_attribs == MAX_ATTRIBS && xmlTextReaderMoveToNextAttribute(reader) == 1) {
+        cli_mark_scan_incomplete(ctx, "MSXML callback element exceeded the bounded attribute limit");
+        return 1;
+    }
+    return 0;
 }

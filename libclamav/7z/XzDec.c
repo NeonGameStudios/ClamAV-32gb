@@ -38,6 +38,18 @@ SRes BraState_SetProps(void *pp, const Byte *props, size_t propSize, ISzAlloc *a
 void BraState_Init(void *pp);
 SRes BraState_SetFromMethod(IStateCoder *p, UInt64 id, ISzAlloc *alloc);
 
+static int XzSha_Update(void **sha, const void *data, size_t size)
+{
+  if (!sha || !*sha || cl_update_hash(*sha, data, size) != 0) {
+    if (sha && *sha) {
+      cl_hash_destroy(*sha);
+      *sha = NULL;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 unsigned Xz_ReadVarInt(const Byte *p, size_t maxSize, UInt64 *value)
 {
   int i, limit;
@@ -49,7 +61,7 @@ unsigned Xz_ReadVarInt(const Byte *p, size_t maxSize, UInt64 *value)
     Byte b = p[i];
     *value |= (UInt64)(b & 0x7F) << (7 * i++);
     if ((b & 0x80) == 0)
-      return (b == 0 && i != 1) ? 0 : i;
+      return (b == 0 && i != 1) ? 0u : (unsigned)i;
   }
   return 0;
 }
@@ -305,8 +317,8 @@ static SRes Lzma2State_Code(void *pp, Byte *dest, SizeT *destLen, const Byte *sr
     int srcWasFinished, ECoderFinishMode finishMode, int *wasFinished)
 {
   ELzmaStatus status;
-  /* ELzmaFinishMode fm = (finishMode == LZMA_FINISH_ANY) ? LZMA_FINISH_ANY : LZMA_FINISH_END; */
-  SRes res = Lzma2Dec_DecodeToBuf((CLzma2Dec *)pp, dest, destLen, src, srcLen, finishMode, &status);
+  ELzmaFinishMode fm = (finishMode == CODER_FINISH_ANY) ? LZMA_FINISH_ANY : LZMA_FINISH_END;
+  SRes res = Lzma2Dec_DecodeToBuf((CLzma2Dec *)pp, dest, destLen, src, srcLen, fm, &status);
   UNUSEDPARAM(srcWasFinished);
   *wasFinished = (status == LZMA_STATUS_FINISHED_WITH_MARK);
   return res;
@@ -499,7 +511,7 @@ SRes Xz_ParseHeader(CXzStreamFlags *p, const Byte *buf)
 {
   *p = (CXzStreamFlags)GetBe16(buf + XZ_SIG_SIZE);
   if (CrcCalc(buf + XZ_SIG_SIZE, XZ_STREAM_FLAGS_SIZE) !=
-      GetUi32(buf + XZ_SIG_SIZE + XZ_STREAM_FLAGS_SIZE))
+      (UInt32)GetUi32(buf + XZ_SIG_SIZE + XZ_STREAM_FLAGS_SIZE))
     return SZ_ERROR_NO_ARCHIVE;
   return XzFlags_IsSupported(*p) ? SZ_OK : SZ_ERROR_UNSUPPORTED;
 }
@@ -508,14 +520,15 @@ static Bool Xz_CheckFooter(CXzStreamFlags flags, UInt64 indexSize, const Byte *b
 {
   return
       indexSize == (((UInt64)GetUi32(buf + 4) + 1) << 2) &&
-      (GetUi32(buf) == CrcCalc(buf + 4, 6) &&
+      ((UInt32)GetUi32(buf) == CrcCalc(buf + 4, 6) &&
       flags == GetBe16(buf + 8) &&
       memcmp(buf + 10, XZ_FOOTER_SIG, XZ_FOOTER_SIG_SIZE) == 0);
 }
 
 #define READ_VARINT_AND_CHECK(buf, pos, size, res) \
-  { unsigned s = Xz_ReadVarInt(buf + pos, size - pos, res); \
-  if (s == 0) return SZ_ERROR_ARCHIVE; pos += s; }
+  do { unsigned s = Xz_ReadVarInt(buf + pos, size - pos, res); \
+  if (s == 0) return SZ_ERROR_ARCHIVE; \
+  pos += s; } while (0)
 
 
 SRes XzBlock_Parse(CXzBlock *p, const Byte *header)
@@ -524,7 +537,7 @@ SRes XzBlock_Parse(CXzBlock *p, const Byte *header)
   int numFilters, i;
   UInt32 headerSize = (UInt32)header[0] << 2;
 
-  if (CrcCalc(header, headerSize) != GetUi32(header + headerSize))
+  if (CrcCalc(header, headerSize) != (UInt32)GetUi32(header + headerSize))
     return SZ_ERROR_ARCHIVE;
 
   pos = 1;
@@ -571,7 +584,7 @@ SRes XzBlock_Parse(CXzBlock *p, const Byte *header)
   return SZ_OK;
 }
 
-SRes XzDec_Init(CMixCoder *p, const CXzBlock *block)
+static SRes XzDec_Init(CMixCoder *p, const CXzBlock *block)
 {
   int i;
   Bool needReInit = True;
@@ -611,6 +624,8 @@ SRes XzUnpacker_Create(CXzUnpacker *p, ISzAlloc *alloc)
   p->numStreams = 0;
   p->numBlocks = 0;
   p->padSize = 0;
+  p->sha = NULL;
+  p->check.sha = NULL;
   return SZ_OK;
 }
 
@@ -648,7 +663,8 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
       }
 
       res = MixCoder_Code(&p->decoder, dest, &destLen2, src, &srcLen2, False, finishMode, status);
-      XzCheck_Update(&p->check, dest, destLen2);
+      if (XzCheck_Update(&p->check, dest, destLen2) != 0)
+        return SZ_ERROR_CRC;
 
       (*srcLen) += srcLen2;
       src += srcLen2;
@@ -665,8 +681,8 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
         Byte temp[32];
         unsigned num = Xz_WriteVarInt(temp, p->packSize + p->blockHeaderSize + XzFlags_GetCheckSize(p->streamFlags));
         num += Xz_WriteVarInt(temp + num, p->unpackSize);
-        if ((p->sha))
-            cl_update_hash(p->sha, temp, num);
+        if ((p->sha) && XzSha_Update(&p->sha, temp, num) != 0)
+          return SZ_ERROR_CRC;
         p->indexSize += num;
         p->numBlocks++;
 
@@ -702,6 +718,8 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
           RINOK(Xz_ParseHeader(&p->streamFlags, p->buf));
           p->state = XZ_STATE_BLOCK_HEADER;
           p->sha = cl_hash_init("sha2-256");
+          if (!(p->sha))
+            return SZ_ERROR_MEM;
           p->indexSize = 0;
           p->numBlocks = 0;
           p->pos = 0;
@@ -721,8 +739,13 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
             p->indexPos = p->indexPreSize;
             p->indexSize += p->indexPreSize;
             if ((p->sha)) {
-                cl_finish_hash(p->sha, p->shaDigest);
+                if (cl_finish_hash(p->sha, p->shaDigest) != 0) {
+                    p->sha = NULL;
+                    return SZ_ERROR_CRC;
+                }
                 p->sha = cl_hash_init("sha2-256");
+                if (!(p->sha))
+                  return SZ_ERROR_MEM;
             }
             p->crc = CrcUpdate(CRC_INIT_VAL, p->buf, p->indexPreSize);
             p->state = XZ_STATE_STREAM_INDEX;
@@ -778,8 +801,13 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
             Byte digest[XZ_CHECK_SIZE_MAX];
             p->state = XZ_STATE_BLOCK_HEADER;
             p->pos = 0;
-            if (XzCheck_Final(&p->check, digest) && memcmp(digest, p->buf, checkSize) != 0)
-              return SZ_ERROR_CRC;
+            {
+              int checkStatus = XzCheck_Final(&p->check, digest);
+              if (checkStatus < 0)
+                return SZ_ERROR_CRC;
+              if (checkStatus > 0 && memcmp(digest, p->buf, checkSize) != 0)
+                return SZ_ERROR_CRC;
+            }
           }
         }
         break;
@@ -801,8 +829,8 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
             if (srcRem > cur)
               srcRem = (SizeT)cur;
             p->crc = CrcUpdate(p->crc, src, srcRem);
-            if ((p->sha))
-                cl_update_hash(p->sha, (void *)src, srcRem);
+            if ((p->sha) && XzSha_Update(&p->sha, src, srcRem) != 0)
+              return SZ_ERROR_CRC;
             (*srcLen) += srcRem;
             src += srcRem;
             p->indexPos += srcRem;
@@ -825,7 +853,10 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
             p->indexSize += 4;
             p->pos = 0;
             if ((p->sha)) {
-                cl_finish_hash(p->sha, digest);
+                if (cl_finish_hash(p->sha, digest) != 0) {
+                    p->sha = NULL;
+                    return SZ_ERROR_CRC;
+                }
                 p->sha = NULL;
             }
 
@@ -847,7 +878,7 @@ SRes XzUnpacker_Code(CXzUnpacker *p, Byte *dest, SizeT *destLen,
         {
           p->state = XZ_STATE_STREAM_FOOTER;
           p->pos = 0;
-          if (CRC_GET_DIGEST(p->crc) != GetUi32(p->buf))
+          if (CRC_GET_DIGEST(p->crc) != (UInt32)GetUi32(p->buf))
             return SZ_ERROR_CRC;
         }
         break;

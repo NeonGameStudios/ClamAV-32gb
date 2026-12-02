@@ -125,6 +125,10 @@ struct bc_buffer {
     unsigned size;
     unsigned write_cursor;
     uint64_t read_cursor;
+    fmap_t *map_read_fmap;
+    uint64_t map_read_offset;
+    uint32_t map_read_length;
+    unsigned int map_read_locked : 1;
 };
 
 struct bc_inflate {
@@ -198,6 +202,7 @@ struct cli_bc_ctx {
     void *ctx;
     uint64_t written;
     uint64_t temporary_reserved;
+    unsigned output_failed;
     unsigned filewritten;
     unsigned found;
     unsigned ninflates;
@@ -215,6 +220,12 @@ struct cli_bc_ctx {
     unsigned line;
     unsigned col;
     mpool_t *mpool;
+#if !USE_MPOOL
+    /* The no-mmap allocator has no arena to reclaim bytecode API buffers.
+     * Keep ownership in the context so a hook reset cannot leak them. */
+    void **mallocs;
+    size_t nmallocs;
+#endif
     struct bc_inflate *inflates;
     struct bc_lzma *lzmas;
     struct bc_bzip2 *bzip2s;

@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <conv.h>
+#include <stddef.h>
 #include <zlib.h>
 #include <openssl/evp.h>
 #ifdef HAVE_UNISTD_H
@@ -60,6 +61,24 @@
 #else
 #define ole2_listmsg(...) ;
 #endif
+
+static cl_error_t ole2_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret = cli_checktimelimit(ctx);
+
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
+static inline cl_error_t ole2_record_metadata(cli_ctx *ctx, cl_error_t ret, const char *reason)
+{
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
 
 #define ole2_endian_convert_16(v) le16_to_host((uint16_t)(v))
 #define ole2_endian_convert_32(v) le32_to_host((uint32_t)(v))
@@ -122,8 +141,9 @@ typedef struct ole2_header_tag {
     bool has_xlm;
     bool has_image;
 
-    hwp5_header_t *is_hwp; // This value MUST be last in this structure,
-                           // otherwise you will get short file reads.
+    hwp5_header_t *is_hwp;
+    cli_ctx *ctx;
+    cl_error_t read_status;
 
 } ole2_header_t;
 
@@ -149,8 +169,7 @@ typedef struct property_tag {
     uint32_t mod_lowdate __attribute__((packed));
     uint32_t mod_highdate __attribute__((packed));
     uint32_t start_block __attribute__((packed));
-    uint32_t size __attribute__((packed));
-    unsigned char reserved[4];
+    uint64_t size __attribute__((packed));
 } property_t;
 
 /*
@@ -280,7 +299,11 @@ char *cli_ole2_get_property_name2(const char *name, int size)
     int i, j;
     char *newname = NULL;
 
-    if ((name[0] == 0 && name[1] == 0) || size <= 0 || size > 128) {
+    if (name == NULL || size < 2 || size > 128) {
+        return NULL;
+    }
+
+    if (name[0] == 0 && name[1] == 0) {
         return NULL;
     }
 
@@ -300,10 +323,10 @@ char *cli_ole2_get_property_name2(const char *name, int size)
             newname[j++] = tolower(name[i]);
         } else {
             // Non-printable. Expand to something unique and printable.
-            if (name[i] < 10 && name[i] >= 0 && name[i + 1] == 0) {
+            if ((unsigned char)name[i] < 10 && name[i + 1] == 0) {
                 // Single digit (next byte is NULL)
                 newname[j++] = '_';
-                newname[j++] = name[i] + '0';
+                newname[j++] = (unsigned char)name[i] + '0';
             } else {
                 // Two digits (next byte is not NULL)
                 const uint16_t x = (((uint16_t)name[i]) << 8) | name[i + 1];
@@ -403,7 +426,7 @@ print_ole2_property(property_t *property)
             strncat(spam, " u  ", sizeof(spam) - 1 - strlen(spam));
     }
     spam[sizeof(spam) - 1] = '\0';
-    cli_dbgmsg("%s size:0x%.8x flags:0x%.8x\n", spam, property->size, property->user_flags);
+    cli_dbgmsg("%s size:0x%.16llx flags:0x%.8x\n", spam, (unsigned long long)property->size, property->user_flags);
 }
 
 static void
@@ -439,13 +462,72 @@ print_ole2_header(ole2_header_t *hdr)
     return;
 }
 
+static void ole2_mark_block_read_failure(ole2_header_t *hdr, cl_error_t status)
+{
+    if (hdr == NULL)
+        return;
+
+    if (hdr->read_status == CL_SUCCESS)
+        hdr->read_status = status;
+
+    if (hdr->ctx != NULL) {
+        if (status == CL_EREAD)
+            cli_mark_scan_incomplete(hdr->ctx, "OLE2 sector block could not be read completely");
+        else
+            cli_mark_scan_incomplete(hdr->ctx, "OLE2 sector block is truncated");
+    }
+}
+
+static bool ole2_check_chain_time_limit(ole2_header_t *hdr, const char *reason)
+{
+    cl_error_t status;
+
+    if (hdr == NULL || hdr->ctx == NULL)
+        return true;
+
+    status = ole2_checktimelimit(hdr->ctx, reason);
+    if (status != CL_SUCCESS) {
+        if (hdr->read_status == CL_SUCCESS)
+            hdr->read_status = status;
+        return false;
+    }
+
+    return true;
+}
+
+/* fmap_need_off_once() uses NULL for both an unavailable range and a failed
+ * backing read. Keep the bounded encryption probe fail-visible without
+ * borrowing the whole remaining OLE2 map. */
+static const uint8_t *ole2_need_range(ole2_header_t *hdr, size_t offset, size_t length, cl_error_t *read_status)
+{
+    const uint8_t *ptr;
+
+    if (read_status != NULL)
+        *read_status = CL_EPARSE;
+    if (hdr == NULL || hdr->map == NULL || length == 0 || offset > hdr->m_length ||
+        length > hdr->m_length - offset)
+        return NULL;
+
+    ptr = fmap_need_off_once(hdr->map, offset, length);
+    if (ptr == NULL) {
+        if (read_status != NULL)
+            *read_status = CL_EREAD;
+        return NULL;
+    }
+
+    if (read_status != NULL)
+        *read_status = CL_SUCCESS;
+    return ptr;
+}
+
 static bool ole2_read_block(ole2_header_t *hdr, void *buff, size_t size, int32_t blockno)
 {
     uint64_t block_offset;
     size_t offset;
     const void *pblock;
 
-    if (blockno < 0) {
+    if (hdr == NULL || buff == NULL || size == 0 || blockno < 0) {
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
         return false;
     }
 
@@ -455,15 +537,16 @@ static bool ole2_read_block(ole2_header_t *hdr, void *buff, size_t size, int32_t
     block_offset = ((uint64_t)(uint32_t)blockno << hdr->log2_big_block_size) +
                    MAX(512, (uint64_t)1 << hdr->log2_big_block_size);
     if (block_offset > SIZE_MAX || (size_t)block_offset >= hdr->m_length) {
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
         return false;
     }
     offset = (size_t)block_offset;
     if (size > hdr->m_length - offset) {
-        /* bb#11369 - ole2 files may not be a block multiple in size */
-        memset(buff, 0, size);
-        size = hdr->m_length - offset;
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
+        return false;
     }
     if (!(pblock = fmap_need_off_once(hdr->map, offset, size))) {
+        ole2_mark_block_read_failure(hdr, CL_EREAD);
         return false;
     }
     memcpy(buff, pblock, size);
@@ -476,12 +559,14 @@ ole2_get_next_bat_block(ole2_header_t *hdr, int32_t current_block)
     int32_t bat_array_index;
     uint32_t bat[128];
 
-    if (current_block < 0) {
+    if (hdr == NULL || current_block < 0) {
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
         return -1;
     }
     bat_array_index = current_block / 128;
-    if (bat_array_index > hdr->bat_count) {
+    if (hdr->bat_count <= 0 || bat_array_index >= hdr->bat_count) {
         cli_dbgmsg("bat_array index error\n");
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
         return -10;
     }
     if (!ole2_read_block(hdr, &bat, 512,
@@ -497,7 +582,8 @@ ole2_get_next_xbat_block(ole2_header_t *hdr, int32_t current_block)
     int32_t xbat_index, xbat_block_index, bat_index, bat_blockno;
     uint32_t xbat[128], bat[128];
 
-    if (current_block < 0) {
+    if (hdr == NULL || current_block < 0) {
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
         return -1;
     }
     xbat_index = current_block / 128;
@@ -509,6 +595,13 @@ ole2_get_next_xbat_block(ole2_header_t *hdr, int32_t current_block)
     xbat_block_index = (xbat_index - 109) / 127;
     bat_blockno      = (xbat_index - 109) % 127;
 
+    if (hdr->xbat_count <= 0 || hdr->xbat_start < 0 ||
+        xbat_block_index >= hdr->xbat_count) {
+        cli_dbgmsg("xbat index error\n");
+        ole2_mark_block_read_failure(hdr, CL_EPARSE);
+        return -1;
+    }
+
     bat_index = current_block % 128;
 
     if (!ole2_read_block(hdr, &xbat, 512, hdr->xbat_start)) {
@@ -516,6 +609,8 @@ ole2_get_next_xbat_block(ole2_header_t *hdr, int32_t current_block)
     }
     /* Follow the chain of XBAT blocks */
     while (xbat_block_index > 0) {
+        if (!ole2_check_chain_time_limit(hdr, "OLE2 XBAT chain traversal reached the configured time limit"))
+            return -1;
         if (!ole2_read_block(hdr, &xbat, 512,
                              ole2_endian_convert_32(xbat[127]))) {
             return -1;
@@ -554,6 +649,8 @@ ole2_get_next_sbat_block(ole2_header_t *hdr, int32_t current_block)
     current_bat_block = hdr->sbat_start;
     iter              = current_block / 128;
     while (iter > 0) {
+        if (!ole2_check_chain_time_limit(hdr, "OLE2 small-block allocation chain traversal reached the configured time limit"))
+            return -1;
         current_bat_block = ole2_get_next_block_number(hdr, current_bat_block);
         iter--;
     }
@@ -578,6 +675,8 @@ static bool ole2_get_sbat_data_block(ole2_header_t *hdr, void *buff, int32_t sba
     block_count   = sbat_index / (1 << (hdr->log2_big_block_size - hdr->log2_small_block_size));
     current_block = hdr->sbat_root_start;
     while (block_count > 0) {
+        if (!ole2_check_chain_time_limit(hdr, "OLE2 small-block allocation chain traversal reached the configured time limit"))
+            return false;
         current_block = ole2_get_next_block_number(hdr, current_block);
         block_count--;
     }
@@ -616,10 +715,10 @@ static void ole2_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
 
     cli_mark_scan_incomplete(ctx, reason);
     /* A cleanup failure after a detection must not hide the detection.  A
-     * normal or CL_BREAK completion, however, is no longer a valid clean
-     * result once the extracted stream cannot be closed or removed. */
-    if ((*status == CL_SUCCESS) || (*status == CL_BREAK))
-        *status = failure;
+     * normal, verified, or CL_BREAK completion, however, is no longer a
+     * valid clean result once the extracted stream cannot be closed or
+     * removed. */
+    *status = cli_merge_cleanup_status(*status, failure);
 }
 
 /*
@@ -720,6 +819,11 @@ const uint16_t XLS_XOR_OBFUSCATION    = 0;
 const uint16_t XLS_RC4_ENCRYPTION     = 1;
 const uint32_t MINISTREAM_CUTOFF_SIZE = 0x1000;
 
+/* Encryption metadata is variable-length, but its standard CSP name and
+ * verifier are small. Keep the optional probe bounded instead of borrowing
+ * the entire remaining OLE2 map as one contiguous window. */
+#define OLE2_ENCRYPTION_INFO_READ_WINDOW (64U * 1024U)
+
 static size_t get_stream_data_offset(ole2_header_t *hdr, const property_t *word_block, uint32_t sector)
 {
     const uint64_t offset      = (uint64_t)1 << hdr->log2_big_block_size;
@@ -743,23 +847,28 @@ static size_t get_stream_data_offset(ole2_header_t *hdr, const property_t *word_
  * https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/26fb6c06-4e5c-4778-ab4e-edbf26a545bb
  * for more information.
  */
-static void test_for_encryption(const property_t *word_block, ole2_header_t *hdr, encryption_status_t *pEncryptionStatus)
+static cl_error_t test_for_encryption(const property_t *word_block, ole2_header_t *hdr, encryption_status_t *pEncryptionStatus)
 {
 
     const uint8_t *ptr = NULL;
     fib_base_t fib     = {0};
+    cl_error_t read_status;
 
     size_t fib_offset = get_stream_data_offset(hdr, word_block, word_block->start_block);
 
     if (fib_offset > hdr->m_length || sizeof(fib_base_t) > hdr->m_length - fib_offset) {
         cli_dbgmsg("ERROR: Invalid offset for File Information Block %zu (0x%zx)\n", fib_offset, fib_offset);
-        return;
+        cli_mark_scan_incomplete(hdr->ctx, "OLE2 WordDocument encryption header is truncated");
+        return CL_EPARSE;
     }
 
-    ptr = fmap_need_off_once(hdr->map, fib_offset, sizeof(fib_base_t));
+    ptr = ole2_need_range(hdr, fib_offset, sizeof(fib_base_t), &read_status);
     if (NULL == ptr) {
         cli_dbgmsg("ERROR: Invalid offset for File Information Block %zu (0x%zx)\n", fib_offset, fib_offset);
-        return;
+        cli_mark_scan_incomplete(hdr->ctx, read_status == CL_EREAD
+                                             ? "OLE2 WordDocument encryption header could not be read completely"
+                                             : "OLE2 WordDocument encryption header is truncated");
+        return read_status;
     }
     copy_fib_base(&fib, ptr);
 
@@ -767,7 +876,7 @@ static void test_for_encryption(const property_t *word_block, ole2_header_t *hdr
 
     if (FIB_BASE_IDENTIFIER != fib.wIdent) {
         cli_dbgmsg("ERROR: Invalid identifier for File Information Block %d (0x%x)\n", fib.wIdent, fib.wIdent);
-        return;
+        return CL_SUCCESS;
     }
 
     /*TODO: Look into whether or not it's possible to determine the xor key when
@@ -779,11 +888,13 @@ static void test_for_encryption(const property_t *word_block, ole2_header_t *hdr
     if (is_obfuscated(&fib)) {
         pEncryptionStatus->encryption_type = XOR_OBFUSCATION;
     }
+
+    return CL_SUCCESS;
 }
 
 static size_t read_uint16(const uint8_t *const ptr, uint32_t ptr_size, uint32_t *idx, uint16_t *dst)
 {
-    if (*idx + sizeof(uint16_t) >= ptr_size) {
+    if (*idx > ptr_size || ptr_size - *idx < sizeof(uint16_t)) {
         return 0;
     }
 
@@ -817,6 +928,11 @@ static bool find_file_pass(const uint8_t *const ptr, uint32_t ptr_size, uint32_t
             return true;
         }
 
+        /* The length belongs to the current bounded BIFF window. Reject a
+         * wrapped or out-of-range skip before the next field read. */
+        if (*idx > ptr_size || size > ptr_size - *idx) {
+            return false;
+        }
         *idx += size;
     }
 
@@ -828,43 +944,51 @@ static bool find_file_pass(const uint8_t *const ptr, uint32_t ptr_size, uint32_t
  * Search for the FilePass structure.
  * https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/cf9ae8d5-4e8c-40a2-95f1-3b31f16b5529
  */
-static void test_for_xls_encryption(const property_t *word_block, ole2_header_t *hdr, encryption_status_t *pEncryptionStatus)
+static cl_error_t test_for_xls_encryption(const property_t *word_block, ole2_header_t *hdr, encryption_status_t *pEncryptionStatus)
 {
     uint16_t tmp16;
     uint32_t idx;
+    cl_error_t read_status;
 
     size_t stream_data_offset = get_stream_data_offset(hdr, word_block, word_block->start_block);
 
-    uint32_t block_size      = (1 << hdr->log2_big_block_size);
-    const uint8_t *const ptr = fmap_need_off_once(hdr->map, stream_data_offset, block_size);
+    size_t block_size         = (size_t)1 << hdr->log2_big_block_size;
+    const uint8_t *const ptr  = ole2_need_range(hdr, stream_data_offset, block_size, &read_status);
     if (NULL == ptr) {
         cli_dbgmsg("ERROR: Invalid offset for File Information Block %zu (0x%zx)\n", stream_data_offset, stream_data_offset);
-        return;
+        cli_mark_scan_incomplete(hdr->ctx, read_status == CL_EREAD
+                                             ? "OLE2 WorkBook encryption block could not be read completely"
+                                             : "OLE2 WorkBook encryption block is truncated");
+        return read_status;
     }
 
     /*Validate keyword*/
     idx = 0;
     if (sizeof(uint16_t) != read_uint16(ptr, block_size, &idx, &tmp16)) {
-        return;
+        return CL_SUCCESS;
     }
 
     /*Invalid keyword*/
     if (2057 != tmp16) {
-        return;
+        return CL_SUCCESS;
     }
 
     /*Skip past this size.*/
     if (sizeof(uint16_t) != read_uint16(ptr, block_size, &idx, &tmp16)) {
-        return;
+        return CL_SUCCESS;
+    }
+    if (idx > block_size || tmp16 > block_size - idx) {
+        cli_mark_scan_incomplete(hdr->ctx, "OLE2 WorkBook encryption record is truncated");
+        return CL_EPARSE;
     }
     idx += tmp16;
 
     if (!find_file_pass(ptr, block_size, &idx)) {
-        return;
+        return CL_SUCCESS;
     }
 
     if (sizeof(uint16_t) != read_uint16(ptr, block_size, &idx, &tmp16)) {
-        return;
+        return CL_SUCCESS;
     }
 
     if (XLS_RC4_ENCRYPTION == tmp16) {
@@ -874,6 +998,8 @@ static void test_for_xls_encryption(const property_t *word_block, ole2_header_t 
         pEncryptionStatus->encryption_type = XOR_OBFUSCATION;
         pEncryptionStatus->encrypted       = true;
     }
+
+    return CL_SUCCESS;
 }
 
 /**
@@ -912,11 +1038,13 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
 
     if (rec_level > 100) {
         cli_dbgmsg("OLE2: fixed recursion limit reached (max: 100)\n");
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree recursion limit reached");
         cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxRecursion", CL_EMAXREC);
         return CL_EMAXREC;
     }
     if (*file_count > 100000) {
         cli_dbgmsg("OLE2: fixed file limit reached (max: 100000)\n");
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree file limit reached");
         cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles", CL_EMAXFILES);
         return CL_EMAXFILES;
     }
@@ -925,12 +1053,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
         // Note: engine->max_recursion_level is re-purposed here out of convenience.
         //       ole2 recursion does not leverage the ctx->recursion_stack stack.
         cli_dbgmsg("OLE2: Recursion limit reached (max: %d)\n", ctx->engine->max_recursion_level);
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree recursion limit reached");
         cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxRecursion", CL_EMAXREC);
         return CL_EMAXREC;
     }
 
     // push the 'root' node for the level onto the local list
     if ((ret = ole2_list_push(&node_list, prop_index)) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
         ole2_list_delete(&node_list);
         return ret;
     }
@@ -938,7 +1068,13 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
     while (!ole2_list_is_empty(&node_list)) {
         ole2_listmsg("within working loop, worklist size: %d\n", ole2_list_size(&node_list));
 
+        if (ole2_checktimelimit(ctx, "OLE2 property-tree traversal reached the configured time limit") != CL_SUCCESS) {
+            ole2_list_delete(&node_list);
+            return CL_ETIMEOUT;
+        }
+
         if (cli_json_timeout_cycle_check(ctx, &toval) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "OLE2 property-tree traversal reached the JSON timeout limit");
             ole2_list_delete(&node_list);
             return CL_ETIMEOUT;
         }
@@ -957,6 +1093,11 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
         // read in the sector referenced by the current index
         idx = curindex / 4;
         for (i = 0; i < idx; i++) {
+            if (ole2_checktimelimit(ctx, "OLE2 property-sector traversal reached the configured time limit") != CL_SUCCESS) {
+                ole2_list_delete(&node_list);
+                return CL_ETIMEOUT;
+            }
+
             current_block = ole2_get_next_block_number(hdr, current_block);
             if (current_block < 0) {
                 cli_dbgmsg("OLE2: property sector chain could not be read\n");
@@ -990,9 +1131,16 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
         prop_block[idx].mod_lowdate     = ole2_endian_convert_32(prop_block[idx].mod_lowdate);
         prop_block[idx].mod_highdate    = ole2_endian_convert_32(prop_block[idx].mod_highdate);
         prop_block[idx].start_block     = ole2_endian_convert_32(prop_block[idx].start_block);
-        prop_block[idx].size            = ole2_endian_convert_32(prop_block[idx].size);
+        prop_block[idx].size            = ole2_endian_convert_64(prop_block[idx].size);
 
-        if ((64 < prop_block[idx].name_size) || (prop_block[idx].name_size % 2)) {
+        /* A zero name length is reserved for unused directory entries.  Every
+         * live root, storage, and stream entry has an even, nonzero length
+         * that includes its UTF-16 terminator.  Reject a live entry that would
+         * otherwise reach the handlers with no representable name. */
+        if ((prop_block[idx].name_size < 2) ||
+            (64 < prop_block[idx].name_size) ||
+            (prop_block[idx].name_size % 2) ||
+            (prop_block[idx].name[prop_block[idx].name_size - 2] != 0)) {
             cli_dbgmsg("ERROR: Invalid name_size %d\n", prop_block[idx].name_size);
             cli_mark_scan_incomplete(ctx, "OLE2 property tree contains an invalid name length");
             ole2_list_delete(&node_list);
@@ -1000,11 +1148,23 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
         }
 
         if (0 == ole2_cmp_name(prop_block[idx].name, prop_block[idx].name_size, "WORDDocument")) {
-            test_for_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            ret = test_for_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            if (ret != CL_SUCCESS) {
+                ole2_list_delete(&node_list);
+                return ret;
+            }
         } else if (0 == ole2_cmp_name(prop_block[idx].name, prop_block[idx].name_size, "WorkBook")) {
-            test_for_xls_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            ret = test_for_xls_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            if (ret != CL_SUCCESS) {
+                ole2_list_delete(&node_list);
+                return ret;
+            }
         } else if (0 == ole2_cmp_name(prop_block[idx].name, prop_block[idx].name_size, "PowerPoint Document")) {
-            test_for_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            ret = test_for_encryption(&(prop_block[idx]), hdr, pEncryptionStatus);
+            if (ret != CL_SUCCESS) {
+                ole2_list_delete(&node_list);
+                return ret;
+            }
         } else if (0 == ole2_cmp_name(prop_block[idx].name, prop_block[idx].name_size, "EncryptionInfo")) {
             pEncryptionStatus->encrypted = true;
         } else if (0 == ole2_cmp_name(prop_block[idx].name, prop_block[idx].name_size, "EncryptedPackage")) {
@@ -1055,12 +1215,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                 }
                 if ((int)(prop_block[idx].prev) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].prev)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
                 }
                 if ((int)(prop_block[idx].next) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].next)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
@@ -1070,12 +1232,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                 ole2_listmsg("file node\n");
                 if (ctx && ctx->engine->maxfiles && ((*file_count > ctx->engine->maxfiles) || (ctx->scannedfiles > ctx->engine->maxfiles - *file_count))) {
                     cli_dbgmsg("OLE2: files limit reached (max: %u)\n", ctx->engine->maxfiles);
+                    cli_mark_scan_incomplete(ctx, "OLE2 property-tree file limit reached");
                     cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles", CL_EMAXFILES);
                     ole2_list_delete(&node_list);
                     return CL_EMAXFILES;
                 }
                 if (*file_count >= 100000) {
                     cli_dbgmsg("OLE2: fixed file limit reached (max: 100000)\n");
+                    cli_mark_scan_incomplete(ctx, "OLE2 property-tree file limit reached");
                     cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles", CL_EMAXFILES);
                     ole2_list_delete(&node_list);
                     return CL_EMAXFILES;
@@ -1083,10 +1247,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                 bool within_limits     = true;
                 const char *limit_name = NULL;
 
-                if (ctx && ctx->engine->maxfilesize && (uint64_t)prop_block[idx].size > ctx->engine->maxfilesize) {
+                if (prop_block[idx].size > SIZE_MAX) {
+                    cli_mark_scan_incomplete(ctx, "OLE2 stream size exceeds native coordinate capacity");
+                    ole2_list_delete(&node_list);
+                    return CL_EPARSE;
+                } else if (ctx && ctx->engine->maxfilesize && prop_block[idx].size > ctx->engine->maxfilesize) {
                     within_limits = false;
                     limit_name    = "Heuristics.Limits.Exceeded.MaxFileSize";
-                } else if (ctx && ctx->engine->maxscansize && (uint64_t)prop_block[idx].size > *scansize) {
+                } else if (ctx && ctx->engine->maxscansize && prop_block[idx].size > *scansize) {
                     within_limits = false;
                     limit_name    = "Heuristics.Limits.Exceeded.MaxScanSize";
                 }
@@ -1116,12 +1284,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                 }
                 if ((int)(prop_block[idx].prev) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].prev)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
                 }
                 if ((int)(prop_block[idx].next) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].next)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
@@ -1135,7 +1305,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                             name = cli_ole2_get_property_name2(prop_block[idx].name, prop_block[idx].name_size);
                             if (name) {
                                 if (!strcmp(name, "_xmlsignatures") || !strcmp(name, "_signatures")) {
-                                    cli_jsonbool(ctx->this_layer_metadata_json, "HasDigitalSignatures", 1);
+                                    ret = ole2_record_metadata(
+                                        ctx, cli_jsonbool(ctx->this_layer_metadata_json, "HasDigitalSignatures", 1),
+                                        "OLE2 digital-signature metadata could not be recorded");
+                                    if (ret != CL_SUCCESS) {
+                                        free(name);
+                                        ole2_list_delete(&node_list);
+                                        return ret;
+                                    }
                                 }
                                 free(name);
                             }
@@ -1145,6 +1322,7 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                     dirname = (char *)cli_max_malloc(strlen(dir) + 8);
                     if (!dirname) {
                         ole2_listmsg("OLE2: malloc failed for dirname\n");
+                        cli_mark_scan_incomplete(ctx, "OLE2 temporary directory name could not be allocated");
                         ole2_list_delete(&node_list);
                         return CL_EMEM;
                     }
@@ -1175,12 +1353,14 @@ static int ole2_walk_property_tree(ole2_header_t *hdr, const char *dir, int32_t 
                 }
                 if ((int)(prop_block[idx].prev) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].prev)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
                 }
                 if ((int)(prop_block[idx].next) != -1) {
                     if ((ret = ole2_list_push(&node_list, prop_block[idx].next)) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "OLE2 property-tree worklist could not be extended");
                         ole2_list_delete(&node_list);
                         return ret;
                     }
@@ -1211,7 +1391,8 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
     int ofd              = -1;
     char *hash           = NULL;
     bitset_t *blk_bitset = NULL;
-    uint32_t cnt         = 0;
+    uint32_t cnt                = 0;
+    uint64_t temporary_reserved = 0;
 
     UNUSEDPARAM(handler_ctx);
 
@@ -1220,6 +1401,13 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
         ret = CL_SUCCESS;
         goto done;
     }
+
+    ret = cli_scan_reserve_temporary(ctx, prop->size);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "OLE2 VBA stream exceeds temporary storage limits");
+        goto done;
+    }
+    temporary_reserved = prop->size;
 
     if (prop->name_size > 64) {
         cli_dbgmsg("OLE2 [handler_writefile]: property name too long: %d\n", prop->name_size);
@@ -1272,6 +1460,11 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
     }
 
     while ((current_block >= 0) && (len > 0)) {
+        if (ole2_checktimelimit(ctx, "OLE2 VBA stream traversal reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
+            break;
+        }
+
         if (current_block > (int32_t)hdr->max_block_no) {
             cli_dbgmsg("OLE2 [handler_writefile]: Max block number for file size exceeded: %d\n", current_block);
             cli_mark_scan_incomplete(ctx, "OLE2 VBA stream block chain is outside the input map");
@@ -1294,18 +1487,22 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
             break;
         }
 
-        if (prop->size < (int64_t)hdr->sbat_cutoff) {
+        if (prop->size < (uint64_t)hdr->sbat_cutoff) {
             /* Small block file */
             if (!ole2_get_sbat_data_block(hdr, buff, current_block)) {
                 cli_dbgmsg("OLE2 [handler_writefile]: ole2_get_sbat_data_block failed\n");
                 cli_mark_scan_incomplete(ctx, "OLE2 VBA stream small-block chain could not be read");
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
 
             /* buff now contains the block with N small blocks in it */
             offset = (((size_t)1) << hdr->log2_small_block_size) * (((size_t)current_block) % (((size_t)1) << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
 
+            if (ole2_checktimelimit(ctx, "OLE2 VBA stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                goto done;
+            }
             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
                 cli_mark_scan_incomplete(ctx, "OLE2 VBA stream could not be written completely");
                 ret = CL_EWRITE;
@@ -1314,14 +1511,22 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
 
             len -= MIN(len, 1 << hdr->log2_small_block_size);
             current_block = ole2_get_next_sbat_block(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
         } else {
             /* Big block file */
             if (!ole2_read_block(hdr, buff, 1 << hdr->log2_big_block_size, current_block)) {
                 cli_mark_scan_incomplete(ctx, "OLE2 VBA stream block could not be read");
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
 
+            if (ole2_checktimelimit(ctx, "OLE2 VBA stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                goto done;
+            }
             if (cli_writen(ofd, buff, MIN(len, (1 << hdr->log2_big_block_size))) != MIN(len, (1 << hdr->log2_big_block_size))) {
                 cli_mark_scan_incomplete(ctx, "OLE2 VBA stream could not be written completely");
                 ret = CL_EWRITE;
@@ -1329,6 +1534,10 @@ static cl_error_t handler_writefile(ole2_header_t *hdr, property_t *prop, const 
             }
 
             current_block = ole2_get_next_block_number(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
             len -= MIN(len, (1 << hdr->log2_big_block_size));
         }
     }
@@ -1343,12 +1552,14 @@ done:
     CLI_FREE_AND_SET_NULL(name);
     if (-1 != ofd) {
         if (close(ofd) == -1)
-            ole2_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "OLE2 VBA temporary output could not be closed");
+            ole2_note_cleanup_failure(ctx, &ret, CL_EWRITE, "OLE2 VBA temporary output could not be closed");
     }
     CLI_FREE_AND_SET_NULL(buff);
     if (NULL != blk_bitset) {
         cli_bitset_free(blk_bitset);
     }
+    if (temporary_reserved != 0)
+        cli_scan_release_temporary(ctx, temporary_reserved);
 
     if (ret == CL_BREAK) {
         if (len == 0) {
@@ -1450,11 +1661,15 @@ static cl_error_t scan_biff_for_xlm_macros_and_images(
                             if (buff[i] == 1 || buff[i] == 2) {
                                 if (SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
                                     json_object *indicators = cli_jsonarray(ctx->this_layer_metadata_json, "MacroIndicators");
-                                    if (indicators) {
-                                        cli_jsonstr(indicators, NULL, "autorun");
-                                    } else {
-                                        cli_dbgmsg("[scan_biff_for_xlm_macros_and_images] Failed to add \"autorun\" entry to MacroIndicators JSON array\n");
+                                    if (!indicators) {
+                                        cli_mark_scan_incomplete(ctx, "OLE2 XLM autorun metadata could not be allocated");
+                                        return CL_EMEM;
                                     }
+                                    status = ole2_record_metadata(
+                                        ctx, cli_jsonstr(indicators, NULL, "autorun"),
+                                        "OLE2 XLM autorun metadata could not be recorded");
+                                    if (status != CL_SUCCESS)
+                                        return status;
                                 }
                             }
 
@@ -1470,20 +1685,32 @@ static cl_error_t scan_biff_for_xlm_macros_and_images(
                             cli_dbgmsg("[scan_biff_for_xlm_macros_and_images] Found XLM macro sheet\n");
 
                             if (SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
-                                cli_jsonbool(ctx->this_layer_metadata_json, "HasMacros", 1);
+                                status = ole2_record_metadata(
+                                    ctx, cli_jsonbool(ctx->this_layer_metadata_json, "HasMacros", 1),
+                                    "OLE2 XLM macro metadata could not be recorded");
+                                if (status != CL_SUCCESS)
+                                    return status;
                                 json_object *macro_languages = cli_jsonarray(ctx->this_layer_metadata_json, "MacroLanguages");
-                                if (macro_languages) {
-                                    cli_jsonstr(macro_languages, NULL, "XLM");
-                                } else {
-                                    cli_dbgmsg("[scan_biff_for_xlm_macros_and_images] Failed to add \"XLM\" entry to MacroLanguages JSON array\n");
+                                if (!macro_languages) {
+                                    cli_mark_scan_incomplete(ctx, "OLE2 XLM language metadata could not be allocated");
+                                    return CL_EMEM;
                                 }
+                                status = ole2_record_metadata(
+                                    ctx, cli_jsonstr(macro_languages, NULL, "XLM"),
+                                    "OLE2 XLM language metadata could not be recorded");
+                                if (status != CL_SUCCESS)
+                                    return status;
                                 if (state->tmp == 1 || state->tmp == 2) {
                                     json_object *indicators = cli_jsonarray(ctx->this_layer_metadata_json, "MacroIndicators");
-                                    if (indicators) {
-                                        cli_jsonstr(indicators, NULL, "hidden");
-                                    } else {
-                                        cli_dbgmsg("[scan_biff_for_xlm_macros_and_images] Failed to add \"hidden\" entry to MacroIndicators JSON array\n");
+                                    if (!indicators) {
+                                        cli_mark_scan_incomplete(ctx, "OLE2 XLM hidden metadata could not be allocated");
+                                        return CL_EMEM;
                                     }
+                                    status = ole2_record_metadata(
+                                        ctx, cli_jsonstr(indicators, NULL, "hidden"),
+                                        "OLE2 XLM hidden metadata could not be recorded");
+                                    if (status != CL_SUCCESS)
+                                        return status;
                                 }
                             }
 
@@ -1561,6 +1788,11 @@ static cl_error_t scan_for_xlm_macros_and_images(ole2_header_t *hdr, property_t 
         goto done;
     }
     while ((current_block >= 0) && (len > 0)) {
+        if (ole2_checktimelimit(ctx, "OLE2 XLM/image stream traversal reached the configured time limit") != CL_SUCCESS) {
+            status = CL_ETIMEOUT;
+            goto done;
+        }
+
         if (current_block > (int32_t)hdr->max_block_no) {
             cli_dbgmsg("OLE2 [scan_for_xlm_macros_and_images]: Max block number for file size exceeded: %d\n", current_block);
             goto done;
@@ -1574,28 +1806,57 @@ static cl_error_t scan_for_xlm_macros_and_images(ole2_header_t *hdr, property_t 
         if (!cli_bitset_set(blk_bitset, (unsigned long)current_block)) {
             goto done;
         }
-        if (prop->size < (int64_t)hdr->sbat_cutoff) {
+        if (prop->size < (uint64_t)hdr->sbat_cutoff) {
             /* Small block file */
             if (!ole2_get_sbat_data_block(hdr, buff, current_block)) {
                 cli_dbgmsg("OLE2 [scan_for_xlm_macros_and_images]: ole2_get_sbat_data_block failed\n");
+                status = (hdr->read_status != CL_SUCCESS) ? hdr->read_status : CL_EPARSE;
                 goto done;
             }
             /* buff now contains the block with N small blocks in it */
             offset = (1 << hdr->log2_small_block_size) * (current_block % (1 << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
 
-            (void)scan_biff_for_xlm_macros_and_images(&state, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size), ctx, found_macro, found_image);
+            status = scan_biff_for_xlm_macros_and_images(&state, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size), ctx, found_macro, found_image);
+            if (status != CL_SUCCESS)
+                goto done;
             len -= MIN(len, 1 << hdr->log2_small_block_size);
             current_block = ole2_get_next_sbat_block(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                status = hdr->read_status;
+                goto done;
+            }
         } else {
             /* Big block file */
             if (!ole2_read_block(hdr, buff, 1 << hdr->log2_big_block_size, current_block)) {
+                status = (hdr->read_status != CL_SUCCESS) ? hdr->read_status : CL_EPARSE;
                 goto done;
             }
 
-            (void)scan_biff_for_xlm_macros_and_images(&state, buff, MIN(len, (1 << hdr->log2_big_block_size)), ctx, found_macro, found_image);
+            status = scan_biff_for_xlm_macros_and_images(&state, buff, MIN(len, (1 << hdr->log2_big_block_size)), ctx, found_macro, found_image);
+            if (status != CL_SUCCESS)
+                goto done;
             current_block = ole2_get_next_block_number(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                status = hdr->read_status;
+                goto done;
+            }
             len -= MIN(len, (1 << hdr->log2_big_block_size));
         }
+    }
+
+    /* A property can declare more bytes than its block chain supplies, and a
+     * BIFF record can end part-way through its header or payload. Neither is a
+     * complete XLM/image inspection; do not let the normal cleanup path turn
+     * either partial stream into a clean OLE2 result. */
+    if (len != 0) {
+        cli_mark_scan_incomplete(ctx, "OLE2 XLM/image stream ended before its declared length");
+        status = CL_EPARSE;
+        goto done;
+    }
+    if (state.state != BIFF_PARSER_INITIAL) {
+        cli_mark_scan_incomplete(ctx, "OLE2 XLM/image BIFF record ended before its declared length");
+        status = CL_EPARSE;
+        goto done;
     }
 
     status = CL_SUCCESS;
@@ -1628,8 +1889,7 @@ static cl_error_t handler_enum(ole2_header_t *hdr, property_t *prop, const char 
     unsigned char *hwp_check = NULL;
     int32_t offset           = 0;
 
-    json_object *arrobj  = NULL;
-    json_object *strmobj = NULL;
+    json_object *arrobj = NULL;
 
     encryption_status_t *pEncryptionStatus = (encryption_status_t *)handler_ctx;
     UNUSEDPARAM(dir);
@@ -1639,20 +1899,37 @@ static cl_error_t handler_enum(ole2_header_t *hdr, property_t *prop, const char 
         if (SCAN_COLLECT_METADATA && ctx->this_layer_metadata_json != NULL) {
             arrobj = cli_jsonarray(ctx->this_layer_metadata_json, "Streams");
             if (NULL == arrobj) {
-                cli_warnmsg("ole2: no memory for streams list or streams is not an array\n");
+                cli_mark_scan_incomplete(ctx, "OLE2 stream metadata could not be allocated");
+                status = CL_EMEM;
+                goto done;
             } else {
-                strmobj = json_object_new_string(name);
-                json_object_array_add(arrobj, strmobj);
+                status = ole2_record_metadata(
+                    ctx, cli_jsonstr(arrobj, NULL, name),
+                    "OLE2 stream metadata could not be recorded");
+                if (status != CL_SUCCESS)
+                    goto done;
             }
 
             if (!strcmp(name, "powerpoint document")) {
-                cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSPPT");
+                status = ole2_record_metadata(
+                    ctx, cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSPPT"),
+                    "OLE2 stream type metadata could not be recorded");
+                if (status != CL_SUCCESS)
+                    goto done;
             }
             if (!strcmp(name, "worddocument")) {
-                cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSWORD");
+                status = ole2_record_metadata(
+                    ctx, cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSWORD"),
+                    "OLE2 stream type metadata could not be recorded");
+                if (status != CL_SUCCESS)
+                    goto done;
             }
             if (!strcmp(name, "workbook")) {
-                cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSXL");
+                status = ole2_record_metadata(
+                    ctx, cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_MSXL"),
+                    "OLE2 stream type metadata could not be recorded");
+                if (status != CL_SUCCESS)
+                    goto done;
             }
         }
     }
@@ -1688,8 +1965,9 @@ static cl_error_t handler_enum(ole2_header_t *hdr, property_t *prop, const char 
 
                     /* read the header block (~256 bytes) */
                     offset = 0;
-                    if (prop->size < (int64_t)hdr->sbat_cutoff) {
+                    if (prop->size < (uint64_t)hdr->sbat_cutoff) {
                         if (!ole2_get_sbat_data_block(hdr, hwp_check, prop->start_block)) {
+                            status = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                             break;
                         }
                         offset = (1 << hdr->log2_small_block_size) *
@@ -1700,6 +1978,7 @@ static cl_error_t handler_enum(ole2_header_t *hdr, property_t *prop, const char 
                             break;
                     } else {
                         if (!ole2_read_block(hdr, hwp_check, 1 << hdr->log2_big_block_size, prop->start_block)) {
+                            status = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                             break;
                         }
                     }
@@ -1708,7 +1987,13 @@ static cl_error_t handler_enum(ole2_header_t *hdr, property_t *prop, const char 
                     if (!memcmp(hwp_check + offset, "HWP Document File", 17)) {
                         hwp5_header_t *hwp_new;
 
-                        cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_HWP5");
+                        if (SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
+                            status = ole2_record_metadata(
+                                ctx, cli_jsonstr(ctx->this_layer_metadata_json, "FileType", "CL_TYPE_HWP5"),
+                                "OLE2 HWP5 stream type metadata could not be recorded");
+                            if (status != CL_SUCCESS)
+                                goto done;
+                        }
 
                         CLI_CALLOC_OR_GOTO_DONE(hwp_new, 1, sizeof(hwp5_header_t), status = CL_EMEM);
 
@@ -1756,34 +2041,75 @@ done:
     return status;
 }
 
-static int
-likely_mso_stream(int fd)
+cl_error_t
+cli_ole2_likely_mso_stream(int fd, int *is_mso, cli_ctx *ctx)
 {
     off_t fsize;
     unsigned char check[2];
+    size_t bytes_read;
+
+    if (is_mso == NULL || ctx == NULL)
+        return CL_ENULLARG;
+
+    *is_mso = 0;
 
     fsize = lseek(fd, 0, SEEK_END);
     if (fsize == -1) {
         cli_dbgmsg("likely_mso_stream: call to lseek() failed\n");
-        return 0;
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream size could not be determined");
+        return CL_ESEEK;
     } else if (fsize < 6) {
-        return 0;
+        return CL_SUCCESS;
     }
 
     if (lseek(fd, 4, SEEK_SET) == -1) {
         cli_dbgmsg("likely_mso_stream: call to lseek() failed\n");
-        return 0;
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream could not be positioned for MSO detection");
+        return CL_ESEEK;
     }
 
-    if (cli_readn(fd, check, 2) != 2) {
+    bytes_read = cli_readn(fd, check, sizeof(check));
+    if (bytes_read != sizeof(check)) {
         cli_dbgmsg("likely_mso_stream: reading from fd failed\n");
-        return 0;
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream MSO signature could not be read completely");
+        return bytes_read == (size_t)-1 ? CL_EREAD : CL_EPARSE;
     }
 
     if (check[0] == 0x78 && check[1] == 0x9C)
-        return 1;
+        *is_mso = 1;
 
-    return 0;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_ole2_read_mso_prefix(fmap_t *input, uint32_t *prefix, cli_ctx *ctx)
+{
+    size_t bytes_read;
+
+    if (input == NULL || prefix == NULL || ctx == NULL)
+        return CL_ENULLARG;
+
+    bytes_read = fmap_readn_full(input, prefix, 0, sizeof(*prefix));
+    if (bytes_read == sizeof(*prefix))
+        return CL_SUCCESS;
+
+    if (bytes_read == (size_t)-1) {
+        cli_mark_scan_incomplete(ctx, "MSO stream prefix could not be read completely");
+        return CL_EREAD;
+    }
+
+    cli_mark_scan_incomplete(ctx, "MSO stream prefix is truncated");
+    return CL_EPARSE;
+}
+
+uint32_t cli_ole2_clamp_decrypted_output(uint32_t requested, uint64_t written, uint64_t declared)
+{
+    uint64_t remaining;
+
+    if (written >= declared)
+        return 0;
+
+    remaining = declared - written;
+    return remaining < requested ? (uint32_t)remaining : requested;
 }
 
 static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
@@ -1794,6 +2120,7 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
     off_t off_in = 0;
     size_t count, outsize = 0;
     z_stream zstrm;
+    bool z_initialized = false;
     char *tmpname;
     uint32_t prefix;
     unsigned char inbuf[FILEBUFF], outbuf[FILEBUFF];
@@ -1821,6 +2148,7 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
     /* reserve tempfile for output and scanning */
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &ofd)) != CL_SUCCESS) {
         cli_errmsg("scan_mso_stream: Can't generate temporary file\n");
+        cli_mark_scan_incomplete(ctx, "MSO temporary output could not be created");
         fmap_free(input);
         return ret;
     }
@@ -1838,14 +2166,16 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
     zret = inflateInit(&zstrm);
     if (zret != Z_OK) {
         cli_dbgmsg("scan_mso_stream: Can't initialize zlib inflation stream\n");
+        cli_mark_scan_incomplete(ctx, "MSO zlib decompressor could not be initialized");
         ret = CL_EUNPACK;
         goto mso_end;
     }
+    z_initialized = true;
 
     /* extract 32-bit prefix */
-    if (fmap_readn(input, &prefix, off_in, sizeof(prefix)) != sizeof(prefix)) {
+    ret = cli_ole2_read_mso_prefix(input, &prefix, ctx);
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("scan_mso_stream: Can't extract 4-byte prefix\n");
-        ret = CL_EREAD;
         goto mso_end;
     }
 
@@ -1857,14 +2187,25 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
 
     /* inflation loop */
     do {
+        if (ole2_checktimelimit(ctx, "MSO stream decompression reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
+            goto mso_end;
+        }
+
         if (zstrm.avail_in == 0) {
             size_t bytes_read;
 
             zstrm.next_in = inbuf;
+            if (off_in >= 0 && (uint64_t)off_in > (uint64_t)input->len) {
+                cli_mark_scan_incomplete(ctx, "MSO stream ended before zlib inflation completed");
+                ret = CL_EPARSE;
+                goto mso_end;
+            }
             bytes_read    = fmap_readn(input, inbuf, off_in, FILEBUFF);
             if (bytes_read == (size_t)-1) {
                 cli_errmsg("scan_mso_stream: Error reading MSO file\n");
-                ret = CL_EUNPACK;
+                cli_mark_scan_incomplete(ctx, "MSO stream input could not be read completely");
+                ret = CL_EREAD;
                 goto mso_end;
             }
             if (bytes_read == 0) {
@@ -1892,8 +2233,13 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
                 goto mso_end;
             }
             temporary_reserved += (uint64_t)count;
+            if (ole2_checktimelimit(ctx, "MSO stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                goto mso_end;
+            }
             if (cli_writen(ofd, outbuf, count) != count) {
                 cli_errmsg("scan_mso_stream: Can't write to file %s\n", tmpname);
+                cli_mark_scan_incomplete(ctx, "MSO stream output could not be written completely");
                 ret = CL_EWRITE;
                 goto mso_end;
             }
@@ -1926,11 +2272,13 @@ static cl_error_t scan_mso_stream(int fd, const char *filepath, cli_ctx *ctx)
 
     /* clean-up */
 mso_end:
-    zret = inflateEnd(&zstrm);
-    if (zret != Z_OK)
-        ole2_note_cleanup_failure(ctx, &ret, CL_EUNPACK, "MSO zlib stream could not be closed");
+    if (z_initialized) {
+        zret = inflateEnd(&zstrm);
+        if (zret != Z_OK)
+            ole2_note_cleanup_failure(ctx, &ret, CL_EUNPACK, "MSO zlib stream could not be closed");
+    }
     if (close(ofd) == -1)
-        ole2_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "MSO temporary output could not be closed");
+        ole2_note_cleanup_failure(ctx, &ret, CL_EWRITE, "MSO temporary output could not be closed");
     if (!ctx->engine->keeptmp)
         if (cli_unlink(tmpname))
             ole2_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "MSO temporary output could not be removed");
@@ -1970,13 +2318,19 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
     }
     temporary_reserved = (uint64_t)prop->size;
 
+    ret = ole2_checktimelimit(ctx, "OLE2 embedded stream temporary admission reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        goto done;
+
     if (!(tempfile = cli_gentemp(ctx->this_layer_tmpdir))) {
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream temporary output could not be created");
         ret = CL_EMEM;
         goto done;
     }
 
     if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
         cli_dbgmsg("OLE2 [handler_otf]: Can't create file %s\n", tempfile);
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream temporary output could not be opened");
         ret = CL_ECREAT;
         goto done;
     }
@@ -2001,6 +2355,11 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
     }
 
     while ((current_block >= 0) && (len > 0)) {
+        if (ole2_checktimelimit(ctx, "OLE2 embedded stream traversal reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
+            break;
+        }
+
         if (current_block > (int32_t)hdr->max_block_no) {
             cli_dbgmsg("OLE2 [handler_otf]: Max block number for file size exceeded: %d\n", current_block);
             ret = CL_EPARSE;
@@ -2020,36 +2379,54 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
             break;
         }
 
-        if (prop->size < (int64_t)hdr->sbat_cutoff) {
+        if (prop->size < (uint64_t)hdr->sbat_cutoff) {
             /* Small block file */
             if (!ole2_get_sbat_data_block(hdr, buff, current_block)) {
                 cli_dbgmsg("OLE2 [handler_otf]: ole2_get_sbat_data_block failed\n");
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
 
             /* buff now contains the block with N small blocks in it */
             offset = (1 << hdr->log2_small_block_size) * (current_block % (1 << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
+            if (ole2_checktimelimit(ctx, "OLE2 embedded stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                break;
+            }
             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
+                cli_mark_scan_incomplete(ctx, "OLE2 embedded stream output could not be written completely");
                 ret = CL_EWRITE;
                 break;
             }
 
             len -= MIN(len, 1 << hdr->log2_small_block_size);
             current_block = ole2_get_next_sbat_block(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
         } else {
             /* Big block file */
             if (!ole2_read_block(hdr, buff, 1 << hdr->log2_big_block_size, current_block)) {
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
 
+            if (ole2_checktimelimit(ctx, "OLE2 embedded stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                goto done;
+            }
             if (cli_writen(ofd, buff, MIN(len, (1 << hdr->log2_big_block_size))) != MIN(len, (1 << hdr->log2_big_block_size))) {
+                cli_mark_scan_incomplete(ctx, "OLE2 embedded stream output could not be written completely");
                 ret = CL_EWRITE;
                 goto done;
             }
 
             current_block = ole2_get_next_block_number(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
             len -= MIN(len, (1 << hdr->log2_big_block_size));
         }
     }
@@ -2064,8 +2441,11 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
 
     /* defragmenting of ole2 stream complete */
 
-    is_mso = likely_mso_stream(ofd);
+    ret = cli_ole2_likely_mso_stream(ofd, &is_mso, ctx);
+    if (ret != CL_SUCCESS)
+        goto done;
     if (lseek(ofd, 0, SEEK_SET) == -1) {
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded stream could not be rewound after MSO detection");
         ret = CL_ESEEK;
         goto done;
     }
@@ -2107,8 +2487,6 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
             name = cli_ole2_get_property_name2(prop->name, prop->name_size);
         }
         ret = cli_scanhwp5_stream(ctx, hdr->is_hwp, name, ofd, tempfile);
-    } else if (is_mso < 0) {
-        ret = CL_ESEEK;
     } else if (is_mso) {
         /* MSO Stream Scan */
         ret = scan_mso_stream(ofd, tempfile, ctx);
@@ -2128,7 +2506,7 @@ done:
     CLI_FREE_AND_SET_NULL(name);
     if (-1 != ofd) {
         if (close(ofd) == -1)
-            ole2_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "OLE2 temporary output could not be closed");
+            ole2_note_cleanup_failure(ctx, &ret, CL_EWRITE, "OLE2 temporary output could not be closed");
     }
     CLI_FREE_AND_SET_NULL(buff);
     if (NULL != blk_bitset) {
@@ -2176,9 +2554,10 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
     uint8_t *decryptDst   = NULL;
     encryption_key_t *key = (encryption_key_t *)handler_ctx;
     uint32_t *rk          = NULL;
-    uint32_t bytesRead    = 0;
-    uint64_t actualFileLength;
+    uint64_t bytesRead    = 0;
+    uint64_t actualFileLength = 0;
     uint64_t bytesWritten    = 0;
+    bool actual_file_length_valid = false;
     size_t stream_bytes_read = 0;
     uint32_t leftover        = 0;
     uint32_t readIdx         = 0;
@@ -2209,15 +2588,21 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
     }
     temporary_reserved = (uint64_t)prop->size;
 
+    ret = ole2_checktimelimit(ctx, "OLE2 encrypted stream temporary admission reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        goto done;
+
     nrounds = rijndaelSetupDecrypt(rk, key->key, key->key_length_bits);
 
     if (!(tempfile = cli_gentemp(ctx->this_layer_tmpdir))) {
+        cli_mark_scan_incomplete(ctx, "OLE2 encrypted stream temporary output could not be created");
         ret = CL_EMEM;
         goto done;
     }
 
     if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
         cli_dbgmsg("OLE2 [handler_otf]: Can't create file %s\n", tempfile);
+        cli_mark_scan_incomplete(ctx, "OLE2 encrypted stream temporary output could not be opened");
         ret = CL_ECREAT;
         goto done;
     }
@@ -2244,6 +2629,11 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
     }
 
     while (stream_bytes_read < prop->size) {
+        if (ole2_checktimelimit(ctx, "OLE2 encrypted stream traversal reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
+            break;
+        }
+
         if (current_block < 0) {
             cli_dbgmsg("OLE2 [handler_otf]: negative block number in encrypted stream\n");
             ret = CL_EPARSE;
@@ -2268,17 +2658,21 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
             break;
         }
 
-        if (prop->size < (int64_t)hdr->sbat_cutoff) {
+        if (prop->size < (uint64_t)hdr->sbat_cutoff) {
             /* Small block file */
             if (!ole2_get_sbat_data_block(hdr, buff, current_block)) {
                 cli_dbgmsg("OLE2 [handler_otf]: ole2_get_sbat_data_block failed\n");
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
 
             /* buff now contains the block with N small blocks in it */
             offset = (((size_t)1) << hdr->log2_small_block_size) * (((size_t)current_block) % (((size_t)1) << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
 
+            if (ole2_checktimelimit(ctx, "OLE2 encrypted stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                break;
+            }
             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
                 ret = CL_EWRITE;
                 break;
@@ -2287,15 +2681,19 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
             stream_bytes_read += MIN(len, 1 << hdr->log2_small_block_size);
             len -= MIN(len, 1 << hdr->log2_small_block_size);
             current_block = ole2_get_next_sbat_block(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
 
             // These small block files don't seem to be encrypted.
         } else {
-            uint32_t bytesToWrite  = MIN(len - bytesRead, blockSize);
+            uint32_t bytesToWrite  = (uint32_t)MIN((uint64_t)len - bytesRead, (uint64_t)blockSize);
             uint32_t writeIdx      = 0;
             uint32_t decryptDstIdx = 0;
 
             if (!ole2_read_block(hdr, &(buff[readIdx]), blockSize, current_block)) {
-                ret = CL_EREAD;
+                ret = cli_ole2_chain_failure_status(hdr->read_status, CL_EREAD);
                 break;
             }
             if (0 == bytesRead) {
@@ -2304,6 +2702,7 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
                 writeIdx += sizeof(uint64_t);
                 memcpy(&actualFileLength, buff, sizeof(actualFileLength));
                 actualFileLength = ole2_endian_convert_64(actualFileLength);
+                actual_file_length_valid = true;
             }
             bytesRead += blockSize;
 
@@ -2319,8 +2718,10 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
             }
 
             /*Make sure we don't write more data than the file is actually supposed to be.*/
-            if ((decryptDstIdx + bytesWritten) > actualFileLength) {
-                decryptDstIdx = actualFileLength - bytesWritten;
+            decryptDstIdx = cli_ole2_clamp_decrypted_output(decryptDstIdx, bytesWritten, actualFileLength);
+            if (ole2_checktimelimit(ctx, "OLE2 encrypted stream output reached the configured time limit") != CL_SUCCESS) {
+                ret = CL_ETIMEOUT;
+                goto done;
             }
             if (cli_writen(ofd, decryptDst, decryptDstIdx) != decryptDstIdx) {
                 cli_errmsg("ole2: Error writing to file '%s'\n", tempfile);
@@ -2336,6 +2737,10 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
             readIdx = leftover;
 
             current_block = ole2_get_next_block_number(hdr, current_block);
+            if (hdr->read_status != CL_SUCCESS) {
+                ret = hdr->read_status;
+                break;
+            }
             stream_bytes_read += blockSize;
         }
     }
@@ -2348,10 +2753,19 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
         goto done;
     }
 
+    if (actual_file_length_valid && bytesWritten != actualFileLength) {
+        cli_mark_scan_incomplete(ctx, "OLE2 encrypted stream output disagreed with its declared plaintext size");
+        ret = CL_EFORMAT;
+        goto done;
+    }
+
     /* defragmenting of ole2 stream complete */
 
-    is_mso = likely_mso_stream(ofd);
+    ret = cli_ole2_likely_mso_stream(ofd, &is_mso, ctx);
+    if (ret != CL_SUCCESS)
+        goto done;
     if (lseek(ofd, 0, SEEK_SET) == -1) {
+        cli_mark_scan_incomplete(ctx, "OLE2 embedded encrypted stream could not be rewound after MSO detection");
         ret = CL_ESEEK;
         goto done;
     }
@@ -2393,8 +2807,6 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
             name = cli_ole2_get_property_name2(prop->name, prop->name_size);
         }
         ret = cli_scanhwp5_stream(ctx, hdr->is_hwp, name, ofd, tempfile);
-    } else if (is_mso < 0) {
-        ret = CL_ESEEK;
     } else if (is_mso) {
         /* MSO Stream Scan */
         ret = scan_mso_stream(ofd, tempfile, ctx);
@@ -2410,11 +2822,17 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
     ret = ret == CL_VIRUS ? CL_VIRUS : CL_SUCCESS;
 
 done:
+    /* Every failure in the encrypted-stream handler must remain fail-visible.
+     * Several traversal and materialization branches reach cleanup directly,
+     * before the nested-scan status check above. */
+    if (!ctx->scan_incomplete && ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
+        cli_mark_scan_incomplete(ctx, "OLE2 encrypted stream extraction did not complete");
+
     cli_scan_release_temporary(ctx, temporary_reserved);
     CLI_FREE_AND_SET_NULL(name);
     if (-1 != ofd) {
         if (close(ofd) == -1)
-            ole2_note_cleanup_failure(ctx, &ret, CL_EUNLINK, "OLE2 encrypted temporary output could not be closed");
+            ole2_note_cleanup_failure(ctx, &ret, CL_EWRITE, "OLE2 encrypted temporary output could not be closed");
     }
     CLI_FREE_AND_SET_NULL(buff);
     if (NULL != blk_bitset) {
@@ -2608,7 +3026,7 @@ static cl_error_t generate_key_aes(const char *const password, encryption_key_t 
     if (bufLen <= sizeof(stackBuffer)) {
         buffer = stackBuffer;
     } else {
-        heapBuffer = calloc(bufLen, 1);
+        heapBuffer = cli_max_calloc(bufLen, 1);
         if (NULL == heapBuffer) {
             cli_errmsg("ole2: calloc failed\n");
             ret = CL_EMEM;
@@ -3061,12 +3479,26 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
     encryption_key_t key;
     bool bEncrypted                       = false;
     size_t encryption_offset              = 0;
+    cl_error_t encryption_read_status     = CL_EPARSE;
     encryption_status_t encryption_status = {0};
 
     cli_dbgmsg("in cli_ole2_extract()\n");
     if (!ctx) {
         return CL_ENULLARG;
     }
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "OLE2 input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+
+    memset(&hdr, 0, sizeof(hdr));
+
+    if (ole2_checktimelimit(ctx, "OLE2 inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
 
     hdr.is_hwp = NULL;
     hdr.bitset = NULL;
@@ -3075,6 +3507,7 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
         if (ctx->engine->maxscansize > ctx->scansize) {
             scansize = ctx->engine->maxscansize - ctx->scansize;
         } else {
+            cli_mark_scan_incomplete(ctx, "OLE2 scan-size limit was reached before property inspection");
             cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxScanSize", CL_EMAXSIZE);
             return CL_EMAXSIZE;
         }
@@ -3084,18 +3517,9 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
 
     scansize2 = scansize;
 
-    /* size of header - size of other values in struct */
-    hdr_size = sizeof(struct ole2_header_tag) -
-               sizeof(int32_t) -        // sbat_root_start
-               sizeof(uint32_t) -       // max_block_no
-               sizeof(size_t) -         // m_length
-               sizeof(bitset_t *) -     // bitset
-               sizeof(struct uniq *) -  // U
-               sizeof(fmap_t *) -       // map
-               sizeof(bool) -           // has_vba
-               sizeof(bool) -           // has_xlm
-               sizeof(bool) -           // has_image
-               sizeof(hwp5_header_t *); // is_hwp
+    /* Only the on-disk CFB header precedes the parser-owned fields. Using the
+     * field offset avoids counting tail padding added by parser state. */
+    hdr_size = offsetof(ole2_header_t, sbat_root_start);
 
     if ((size_t)(ctx->fmap->len) < (size_t)(hdr_size)) {
         cli_mark_scan_incomplete(ctx, "OLE2 header was truncated");
@@ -3103,6 +3527,8 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
     }
     hdr.map      = ctx->fmap;
     hdr.m_length = hdr.map->len;
+    hdr.ctx      = ctx;
+    hdr.read_status = CL_SUCCESS;
     phdr         = fmap_need_off_once(hdr.map, 0, hdr_size);
     if (phdr) {
         memcpy(&hdr, phdr, hdr_size);
@@ -3130,11 +3556,13 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
 
     hdr.bitset = cli_bitset_init();
     if (!hdr.bitset) {
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree visit tracking could not be initialized");
         ret = CL_EMEM;
         goto done;
     }
     if (memcmp(hdr.magic, magic_id, 8) != 0) {
         cli_dbgmsg("OLE2 magic failed!\n");
+        cli_mark_scan_incomplete(ctx, "OLE2 header has invalid magic");
         ret = CL_EFORMAT;
         goto done;
     }
@@ -3159,34 +3587,54 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
         cli_dbgmsg("WARNING: Untested sbat cutoff (%u); data may not extract correctly\n", hdr.sbat_cutoff);
     }
 
-    /* determine if encrypted with VelvetSweatshop password */
-    encryption_offset = 4 * (1 << hdr.log2_big_block_size);
-    if ((encryption_offset + sizeof(encryption_info_stream_standard_t)) <= hdr.m_length) {
+    /* determine if encrypted with VelvetSweatshop password. The initial
+     * header window is only hdr_size bytes long; it cannot be reused for the
+     * encryption stream, which begins several sectors later. */
+    encryption_offset = ((size_t)4) << hdr.log2_big_block_size;
+    if (encryption_offset <= hdr.m_length &&
+        sizeof(encryption_info_stream_standard_t) <= hdr.m_length - encryption_offset) {
+        size_t encryption_window = MIN(hdr.m_length - encryption_offset,
+                                       (size_t)OLE2_ENCRYPTION_INFO_READ_WINDOW);
+        const uint8_t *encryption_info = ole2_need_range(&hdr, encryption_offset, encryption_window,
+                                                         &encryption_read_status);
 
-        bEncrypted = initialize_encryption_key(
-            &(((const uint8_t *)phdr)[encryption_offset]),
-            hdr.m_length - encryption_offset,
-            &key, &encryption_status);
+        if (encryption_info == NULL) {
+            cli_mark_scan_incomplete(ctx, encryption_read_status == CL_EREAD
+                                               ? "OLE2 encryption metadata could not be read completely"
+                                               : "OLE2 encryption metadata is truncated");
+            ret = encryption_read_status;
+            goto done;
+        }
+
+        bEncrypted = initialize_encryption_key(encryption_info, encryption_window,
+                                                &key, &encryption_status);
     }
 
     /* 8 SBAT blocks per file block */
     {
         const size_t big_block_size = (size_t)1 << hdr.log2_big_block_size;
         const size_t data_start     = MAX((size_t)512, big_block_size);
+        size_t data_block_count;
 
         if (hdr.map->len < data_start) {
             cli_dbgmsg("OLE2 extract: map is shorter than the first data block\n");
+            cli_mark_scan_incomplete(ctx, "OLE2 input ends before its first data block");
             ret = CL_EFORMAT;
             goto done;
         }
+        data_block_count = (hdr.map->len - data_start) / big_block_size;
 
-        hdr.max_block_no = (hdr.map->len - data_start) / ((size_t)1 << hdr.log2_small_block_size);
-        if (hdr.max_block_no > INT32_MAX) {
+        /* Sector IDs address whole big blocks. The small-block divisor here
+         * would over-admit IDs by the small-to-big block ratio and defer a
+         * malformed chain to a later fmap read. Keep the stored bound
+         * inclusive, matching all current_block > max_block_no checks. */
+        if (data_block_count > (size_t)INT32_MAX + 1U) {
             cli_dbgmsg("OLE2 extract: sector chain exceeds the signed CFB block-coordinate limit\n");
             cli_mark_scan_incomplete(ctx, "OLE2 sector chain exceeds the deep-parser ABI");
             ret = CL_EFORMAT;
             goto done;
         }
+        hdr.max_block_no = data_block_count ? (uint32_t)(data_block_count - 1U) : 0U;
     }
 
     print_ole2_header(&hdr);
@@ -3206,10 +3654,16 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
     if (SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
         if (encryption_status.encrypted) {
             if (encryption_status.encryption_type) {
-                cli_jsonstr(ctx->this_layer_metadata_json, ENCRYPTED_JSON_KEY, encryption_status.encryption_type);
+                ret = ole2_record_metadata(
+                    ctx, cli_jsonstr(ctx->this_layer_metadata_json, ENCRYPTED_JSON_KEY, encryption_status.encryption_type),
+                    "OLE2 encryption metadata could not be recorded");
             } else {
-                cli_jsonstr(ctx->this_layer_metadata_json, ENCRYPTED_JSON_KEY, GENERIC_ENCRYPTED);
+                ret = ole2_record_metadata(
+                    ctx, cli_jsonstr(ctx->this_layer_metadata_json, ENCRYPTED_JSON_KEY, GENERIC_ENCRYPTED),
+                    "OLE2 encryption metadata could not be recorded");
             }
+            if (ret != CL_SUCCESS)
+                goto done;
         }
     }
 
@@ -3237,6 +3691,7 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
         goto done;
     }
     if (!(hdr.bitset = cli_bitset_init())) {
+        cli_mark_scan_incomplete(ctx, "OLE2 property-tree visit tracking could not be initialized");
         ret = CL_EMEM;
         goto done;
     }
@@ -3254,10 +3709,17 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
 
     /* If there's no VBA we scan OTF */
     if (hdr.has_vba || hdr.has_xlm || hdr.has_image) {
+        if (dirname == NULL) {
+            cli_mark_scan_incomplete(ctx, "OLE2 extracted output directory is unavailable");
+            ret = CL_ENULLARG;
+            goto done;
+        }
+
         /* PASS 2/A : VBA scan */
         cli_dbgmsg("OLE2: VBA project found\n");
         if (!(hdr.U = uniq_init(file_count))) {
             cli_dbgmsg("OLE2: uniq_init() failed\n");
+            cli_mark_scan_incomplete(ctx, "OLE2 extracted-file tracking could not be initialized");
             ret = CL_EMEM;
             goto done;
         }
@@ -3267,8 +3729,10 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
             goto done;
         }
         ret    = CL_CLEAN;
-        *files = hdr.U;
-        hdr.U  = NULL;
+        if (files != NULL) {
+            *files = hdr.U;
+            hdr.U  = NULL;
+        }
         if (has_vba) {
             *has_vba = hdr.has_vba;
         }
@@ -3291,6 +3755,12 @@ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **fil
 
 done:
 
+    if (hdr.read_status != CL_SUCCESS &&
+        (ret == CL_SUCCESS || ret == CL_BREAK ||
+         (ret == CL_EREAD && hdr.read_status == CL_EPARSE))) {
+        ret = hdr.read_status;
+    }
+
     if (hdr.bitset) {
         cli_bitset_free(hdr.bitset);
     }
@@ -3302,6 +3772,12 @@ done:
     }
     if ((ret == CL_SUCCESS || ret == CL_BREAK) && deferred_limit != CL_SUCCESS)
         ret = deferred_limit;
+
+    /* A valid property walk can still finish after an earlier required
+     * inspection was omitted or failed. Do not normalize that sticky state to
+     * a clean result for direct OLE2 callers. */
+    if ((ret == CL_SUCCESS || ret == CL_BREAK) && ctx->scan_incomplete)
+        ret = CL_EPARSE;
 
     return ret == CL_BREAK ? CL_CLEAN : ret;
 }

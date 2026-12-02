@@ -1,0 +1,56 @@
+{
+  "record_type": "clamav32gb-r2-exact-root-pcre-preflight",
+  "date": "2026-10-08",
+  "status": "preflight-passed",
+  "scope": "One sequential exact-size PCRE detection/continuation pair on the existing isolated Sonic1 container; no other workload authorized or started.",
+  "source": {
+    "manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+    "package_sha256": "ef54f789649bea7d4c0a1ee57c555495e33ceccf0ca1d1f8b94a819f4ff5d5fe",
+    "package_bytes": 18261650
+  },
+  "build": {
+    "cmake_cache_sha256": "eefff7052ec008e86d0de9ebedc5de485dd64ad8ebe9d1a865292dd10a913355",
+    "scanner_sha256": "ac7891ebf5349a1c74f0bc964312dce81fd5496ac29e89d834377f4d3a9679db",
+    "scanner_version": "ClamAV 1.5.3-largefile-devel"
+  },
+  "fixture": {
+    "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+    "bytes": 34359738368,
+    "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "allocated_blocks_bytes": 34359746560,
+    "read_only_mount": true
+  },
+  "test_databases": {
+    "detection_sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a",
+    "continuation_sha256": "8f77f5744a5e40bd0884b65aed246834347988c96b73fd356618bc8d56574480"
+  },
+  "container": {
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "existing_container_reused": true,
+    "network": "none",
+    "read_only_rootfs": true,
+    "capabilities_dropped": ["ALL"],
+    "privileged": false,
+    "host_ram_bytes": 66800082944,
+    "host_available_ram_preflight_bytes": 61483520000,
+    "host_swap_bytes": 0,
+    "host_root_free_bytes": 128182419456,
+    "qualification_volume_free_bytes": 211883790336,
+    "docker_memory_limit_bytes": 51539607552,
+    "docker_memory_swap_limit_bytes": 51539607552,
+    "cgroup_memory_current_preflight_bytes": 29175455744,
+    "cgroup_file_cache_preflight_bytes": 29054877696,
+    "cgroup_swap_current_preflight_bytes": 0,
+    "container_process_preflight": "sleep infinity",
+    "concurrent_workload_check": "All running ClamAV containers showed sleep-only commands and 0% CPU; host ClamAV-named process matches were zombies, not live scanners.",
+    "seccomp_profile_sha256": "71559f2121aed82810856bd23014389f6eb8fae40596407f71997868614533b7",
+    "seccomp_default_action": "SCMP_ACT_ERRNO",
+    "pager_exception": "userfaultfd only when argument 0 equals 526337; seccomp is not unconfined"
+  },
+  "roadmap_budgets_unchanged": {
+    "whole_workload_rss_max_kb": 33554432,
+    "pcre_phase_rss_max_kb": 41943040,
+    "post_pcre_rss_strictly_less_than_kb": 12582912
+  }
+}

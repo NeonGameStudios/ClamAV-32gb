@@ -80,15 +80,61 @@ sis_read_failure(cli_ctx *ctx, size_t nread, const char *read_reason, const char
     return CL_EPARSE;
 }
 
+static const void *
+sis_need_off(cli_ctx *ctx, size_t offset, size_t length, cl_error_t *status,
+             const char *read_reason, const char *short_reason)
+{
+    const void *ptr;
+
+    if (ctx == NULL || ctx->fmap == NULL || status == NULL)
+        return NULL;
+
+    if (offset > ctx->fmap->len || length > ctx->fmap->len - offset) {
+        cli_mark_scan_incomplete(ctx, short_reason);
+        *status = CL_EPARSE;
+        return NULL;
+    }
+
+    ptr = fmap_need_off_once(ctx->fmap, offset, length);
+    if (ptr == NULL) {
+        cli_mark_scan_incomplete(ctx, read_reason);
+        *status = CL_EREAD;
+        return NULL;
+    }
+
+    *status = CL_SUCCESS;
+    return ptr;
+}
+
+static cl_error_t
+sis_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete_specific(ctx, reason);
+
+    return status;
+}
+
 static void
-sis_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed, const char *reason)
+sis_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed,
+                          cl_error_t cleanup_status, const char *reason)
 {
     if (!failed)
         return;
 
     cli_mark_scan_incomplete(ctx, reason);
-    if (*status == CL_SUCCESS || *status == CL_CLEAN || *status == CL_BREAK)
-        *status = CL_EUNLINK;
+    *status = cli_merge_cleanup_status(*status, cleanup_status);
+}
+
+static cl_error_t
+sis_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
 }
 
 #define SIS_STREAM_CHUNK (64U * 1024U)
@@ -141,6 +187,11 @@ static cl_error_t sis_stream_member_to_fd(cli_ctx *ctx, fmap_t *map, uint64_t in
             if (nread != chunk) {
                 failure_reason = "SIS member could not be read completely";
                 status         = (nread == (size_t)-1) ? CL_EREAD : CL_EPARSE;
+                goto done;
+            }
+            status = cli_checktimelimit(ctx);
+            if (status != CL_SUCCESS) {
+                failure_reason = "SIS member output reached the configured time limit";
                 goto done;
             }
             if (cli_writen(fd, input, chunk) != chunk) {
@@ -203,6 +254,11 @@ static cl_error_t sis_stream_member_to_fd(cli_ctx *ctx, fmap_t *map, uint64_t in
                 status         = CL_EFORMAT;
                 goto done;
             }
+            status = cli_checktimelimit(ctx);
+            if (status != CL_SUCCESS) {
+                failure_reason = "SIS decompressed member output reached the configured time limit";
+                goto done;
+            }
             if (cli_writen(fd, output, produced) != produced) {
                 failure_reason = "SIS decompressed member could not be written completely";
                 status         = CL_EWRITE;
@@ -255,16 +311,36 @@ done:
 cl_error_t cli_scansis(cli_ctx *ctx)
 {
     char *tmpd;
-    unsigned int i;
+    cl_error_t status;
     uint32_t uid[4];
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "SIS input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+
+    status = sis_checktimelimit(ctx, "SIS inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
+    map = ctx->fmap;
 
     cli_dbgmsg("in scansis()\n");
 
-    if (!(tmpd = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "sis-tmp")))
+    if (!(tmpd = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "sis-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "SIS temporary directory could not be allocated");
         return CL_ETMPDIR;
+    }
     if (mkdir(tmpd, 0700)) {
         cli_dbgmsg("SIS: Can't create temporary directory %s\n", tmpd);
+        cli_mark_scan_incomplete(ctx, "SIS temporary directory could not be created");
         free(tmpd);
         return CL_ETMPDIR;
     }
@@ -272,7 +348,7 @@ cl_error_t cli_scansis(cli_ctx *ctx)
         cli_dbgmsg("SIS: Extracting files to %s\n", tmpd);
 
     {
-        size_t nread = fmap_readn(map, &uid, 0, SIZEOF_HEADER_UUIDS);
+        size_t nread = fmap_readn_full(map, &uid, 0, SIZEOF_HEADER_UUIDS);
 
         if (nread != SIZEOF_HEADER_UUIDS) {
             cl_error_t read_status = sis_read_failure(ctx, nread,
@@ -280,8 +356,8 @@ cl_error_t cli_scansis(cli_ctx *ctx)
                                                        "SIS UID header was truncated");
 
             cli_dbgmsg("SIS: unable to read UIDs\n");
-            if (cli_rmdirs(tmpd) != 0)
-                cli_mark_scan_incomplete(ctx, "SIS temporary directory could not be removed");
+            sis_note_cleanup_failure(ctx, &read_status, cli_rmdirs(tmpd) != 0, CL_EUNLINK,
+                                     "SIS temporary directory could not be removed");
             free(tmpd);
             return read_status;
         }
@@ -289,22 +365,19 @@ cl_error_t cli_scansis(cli_ctx *ctx)
 
     cli_dbgmsg("SIS: UIDS %x %x %x - %x\n", EC32(uid[0]), EC32(uid[1]), EC32(uid[2]), EC32(uid[3]));
     if (uid[2] == le32_to_host(0x10000419)) {
-        i = real_scansis(ctx, tmpd);
+        status = real_scansis(ctx, tmpd);
     } else if (uid[0] == le32_to_host(0x10201a7a)) {
-        i = real_scansis9x(ctx, tmpd);
+        status = real_scansis9x(ctx, tmpd);
     } else {
         cli_dbgmsg("SIS: UIDs failed to match\n");
-        i = CL_EFORMAT;
+        status = sis_incomplete(ctx, "SIS package identifiers were invalid");
     }
 
-    if (!ctx->engine->keeptmp && cli_rmdirs(tmpd) != 0) {
-        cli_mark_scan_incomplete(ctx, "SIS temporary directory could not be removed");
-        if (i == CL_SUCCESS || i == CL_CLEAN || i == CL_BREAK)
-            i = CL_EUNLINK;
-    }
+    sis_note_cleanup_failure(ctx, &status, !ctx->engine->keeptmp && cli_rmdirs(tmpd) != 0,
+                             CL_EUNLINK, "SIS temporary directory could not be removed");
 
     free(tmpd);
-    return i;
+    return sis_reconcile_status(ctx, status);
 }
 
 /*************************************************
@@ -338,6 +411,10 @@ enum {
 #define GETD2(VAR)                                                                             \
     {                                                                                          \
         /* cli_dbgmsg("GETD2 smax: %d sleft: %d\n", smax, sleft); */                           \
+        if (sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit") != CL_SUCCESS) { \
+            status = CL_ETIMEOUT;                                                              \
+            goto done;                                                                         \
+        }                                                                                        \
         if (sleft < 4) {                                                                       \
             memcpy(buff, buff + smax - sleft, sleft);                                          \
             size_t tmp = fmap_readn(map, buff + sleft, pos, BUFSIZ - sleft);                   \
@@ -358,26 +435,38 @@ enum {
         sleft -= 4;                                                                            \
     }
 
-#define SKIP(N)                                                                                     \
-    /* cli_dbgmsg("SKIP smax: %d sleft: %d\n", smax, sleft); */                                     \
-    if (sleft >= (N))                                                                               \
-        sleft -= (N);                                                                               \
-    else {                                                                                          \
-        if ((N) < sleft) {                                                                          \
-            cli_dbgmsg("SIS: Refusing to seek back\n");                                             \
-            free((void *)alangs);                                                                   \
-            return sis_incomplete(ctx, "SIS parser attempted to seek outside its buffered stream"); \
-        }                                                                                           \
-        pos += (N)-sleft;                                                                           \
-        size_t tmp = fmap_readn(map, buff, pos, BUFSIZ);                                            \
-        if (((size_t)-1) == tmp) {                                                                  \
-            cli_dbgmsg("SIS: Read failed during SKIP\n");                                           \
-            free((void *)alangs);                                                                   \
-            return sis_incomplete(ctx, "SIS skip could not be read completely");                    \
-        }                                                                                           \
-        sleft = smax = tmp;                                                                         \
-        pos += smax;                                                                                \
-    }
+#define SKIP(N)                                                                                       \
+    do {                                                                                              \
+        /* cli_dbgmsg("SKIP smax: %d sleft: %d\n", smax, sleft); */                                       \
+        uint64_t sis_skip_size = (uint64_t)(N);                                                       \
+        uint64_t sis_remaining;                                                                       \
+        if (pos > map->len) {                                                                        \
+            cli_dbgmsg("SIS: Refusing to seek beyond the mapped archive\n");                        \
+            status = sis_incomplete(ctx, "SIS parser skip exceeded the archive bounds");             \
+            goto done;                                                                                \
+        }                                                                                             \
+        sis_remaining = (uint64_t)(map->len - pos);                                                   \
+        if (sis_remaining <= UINT64_MAX - (uint64_t)sleft &&                                         \
+            sis_skip_size > sis_remaining + (uint64_t)sleft) {                                       \
+            cli_dbgmsg("SIS: Refusing to seek beyond the mapped archive\n");                        \
+            status = sis_incomplete(ctx, "SIS parser skip exceeded the archive bounds");             \
+            goto done;                                                                                \
+        }                                                                                             \
+        if (sis_skip_size <= (uint64_t)sleft)                                                        \
+            sleft -= (uint32_t)sis_skip_size;                                                        \
+        else {                                                                                        \
+            size_t seekto = (size_t)(sis_skip_size - (uint64_t)sleft);                               \
+            pos += seekto;                                                                            \
+            size_t tmp = fmap_readn(map, buff, pos, BUFSIZ);                                         \
+            if (((size_t)-1) == tmp) {                                                               \
+                cli_dbgmsg("SIS: Read failed during SKIP\n");                                        \
+                status = sis_incomplete(ctx, "SIS skip could not be read completely");               \
+                goto done;                                                                            \
+            }                                                                                         \
+            sleft = smax = tmp;                                                                       \
+            pos += smax;                                                                              \
+        }                                                                                             \
+    } while (0)
 
 const char *sislangs[] = {"UNKNOWN", "UK English", "French", "German", "Spanish", "Italian", "Swedish", "Danish", "Norwegian", "Finnish", "American", "Swiss French", "Swiss German", "Portuguese", "Turkish", "Icelandic", "Russian", "Hungarian", "Dutch", "Belgian Flemish", "Australian English", "Belgian French", "Austrian German", "New Zealand English", "International French", "Czech", "Slovak", "Polish", "Slovenian", "Taiwanese Chinese", "Hong Kong Chinese", "PRC Chinese", "Japanese", "Thai", "Afrikaans", "Albanian", "Amharic", "Arabic", "Armenian", "Tagalog", "Belarussian", "Bengali", "Bulgarian", "Burmese", "Catalan", "Croation", "Canadian English", "International English", "South African English", "Estonian", "Farsi", "Canadian French", "Gaelic", "Georgian", "Greek", "Cyprus Greek", "Gujarati", "Hebrew", "Hindi", "Indonesian", "Irish", "Swiss Italian", "Kannada", "Kazakh", "Kmer", "Korean", "Lao", "Latvian", "Lithuanian", "Macedonian", "Malay", "Malayalam", "Marathi", "Moldovian", "Mongolian", "Norwegian Nynorsk", "Brazilian Portuguese", "Punjabi", "Romanian", "Serbian", "Sinhalese", "Somali", "International Spanish", "American Spanish", "Swahili", "Finland Swedish", "Reserved", "Tamil", "Telugu", "Tibetan", "Tigrinya", "Cyprus Turkish", "Turkmen", "Ukrainian", "Urdu", "Reserved", "Vietnamese", "Welsh", "Zulu", "Other"};
 #define MAXLANG (sizeof(sislangs) / sizeof(sislangs[0]))
@@ -401,7 +490,7 @@ static cl_error_t getsistring(cli_ctx *ctx, fmap_t *map, uint32_t ptr, uint32_t 
         return CL_EMEM;
     }
     {
-        size_t nread = fmap_readn(map, name, ptr, len);
+        size_t nread = fmap_readn_full(map, name, ptr, len);
 
         if (nread != len) {
             cl_error_t status = sis_read_failure(ctx, nread,
@@ -435,7 +524,7 @@ static cl_error_t spamsisnames(cli_ctx *ctx, fmap_t *map, size_t pos, uint16_t l
         return CL_EMEM;
     }
 
-    nread = fmap_readn(map, values, pos, len);
+    nread = fmap_readn_full(map, values, pos, len);
     if (nread != len) {
         cl_error_t status = sis_read_failure(ctx, nread,
                                              "SIS name table could not be read completely",
@@ -450,7 +539,14 @@ static cl_error_t spamsisnames(cli_ctx *ctx, fmap_t *map, size_t pos, uint16_t l
 
     for (j = 0; j < langs; j++) {
         char *name = NULL;
-        cl_error_t status = getsistring(ctx, map, EC32(ptrs[j]), EC32(lens[j]), &name);
+        cl_error_t status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+
+        if (status != CL_SUCCESS) {
+            free(values);
+            return status;
+        }
+
+        status = getsistring(ctx, map, EC32(ptrs[j]), EC32(lens[j]), &name);
 
         if (status != CL_SUCCESS) {
             free(values);
@@ -507,8 +603,12 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
     char *original_filepath = NULL;
     char *install_filepath  = NULL;
 
+    status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+    if (status != CL_SUCCESS)
+        goto done;
+
     {
-        size_t nread = fmap_readn(map, &sis, SIZEOF_HEADER_UUIDS, sizeof(sis));
+        size_t nread = fmap_readn_full(map, &sis, SIZEOF_HEADER_UUIDS, sizeof(sis));
 
         if (nread != sizeof(sis)) {
             status = sis_read_failure(ctx, nread,
@@ -535,23 +635,31 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
     if (!sis.langs || sis.langs >= MAXLANG) {
         cli_dbgmsg("SIS: Too many or too few languages found\n");
+        status = sis_incomplete(ctx, "SIS language table count was invalid");
         goto done;
     }
 
     pos = sis.plangs;
 
-    if (!(llangs = fmap_need_off_once(map, pos, sis.langs * sizeof(uint16_t)))) {
+    if (!(llangs = sis_need_off(ctx, pos, sis.langs * sizeof(uint16_t), &status,
+                                "SIS language table could not be read completely",
+                                "SIS language table was truncated"))) {
         cli_dbgmsg("SIS: Unable to read languages\n");
-        status = sis_incomplete(ctx, "SIS language table was truncated or unavailable");
         goto done;
     }
     pos += sis.langs * sizeof(uint16_t);
     if (!(alangs = cli_max_malloc(sis.langs * sizeof(char *)))) {
         cli_dbgmsg("SIS: OOM\n");
+        cli_mark_scan_incomplete(ctx, "SIS language names could not be allocated");
+        status = CL_EMEM;
         goto done;
     }
-    for (i = 0; i < sis.langs; i++)
+    for (i = 0; i < sis.langs; i++) {
+        status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
         alangs[i] = (size_t)EC16(llangs[i]) < MAXLANG ? sislangs[EC16(llangs[i])] : sislangs[0];
+    }
 
     if (!sis.pnames) {
         cli_dbgmsg("SIS: Application without a name?\n");
@@ -585,9 +693,13 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
                 uint32_t versub;
             } dep;
 
+            status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+            if (status != CL_SUCCESS)
+                goto done;
+
             pos = sis.pdeps + i * (sizeof(dep) + sis.langs * 2 * sizeof(uint32_t));
             {
-                size_t nread = fmap_readn(map, &dep, pos, sizeof(dep));
+                size_t nread = fmap_readn_full(map, &dep, pos, sizeof(dep));
 
                 if (nread != sizeof(dep)) {
                     status = sis_read_failure(ctx, nread,
@@ -616,13 +728,24 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
     if (SIZEOF_HEADER_UUIDS + sizeof(sis) > sis.pfiles) {
         cli_dbgmsg("SIS: Invalid SIS format or not an SIS file. The pointer to the file records must not point to within the SIS header: %u\n", sis.pfiles);
+        status = sis_incomplete(ctx, "SIS file-record table pointer was invalid");
+        goto done;
+    }
+    if ((size_t)sis.pfiles > map->len) {
+        cli_dbgmsg("SIS: File-record table pointer is outside the archive: %u\n", sis.pfiles);
+        status = sis_incomplete(ctx, "SIS file-record table pointer was outside the archive");
         goto done;
     }
 
     pos = sis.pfiles;
     for (i = 0; i < sis.files; i++) {
-        uint32_t pkgtype, fcount = 1;
+        uint32_t pkgtype;
+        uint64_t fcount = 1;
         uint32_t j;
+
+        status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
 
         GETD2(pkgtype);
         cli_dbgmsg("SIS: Pkgtype: %d\n", pkgtype);
@@ -694,17 +817,30 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
                 if (!(ptrs = cli_max_malloc(fcount * sizeof(uint32_t) * 3))) {
                     cli_dbgmsg("\tOOM\n");
+                    cli_mark_scan_incomplete(ctx, "SIS file metadata table could not be allocated");
                     status = CL_EMEM;
                     goto done;
                 }
                 lens  = &ptrs[fcount];
                 olens = &ptrs[fcount * 2];
-                for (j = 0; j < fcount; j++)
+                for (j = 0; j < fcount; j++) {
+                    status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+                    if (status != CL_SUCCESS)
+                        goto done;
                     GETD2(lens[j]);
-                for (j = 0; j < fcount; j++)
+                }
+                for (j = 0; j < fcount; j++) {
+                    status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+                    if (status != CL_SUCCESS)
+                        goto done;
                     GETD2(ptrs[j]);
-                for (j = 0; j < fcount; j++)
+                }
+                for (j = 0; j < fcount; j++) {
+                    status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+                    if (status != CL_SUCCESS)
+                        goto done;
                     GETD2(olens[j]);
+                }
 
                 if (ftype != FTnull) {
                     char ofn[1024];
@@ -716,8 +852,22 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
                         uint64_t member_output_size;
                         bool temporary_reserved = false;
 
+                        status = sis_checktimelimit(ctx, "SIS metadata traversal reached the configured time limit");
+                        if (status != CL_SUCCESS)
+                            goto done;
+
                         if (!lens[j]) {
                             cli_dbgmsg("\tSkipping empty file\n");
+                            {
+                                cl_error_t limitret = cli_updatelimits(ctx, 0);
+
+                                if (limitret != CL_SUCCESS) {
+                                    if (limitret != CL_ETIMEOUT)
+                                        cli_mark_scan_incomplete(ctx, "SIS empty member exceeds configured scan limits");
+                                    if (limit_status == CL_CLEAN)
+                                        limit_status = limitret;
+                                }
+                            }
                             continue;
                         }
 
@@ -778,7 +928,7 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
                         status = sis_stream_member_to_fd(ctx, map, ptrs[j], lens[j], member_output_size, compd, fd);
                         if (status != CL_SUCCESS) {
-                            sis_note_cleanup_failure(ctx, &status, close(fd) != 0,
+                            sis_note_cleanup_failure(ctx, &status, close(fd) != 0, CL_EWRITE,
                                                      "SIS temporary output could not be closed");
                             fd = -1;
                             cli_scan_release_temporary(ctx, member_output_size);
@@ -789,7 +939,7 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
                         status = cli_magic_scan_desc_type_reserved(fd, ofn, ctx, CL_TYPE_ANY, original_filepath,
                                                                    LAYER_ATTRIBUTES_NONE);
-                        sis_note_cleanup_failure(ctx, &status, close(fd) != 0,
+                        sis_note_cleanup_failure(ctx, &status, close(fd) != 0, CL_EWRITE,
                                                  "SIS temporary output could not be closed");
                         fd = -1;
                         if (temporary_reserved) {
@@ -842,7 +992,7 @@ static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
 
 done:
     if (-1 != fd) {
-        sis_note_cleanup_failure(ctx, &status, close(fd) != 0,
+        sis_note_cleanup_failure(ctx, &status, close(fd) != 0, CL_EWRITE,
                                  "SIS temporary output could not be closed");
     }
     CLI_FREE_AND_SET_NULL(original_filepath);
@@ -913,15 +1063,63 @@ struct SISTREAM {
     uint8_t buff[BUFSIZ];
     uint32_t smax;
     uint32_t sleft;
-    long fnext[7];
+    size_t fnext[7];
     uint32_t fsize[7];
     unsigned int level;
     int incomplete;
     cl_error_t failure;
 };
 
+static inline int sis9x_field_has_bytes(struct SISTREAM *s, uint32_t length)
+{
+    if (s->fsize[s->level] < length) {
+        s->incomplete = 1;
+        if (s->failure == CL_CLEAN)
+            s->failure = CL_EPARSE;
+        return 0;
+    }
+    return 1;
+}
+
+static inline int sis9x_field_is_expected(struct SISTREAM *s, uint32_t actual,
+                                           uint32_t expected)
+{
+    if (actual == expected)
+        return 1;
+
+    /* A successfully read field of the wrong type is not an end marker. The
+     * enclosing field still declared bytes, so accepting it as a loop exit
+     * would silently discard malformed content and allow a clean result. */
+    s->incomplete = 1;
+    if (s->failure == CL_CLEAN)
+        s->failure = CL_EPARSE;
+    return 0;
+}
+
+static cl_error_t sis9x_checktimelimit(cli_ctx *ctx, struct SISTREAM *s)
+{
+    cl_error_t status = sis_checktimelimit(ctx, "SIS 9.x field traversal reached the configured time limit");
+
+    if (status != CL_SUCCESS) {
+        s->incomplete = 1;
+        if (s->failure == CL_CLEAN)
+            s->failure = status;
+    }
+
+    return status;
+}
+
 static inline int getd(struct SISTREAM *s, uint32_t *v)
 {
+    if (s == NULL || s->map == NULL || s->pos > s->map->len) {
+        if (s != NULL) {
+            s->incomplete = 1;
+            if (s->failure == CL_CLEAN)
+                s->failure = CL_EPARSE;
+        }
+        return 1;
+    }
+
     if (s->sleft < 4) {
         size_t nread;
         memcpy(s->buff, s->buff + s->smax - s->sleft, s->sleft);
@@ -948,6 +1146,8 @@ static inline int getd(struct SISTREAM *s, uint32_t *v)
 static inline int getsize(struct SISTREAM *s)
 {
     uint32_t *fsize = &s->fsize[s->level];
+    size_t field_start;
+
     if (getd(s, fsize) || !*fsize)
         return 1;
     if ((*fsize) >> 31 || (s->level && *fsize > s->fsize[s->level - 1] * 2)) {
@@ -957,7 +1157,27 @@ static inline int getsize(struct SISTREAM *s)
         return 1;
     }
     /* To handle crafted archives we allow the content to overflow the container but only up to 2 times the container size */
-    s->fnext[s->level] = s->pos - s->sleft + *fsize;
+    if (s->pos < (size_t)s->sleft) {
+        s->incomplete = 1;
+        if (s->failure == CL_CLEAN)
+            s->failure = CL_EPARSE;
+        return 1;
+    }
+    field_start = s->pos - (size_t)s->sleft;
+    if (field_start > SIZE_MAX - (size_t)*fsize) {
+        s->incomplete = 1;
+        if (s->failure == CL_CLEAN)
+            s->failure = CL_EPARSE;
+        return 1;
+    }
+    if (s->map == NULL || field_start > s->map->len ||
+        (size_t)*fsize > s->map->len - field_start) {
+        s->incomplete = 1;
+        if (s->failure == CL_CLEAN)
+            s->failure = CL_EPARSE;
+        return 1;
+    }
+    s->fnext[s->level] = field_start + (size_t)*fsize;
     return 0;
 }
 
@@ -977,13 +1197,14 @@ static inline int getfield(struct SISTREAM *s, uint32_t *field)
 
 static inline int skip(struct SISTREAM *s, uint32_t size)
 {
-    long seekto;
+    size_t seekto;
     cli_dbgmsg("SIS: skipping %x\n", size);
     if (s->sleft >= size)
         s->sleft -= size;
     else {
-        seekto = size - s->sleft;
-        if (seekto < 0) { /* in case sizeof(long)==sizeof(uint32_t) */
+        seekto = (size_t)size - (size_t)s->sleft;
+        if (s->map == NULL || s->pos > s->map->len ||
+            seekto > SIZE_MAX - s->pos || seekto > s->map->len - s->pos) {
             s->incomplete = 1;
             if (s->failure == CL_CLEAN)
                 s->failure = CL_EPARSE;
@@ -1018,20 +1239,30 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
     unsigned int i;
 
     s->map        = ctx->fmap;
-    s->pos        = 0;
+    s->pos        = SIZEOF_HEADER_UUIDS;
     s->smax       = 0;
     s->sleft      = 0;
     s->level      = 0;
     s->incomplete = 0;
     s->failure    = CL_CLEAN;
 
+    ret = sis_checktimelimit(ctx, "SIS 9.x inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     if (getfield(s, &field) || field != T_CONTENTS)
         return sis_incomplete(ctx, "SIS 9.x contents field was truncated or invalid");
     s->level++;
 
     for (i = 0; i < 3;) {
+        ret = sis9x_checktimelimit(ctx, s);
+        if (ret != CL_SUCCESS)
+            return ret;
         if (getfield(s, &field)) return sis_incomplete(ctx, "SIS 9.x option field was truncated");
         for (; i < 3; i++) {
+            ret = sis9x_checktimelimit(ctx, s);
+            if (ret != CL_SUCCESS)
+                return ret;
             if (field == optst[i]) {
                 if (skipthis(s)) return sis_incomplete(ctx, "SIS 9.x option field could not be skipped completely");
                 i++;
@@ -1044,16 +1275,25 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
 
     i = 0;
     while (1) { /* 1DATA */
+        if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS)
+            break;
         if (getfield(s, &field) || field != T_DATA) break;
 
         s->level++;
         while (1) { /* DATA::ARRAY */
             uint32_t atype;
-            if (getfield(s, &field) || field != T_ARRAY || getd(s, &atype) || atype != T_DATAUNIT || s->fsize[s->level] < 4) break;
+            if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS)
+                break;
+            if (getfield(s, &field) || !sis9x_field_is_expected(s, field, T_ARRAY) ||
+                !sis9x_field_has_bytes(s, 4) || getd(s, &atype) ||
+                !sis9x_field_is_expected(s, atype, T_DATAUNIT))
+                break;
             s->fsize[s->level] -= 4;
 
             s->level++;
-            while (s->fsize[s->level - 1] && !getsize(s)) { /* FOREACH DATA::ARRAY::DATAUNITs */
+            while (s->fsize[s->level - 1]) { /* FOREACH DATA::ARRAY::DATAUNITs */
+                if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS || getsize(s))
+                    break;
                 cli_dbgmsg("SIS: %d:Got dataunit element with size %x\n", s->level, s->fsize[s->level]);
                 if (ALIGN4(s->fsize[s->level]) < s->fsize[s->level - 1])
                     s->fsize[s->level - 1] -= ALIGN4(s->fsize[s->level]);
@@ -1062,17 +1302,25 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
 
                 s->level++;
                 while (1) { /* DATA::ARRAY::DATAUNIT[x]::ARRAY */
-                    if (getfield(s, &field) || field != T_ARRAY || getd(s, &atype) || atype != T_FILEDATA || s->fsize[s->level] < 4) break;
+                    if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS)
+                        break;
+                    if (getfield(s, &field) || !sis9x_field_is_expected(s, field, T_ARRAY) ||
+                        !sis9x_field_has_bytes(s, 4) || getd(s, &atype) ||
+                        !sis9x_field_is_expected(s, atype, T_FILEDATA))
+                        break;
                     s->fsize[s->level] -= 4;
 
                     s->level++;
-                    while (s->fsize[s->level - 1] && !getsize(s)) { /* FOREACH DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA */
+                    while (s->fsize[s->level - 1]) { /* FOREACH DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA */
                         uint32_t usize, usizeh, len;
                         char tempf[1024];
                         int fd;
                         uint64_t member_input_size;
                         uint64_t member_output_size;
                         bool temporary_reserved = false;
+
+                        if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS || getsize(s))
+                            break;
 
                         cli_dbgmsg("SIS: %d:Got filedata element with size %x\n", s->level, s->fsize[s->level]);
                         if (ALIGN4(s->fsize[s->level]) < s->fsize[s->level - 1])
@@ -1082,14 +1330,31 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
 
                         s->level++;
                         while (1) { /* DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA[x]::COMPRESSED */
-                            if (getfield(s, &field) || field != T_COMPRESSED || getd(s, &field) || getd(s, &usize) || getd(s, &usizeh) || usizeh) break;
+                            if (sis9x_checktimelimit(ctx, s) != CL_SUCCESS)
+                                break;
+                            if (getfield(s, &field) || !sis9x_field_is_expected(s, field, T_COMPRESSED) ||
+                                !sis9x_field_has_bytes(s, 12) || getd(s, &field) ||
+                                getd(s, &usize) || getd(s, &usizeh) || usizeh)
+                                break;
                             s->fsize[s->level] -= 12;
                             cli_dbgmsg("SIS: File is%s compressed - size %x -> %x\n", (field) ? "" : " not", s->fsize[s->level], usize);
                             snprintf(tempf, 1024, "%s" PATHSEP "sis9x%02d", tmpd, i++);
                             tempf[1023] = '\0';
-                            s->pos -= (long)s->sleft;
+                            if (s->pos < (size_t)s->sleft) {
+                                s->incomplete = 1;
+                                if (s->failure == CL_CLEAN)
+                                    s->failure = CL_EPARSE;
+                                break;
+                            }
+                            s->pos -= (size_t)s->sleft;
                             s->sleft = s->smax = 0;
                             len                = ALIGN4(s->fsize[s->level]);
+                            if ((size_t)len > SIZE_MAX - s->pos) {
+                                s->incomplete = 1;
+                                if (s->failure == CL_CLEAN)
+                                    s->failure = CL_EPARSE;
+                                break;
+                            }
                             /* The field is four-byte aligned on disk, but
                              * compressed data uses its exact declared length;
                              * the alignment bytes are skipped with the
@@ -1144,7 +1409,7 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
                                 s->incomplete = 1;
                                 if (s->failure == CL_CLEAN)
                                     s->failure = ret;
-                                sis_note_cleanup_failure(ctx, &ret, close(fd) != 0,
+                                sis_note_cleanup_failure(ctx, &ret, close(fd) != 0, CL_EWRITE,
                                                          "SIS 9.x temporary output could not be closed");
                                 fd = -1;
                                 cli_scan_release_temporary(ctx, member_output_size);
@@ -1154,7 +1419,7 @@ static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
 
                             ret = cli_magic_scan_desc_type_reserved(fd, tempf, ctx, CL_TYPE_ANY, NULL,
                                                                     LAYER_ATTRIBUTES_NONE);
-                            sis_note_cleanup_failure(ctx, &ret, close(fd) != 0,
+                            sis_note_cleanup_failure(ctx, &ret, close(fd) != 0, CL_EWRITE,
                                                      "SIS 9.x temporary output could not be closed");
                             fd = -1;
                             if (temporary_reserved) {

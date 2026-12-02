@@ -1,0 +1,40 @@
+{
+  "record_type": "clamav32gb-fixture-postflight-identity-check",
+  "record_status": "read-only post-run recheck; not a capability acceptance record",
+  "checked_at_utc": "2026-10-08T11:30:42Z",
+  "host": "sonic1",
+  "login_profile": "sonic1-camera-key",
+  "container": {
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "mount": {
+      "destination": "/qualification",
+      "source": "/tmp/clamav-qualification-disk-lv-v1",
+      "read_only": true,
+      "propagation": "rprivate"
+    }
+  },
+  "fixture": {
+    "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+    "bytes": 34359738368,
+    "inode": 25,
+    "mtime_utc": "2026-10-03T06:48:47Z",
+    "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "matches_r2_preflight_sha256": true,
+    "preflight_record": "../preflight.json"
+  },
+  "check": {
+    "operation": "sha256sum",
+    "exit_code": 0,
+    "duration_ms": 148228,
+    "bytes_read": 34359738368,
+    "writes_performed": false,
+    "clamav_scan_started": false,
+    "container_lifecycle_changed": false
+  },
+  "qualification_limits": {
+    "this_check_does_not_create_a_matcher_pcre_acceptance_row": true,
+    "matcher_pcre_exact_tail_row_still_requires_a_source_bound_producer": true,
+    "matcher_pcre_limit_and_fault_cases_remain_absent": true
+  }
+}

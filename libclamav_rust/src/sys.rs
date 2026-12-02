@@ -450,15 +450,33 @@ pub struct cl_fmap {
     pub pages: u64,
     pub pgsz: u64,
     pub paged: u64,
+    pub pcre_pager_peak_pages: u64,
     pub aging_cursor: u64,
     pub aging_scanned_last: u64,
     pub aging_released_last: u64,
     pub aging_owner: *mut cl_fmap,
+    pub pcre_pager: *mut ::std::os::raw::c_void,
     pub aging: bool,
     #[doc = " Indicates if we should age off memory mapped pages"]
     pub dont_cache_flag: bool,
     #[doc = " Indicates if we should not cache scan results for this fmap. Used if limits exceeded"]
     pub handle_is_fd: bool,
+    #[cfg(target_os = "linux")]
+    pub source_dev: u64,
+    #[cfg(target_os = "linux")]
+    pub source_ino: u64,
+    #[cfg(target_os = "linux")]
+    pub source_size: u64,
+    #[cfg(target_os = "linux")]
+    pub source_mtime_sec: i64,
+    #[cfg(target_os = "linux")]
+    pub source_mtime_nsec: i64,
+    #[cfg(target_os = "linux")]
+    pub source_ctime_sec: i64,
+    #[cfg(target_os = "linux")]
+    pub source_ctime_nsec: i64,
+    #[cfg(target_os = "linux")]
+    pub source_stat_valid: bool,
     #[doc = " Non-zero if `map->handle` is an fd. This is needed so that `fmap_fd()` knows if it can\nreturn a file descriptor. If it's some other kind of handle, then `fmap_fd()` has to return -1."]
     pub offset: usize,
     #[doc = " File offset representing start of original fmap, if the fmap created reading from a file starting at offset other than 0.\n`offset` & `len` are critical information for anyone using the file descriptor/handle"]
@@ -499,10 +517,35 @@ pub struct cl_fmap {
     pub will_need_hash: [bool; 3usize],
     pub have_hash: [bool; 3usize],
     pub hash: [[u8; 32usize]; 3usize],
-    pub bitmap: *mut u64,
+    pub bitmap: *mut u32,
     pub name: *mut ::std::os::raw::c_char,
     pub path: *mut ::std::os::raw::c_char,
+    #[cfg(target_os = "linux")]
+    pub private_ram_lease: *mut fmap_private_ram_lease,
 }
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+pub struct fmap_private_ram_lease {
+    _unused: [u8; 0],
+}
+
+// Keep the Linux FFI contract checked during ordinary cross-compilation too;
+// this catches stale checked-in bindings even when target tests cannot run.
+#[cfg(all(target_pointer_width = "64", target_os = "linux"))]
+const _: () = {
+    assert!(std::mem::size_of::<cl_fmap>() == 400);
+    assert!(std::mem::align_of::<cl_fmap>() == 8);
+    assert!(std::mem::offset_of!(cl_fmap, aging_owner) == 88);
+    assert!(std::mem::offset_of!(cl_fmap, offset) == 176);
+    assert!(std::mem::offset_of!(cl_fmap, len) == 200);
+    assert!(std::mem::offset_of!(cl_fmap, need) == 216);
+    assert!(std::mem::offset_of!(cl_fmap, unneed_off) == 240);
+    assert!(std::mem::offset_of!(cl_fmap, bitmap) == 368);
+    assert!(std::mem::offset_of!(cl_fmap, name) == 376);
+    assert!(std::mem::offset_of!(cl_fmap, private_ram_lease) == 392);
+};
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct regex_t {
@@ -722,6 +765,8 @@ pub struct cli_ctx_tag {
     pub scan_incomplete_reason: *const ::std::os::raw::c_char,
     pub limit_exceeded_result: cl_error_t,
     pub report: *mut cl_scan_report,
+    pub monotonic_time_limit_ns: u64,
+    pub monotonic_time_limit_set: bool,
 }
 pub type cli_ctx = cli_ctx_tag;
 #[repr(C)]
@@ -1331,6 +1376,10 @@ extern "C" {
     pub fn cli_unlink(pathname: *const ::std::os::raw::c_char) -> cl_error_t;
 }
 extern "C" {
+    pub fn cli_scan_reserve_contiguous(ctx: *mut cli_ctx, bytes: u64) -> cl_error_t;
+    pub fn cli_scan_release_contiguous(ctx: *mut cli_ctx, bytes: u64);
+}
+extern "C" {
     pub fn cli_scan_reserve_temporary(ctx: *mut cli_ctx, bytes: u64) -> cl_error_t;
     pub fn cli_scan_release_temporary(ctx: *mut cli_ctx, bytes: u64);
 }
@@ -1375,17 +1424,41 @@ pub struct filter {
     pub _address: u8,
 }
 
-#[cfg(all(test, target_pointer_width = "64"))]
+#[cfg(all(test, target_pointer_width = "64", target_os = "linux"))]
 mod fmap_layout_tests {
     use super::cl_fmap;
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
     fn cl_fmap_layout_matches_c_contract() {
-        assert_eq!(size_of::<cl_fmap>(), 312);
+        assert_eq!(size_of::<cl_fmap>(), 400);
         assert_eq!(align_of::<cl_fmap>(), 8);
-        assert_eq!(offset_of!(cl_fmap, aging_owner), 80);
-        assert_eq!(offset_of!(cl_fmap, offset), 96);
-        assert_eq!(offset_of!(cl_fmap, bitmap), 288);
+        assert_eq!(offset_of!(cl_fmap, aging_owner), 88);
+        assert_eq!(offset_of!(cl_fmap, offset), 176);
+        assert_eq!(offset_of!(cl_fmap, len), 200);
+        assert_eq!(offset_of!(cl_fmap, need), 216);
+        assert_eq!(offset_of!(cl_fmap, unneed_off), 240);
+        assert_eq!(offset_of!(cl_fmap, bitmap), 368);
+        assert_eq!(offset_of!(cl_fmap, name), 376);
+        assert_eq!(offset_of!(cl_fmap, private_ram_lease), 392);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64", not(target_os = "linux")))]
+mod fmap_layout_tests_non_linux {
+    use super::cl_fmap;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn cl_fmap_layout_matches_c_contract() {
+        assert_eq!(size_of::<cl_fmap>(), 328);
+        assert_eq!(align_of::<cl_fmap>(), 8);
+        assert_eq!(offset_of!(cl_fmap, aging_owner), 88);
+        assert_eq!(offset_of!(cl_fmap, offset), 112);
+        assert_eq!(offset_of!(cl_fmap, len), 136);
+        assert_eq!(offset_of!(cl_fmap, need), 152);
+        assert_eq!(offset_of!(cl_fmap, unneed_off), 176);
+        assert_eq!(offset_of!(cl_fmap, bitmap), 304);
+        assert_eq!(offset_of!(cl_fmap, name), 312);
     }
 }

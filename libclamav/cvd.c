@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <limits.h>
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -51,18 +52,65 @@
 #include "cvd.h"
 #include "readdb.h"
 #include "default.h"
+#include "scanners.h"
 
 #define TAR_BLOCKSIZE 512
 
-static void cli_tgzload_cleanup(int comp, struct cli_dbio *dbio, int fdd)
+static int cli_cvd_parse_octal_size(const char *text, unsigned int *value);
+
+static cvd_type cli_cvd_file_type(const char *file)
 {
+    const char *extension;
+
+    if (file == NULL)
+        return CVD_TYPE_UNKNOWN;
+
+    extension = strrchr(file, '.');
+    if (extension == NULL)
+        return CVD_TYPE_UNKNOWN;
+
+    if (!strcasecmp(extension, ".cvd"))
+        return CVD_TYPE_CVD;
+    if (!strcasecmp(extension, ".cld"))
+        return CVD_TYPE_CLD;
+    if (!strcasecmp(extension, ".cud"))
+        return CVD_TYPE_CUD;
+
+    return CVD_TYPE_UNKNOWN;
+}
+
+static int cli_tgzload_offset_from_u64(uint64_t value, off_t *offset)
+{
+    off_t converted;
+
+    if (offset == NULL)
+        return 0;
+
+    converted = (off_t)value;
+    if (converted < 0 || (uint64_t)converted != value)
+        return 0;
+
+    *offset = converted;
+    return 1;
+}
+
+static cl_error_t cli_tgzload_cleanup(int comp, struct cli_dbio *dbio, int fdd)
+{
+    cl_error_t status = CL_SUCCESS;
+
     UNUSEDPARAM(fdd);
     cli_dbgmsg("in cli_tgzload_cleanup()\n");
     if (comp) {
-        gzclose(dbio->gzs);
+        if (dbio->gzs != NULL && gzclose(dbio->gzs) != Z_OK) {
+            cli_errmsg("cli_tgzload_cleanup: gzclose() failed\n");
+            status = CL_EREAD;
+        }
         dbio->gzs = NULL;
     } else {
-        fclose(dbio->fs);
+        if (dbio->fs != NULL && fclose(dbio->fs) != 0) {
+            cli_errmsg("cli_tgzload_cleanup: fclose() failed\n");
+            status = CL_EREAD;
+        }
         dbio->fs = NULL;
     }
     if (dbio->buf != NULL) {
@@ -74,17 +122,116 @@ static void cli_tgzload_cleanup(int comp, struct cli_dbio *dbio, int fdd)
         cl_hash_destroy(dbio->hashctx);
         dbio->hashctx = NULL;
     }
+
+    return status;
+}
+
+static cl_error_t cli_tgzload_fail(int comp, struct cli_dbio *dbio, int fdd,
+                                   cl_error_t status)
+{
+    return cli_merge_cleanup_status(status, cli_tgzload_cleanup(comp, dbio, fdd));
+}
+
+static cl_error_t cli_tgzload_tell(int comp, struct cli_dbio *dbio, off_t *off)
+{
+    if (comp) {
+        z_off_t current = gzseek(dbio->gzs, 0, SEEK_CUR);
+
+        if (current < 0)
+            return CL_ESEEK;
+        if (!cli_tgzload_offset_from_u64((uint64_t)current, off))
+            return CL_ESEEK;
+    } else {
+#ifdef HAVE_FSEEKO
+        *off = ftello(dbio->fs);
+        if (*off < 0)
+            return CL_ESEEK;
+#else
+        long current = ftell(dbio->fs);
+
+        if (current < 0)
+            return CL_ESEEK;
+        if (!cli_tgzload_offset_from_u64((uint64_t)current, off))
+            return CL_ESEEK;
+#endif
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_tgzload_skip(int comp, struct cli_dbio *dbio, off_t off,
+                                   unsigned int size, unsigned int pad)
+{
+    off_t current;
+    off_t distance;
+    uint64_t distance64;
+
+    if (cli_tgzload_tell(comp, dbio, &current) != CL_SUCCESS)
+        return CL_ESEEK;
+
+    distance64 = (current == off) ? (uint64_t)size + (uint64_t)pad : (uint64_t)pad;
+    if (!distance64)
+        return CL_SUCCESS;
+
+    if (!cli_tgzload_offset_from_u64(distance64, &distance))
+        return CL_ESEEK;
+
+    if (comp) {
+        z_off_t zdistance = (z_off_t)distance;
+
+        if (zdistance < 0 || (uint64_t)zdistance != distance64)
+            return CL_ESEEK;
+        if (gzseek(dbio->gzs, zdistance, SEEK_CUR) < 0)
+            return CL_ESEEK;
+    } else {
+#ifdef HAVE_FSEEKO
+        if (fseeko(dbio->fs, distance, SEEK_CUR) != 0)
+            return CL_ESEEK;
+#else
+        if (distance > LONG_MAX || fseek(dbio->fs, (long)distance, SEEK_CUR) != 0)
+            return CL_ESEEK;
+#endif
+    }
+
+    return CL_SUCCESS;
+}
+
+static int cli_tgzload_dbinfo_complete(const struct cli_dbinfo *dbinfo)
+{
+    const struct cli_dbinfo *db;
+
+    if (!dbinfo)
+        return 0;
+
+    for (db = dbinfo; db; db = db->next) {
+        if (!db->loaded)
+            return 0;
+    }
+
+    return 1;
+}
+
+static int cli_tgzload_may_accept_missing_eoa(unsigned int options, const struct cli_dbinfo *dbinfo)
+{
+    const unsigned int trusted_mode = CL_DB_SIGNED | CL_DB_OFFICIAL;
+
+    if ((options & trusted_mode) != trusted_mode || (options & CL_DB_UNSIGNED))
+        return 0;
+
+    return cli_tgzload_dbinfo_complete(dbinfo);
 }
 
 static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo, unsigned int options, struct cli_dbio *dbio, struct cli_dbinfo *dbinfo, void *sign_verifier)
 {
     char osize[13], name[101];
     char block[TAR_BLOCKSIZE];
-    int nread, fdd, ret;
+    int nread, fdd, ret, zerr;
+    size_t header_read;
     unsigned int type, size, pad, compr = 1;
     off_t off;
     struct cli_dbinfo *db;
     char hash[32];
+    int hash_status;
     int fd = -1;
 #ifdef _WIN32
     HANDLE hFile;
@@ -116,8 +263,9 @@ static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo
         return CL_ESEEK;
     }
 
-    if (cli_readn(fd, block, 7) != 7)
-        return CL_EFORMAT; /* truncated file? */
+    header_read = cli_readn(fd, block, 7);
+    if (header_read != 7)
+        return header_read == (size_t)-1 ? CL_EREAD : CL_EFORMAT;
 
     if (!strncmp(block, "COPYING", 7))
         compr = 0;
@@ -153,8 +301,7 @@ static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo
     dbio->buf     = malloc(dbio->bufsize);
     if (!dbio->buf) {
         cli_errmsg("cli_tgzload: Can't allocate memory for dbio->buf\n");
-        cli_tgzload_cleanup(compr, dbio, fdd);
-        return CL_EMALFDB;
+        return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
     }
     dbio->bufpt  = NULL;
     dbio->usebuf = 1;
@@ -167,25 +314,64 @@ static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo
         else
             nread = fread(block, 1, TAR_BLOCKSIZE, dbio->fs);
 
-        if (!nread)
-            break;
+        if (!nread) {
+            if (compr) {
+                (void)gzerror(dbio->gzs, &zerr);
+                if (zerr != Z_OK && zerr != Z_STREAM_END)
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EREAD);
+            } else if (ferror(dbio->fs)) {
+                return cli_tgzload_fail(compr, dbio, fdd, CL_EREAD);
+            }
+            if (cli_tgzload_may_accept_missing_eoa(options, dbinfo)) {
+                /* Some signed production CVDs end at the gzip stream boundary
+                 * without an explicit tar end-of-archive block.  All members
+                 * declared by .info have already passed their size and hash
+                 * checks, so accept that representation only in the trusted
+                 * signed-official loader mode. Unsigned, incomplete, unlisted,
+                 * and empty archives retain the fail-closed path. */
+                cli_dbgmsg("cli_tgzload: End of stream after all listed members; accepting missing end-of-archive block\n");
+                return cli_tgzload_cleanup(compr, dbio, fdd);
+            }
+            cli_errmsg("cli_tgzload: Missing end-of-archive block\n");
+            return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+        }
 
         if (nread != TAR_BLOCKSIZE) {
             cli_errmsg("cli_tgzload: Incomplete block read\n");
-            cli_tgzload_cleanup(compr, dbio, fdd);
-            return CL_EMALFDB;
+            if (nread < 0 || (!compr && ferror(dbio->fs)))
+                return cli_tgzload_fail(compr, dbio, fdd, CL_EREAD);
+            if (compr) {
+                (void)gzerror(dbio->gzs, &zerr);
+                if (zerr != Z_OK && zerr != Z_STREAM_END)
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EREAD);
+            }
+            return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
         }
 
-        if (block[0] == '\0') /* We're done */
-            break;
+        if (block[0] == '\0') { /* We're done */
+            int i;
 
-        strncpy(name, block, 100);
+            for (i = 1; i < TAR_BLOCKSIZE; i++) {
+                if (block[i] != '\0')
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+            }
+            if (dbinfo) {
+                for (db = dbinfo; db; db = db->next) {
+                    if (!db->loaded) {
+                        cli_errmsg("cli_tgzload: File %s listed in .info was not found\n", db->name);
+                        return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+                    }
+                }
+            }
+            break;
+        }
+
+        memcpy(name, block, 100);
         name[100] = '\0';
 
         if (strchr(name, '/')) {
             cli_errmsg("cli_tgzload: Slash separators are not allowed in CVD\n");
-            cli_tgzload_cleanup(compr, dbio, fdd);
-            return CL_EMALFDB;
+            return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
         }
 
         type = block[156];
@@ -196,21 +382,18 @@ static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo
                 break;
             case '5':
                 cli_errmsg("cli_tgzload: Directories are not supported in CVD\n");
-                cli_tgzload_cleanup(compr, dbio, fdd);
-                return CL_EMALFDB;
+                return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
             default:
                 cli_errmsg("cli_tgzload: Unknown type flag '%c'\n", type);
-                cli_tgzload_cleanup(compr, dbio, fdd);
-                return CL_EMALFDB;
+                return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
         }
 
-        strncpy(osize, block + 124, 12);
+        memcpy(osize, block + 124, 12);
         osize[12] = '\0';
 
-        if ((sscanf(osize, "%o", &size)) == 0) {
+        if (!cli_cvd_parse_octal_size(osize, &size)) {
             cli_errmsg("cli_tgzload: Invalid size in header\n");
-            cli_tgzload_cleanup(compr, dbio, fdd);
-            return CL_EMALFDB;
+            return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
         }
         dbio->size     = size;
         dbio->readsize = dbio->size < dbio->bufsize ? dbio->size : dbio->bufsize - 1;
@@ -219,73 +402,135 @@ static int cli_tgzload(cvd_t *cvd, struct cl_engine *engine, unsigned int *signo
         if (!(dbio->hashctx)) {
             dbio->hashctx = cl_hash_init("sha2-256");
             if (!(dbio->hashctx)) {
-                cli_tgzload_cleanup(compr, dbio, fdd);
-                return CL_EMALFDB;
+                return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
             }
         }
         dbio->bread = 0;
 
         /* cli_dbgmsg("cli_tgzload: Loading %s, size: %u\n", name, size); */
-        if (compr)
-            off = (off_t)gzseek(dbio->gzs, 0, SEEK_CUR);
-        else
-            off = ftell(dbio->fs);
+        ret = cli_tgzload_tell(compr, dbio, &off);
+        if (ret != CL_SUCCESS)
+            return cli_tgzload_fail(compr, dbio, fdd, ret);
 
         if ((!dbinfo && cli_strbcasestr(name, ".info")) || (dbinfo && CLI_DBEXT(name))) {
             ret = cli_load(name, engine, signo, options, dbio, sign_verifier);
             if (ret) {
                 cli_errmsg("cli_tgzload: Can't load %s\n", name);
-                cli_tgzload_cleanup(compr, dbio, fdd);
-                return CL_EMALFDB;
+                return cli_tgzload_fail(compr, dbio, fdd, ret);
             }
             if (!dbinfo) {
-                cli_tgzload_cleanup(compr, dbio, fdd);
-                return CL_SUCCESS;
+                if (dbio->size != 0) {
+                    cli_errmsg("cli_tgzload: File %s was not completely loaded\n", name);
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+                }
+                return cli_tgzload_cleanup(compr, dbio, fdd);
             } else {
                 db = dbinfo;
                 while (db && strcmp(db->name, name))
                     db = db->next;
                 if (!db) {
                     cli_errmsg("cli_tgzload: File %s not found in .info\n", name);
-                    cli_tgzload_cleanup(compr, dbio, fdd);
-                    return CL_EMALFDB;
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+                }
+                if (db->loaded) {
+                    cli_errmsg("cli_tgzload: File %s appears more than once\n", name);
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
+                }
+                if (db->size != dbio->bread) {
+                    cli_errmsg("cli_tgzload: File %s not correctly loaded\n", name);
+                    return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
                 }
                 if (dbio->bread) {
-                    if (db->size != dbio->bread) {
-                        cli_errmsg("cli_tgzload: File %s not correctly loaded\n", name);
-                        cli_tgzload_cleanup(compr, dbio, fdd);
-                        return CL_EMALFDB;
+                    hash_status = cl_finish_hash(dbio->hashctx, hash);
+                    dbio->hashctx = NULL;
+                    if (hash_status != 0) {
+                        cli_errmsg("cli_tgzload: Could not finalize the hash for file %s\n", name);
+                        return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
                     }
-                    cl_finish_hash(dbio->hashctx, hash);
                     dbio->hashctx = cl_hash_init("sha2-256");
                     if (!(dbio->hashctx)) {
-                        cli_tgzload_cleanup(compr, dbio, fdd);
-                        return CL_EMALFDB;
+                        return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
                     }
                     if (memcmp(db->hash, hash, 32)) {
                         cli_errmsg("cli_tgzload: Invalid checksum for file %s\n", name);
-                        cli_tgzload_cleanup(compr, dbio, fdd);
-                        return CL_EMALFDB;
+                        return cli_tgzload_fail(compr, dbio, fdd, CL_EMALFDB);
                     }
                 }
+                db->loaded = true;
             }
         }
         pad = size % TAR_BLOCKSIZE ? (TAR_BLOCKSIZE - (size % TAR_BLOCKSIZE)) : 0;
-        if (compr) {
-            if (off == gzseek(dbio->gzs, 0, SEEK_CUR))
-                gzseek(dbio->gzs, size + pad, SEEK_CUR);
-            else if (pad)
-                gzseek(dbio->gzs, pad, SEEK_CUR);
-        } else {
-            if (off == ftell(dbio->fs))
-                fseek(dbio->fs, size + pad, SEEK_CUR);
-            else if (pad)
-                fseek(dbio->fs, pad, SEEK_CUR);
-        }
+        ret = cli_tgzload_skip(compr, dbio, off, size, pad);
+        if (ret != CL_SUCCESS)
+            return cli_tgzload_fail(compr, dbio, fdd, ret);
     }
 
-    cli_tgzload_cleanup(compr, dbio, fdd);
-    return CL_SUCCESS;
+    return cli_tgzload_cleanup(compr, dbio, fdd);
+}
+
+static int cli_cvd_parse_uint(const char *text, unsigned int *value)
+{
+    const unsigned char *cursor;
+    unsigned int parsed = 0;
+
+    if (!text || !*text || !value)
+        return 0;
+
+    /* CVD headers are fixed-width and the final numeric field is commonly
+     * padded with spaces through the end of the 512-byte header block. */
+    while (*text == ' ')
+        text++;
+    if (!*text)
+        return 0;
+
+    cursor = (const unsigned char *)text;
+    while (*cursor >= '0' && *cursor <= '9') {
+        unsigned int digit;
+
+        digit = (unsigned int)(*cursor - '0');
+        if (parsed > (UINT_MAX - digit) / 10U)
+            return 0;
+        parsed = parsed * 10U + digit;
+        cursor++;
+    }
+
+    while (*cursor == ' ')
+        cursor++;
+    if (*cursor != '\0')
+        return 0;
+
+    *value = parsed;
+    return 1;
+}
+
+static int cli_cvd_parse_octal_size(const char *text, unsigned int *value)
+{
+    const unsigned char *cursor = (const unsigned char *)text;
+    uint64_t parsed            = 0;
+    bool saw_digit              = false;
+
+    if (!text || !value)
+        return 0;
+
+    while (*cursor == ' ')
+        cursor++;
+    while (*cursor >= '0' && *cursor <= '7') {
+        uint64_t digit = (uint64_t)(*cursor - '0');
+
+        if (parsed > (UINT64_MAX - digit) / 8U)
+            return 0;
+        parsed = parsed * 8U + digit;
+        saw_digit = true;
+        cursor++;
+    }
+    while (*cursor == ' ')
+        cursor++;
+
+    if (!saw_digit || *cursor != '\0' || parsed > UINT_MAX)
+        return 0;
+
+    *value = (unsigned int)parsed;
+    return 1;
 }
 
 struct cl_cvd *cl_cvdparse(const char *head)
@@ -293,7 +538,7 @@ struct cl_cvd *cl_cvdparse(const char *head)
     struct cl_cvd *cvd;
     char *pt;
 
-    if (strncmp(head, "ClamAV-VDB:", 11)) {
+    if (head == NULL || strncmp(head, "ClamAV-VDB:", 11)) {
         cli_errmsg("cli_cvdparse: Not a CVD file\n");
         return NULL;
     }
@@ -315,7 +560,13 @@ struct cl_cvd *cl_cvdparse(const char *head)
         free(cvd);
         return NULL;
     }
-    cvd->version = atoi(pt);
+    if (!cli_cvd_parse_uint(pt, &cvd->version)) {
+        cli_errmsg("cli_cvdparse: Invalid version number\n");
+        free(pt);
+        free(cvd->time);
+        free(cvd);
+        return NULL;
+    }
     free(pt);
 
     if (!(pt = cli_strtok(head, 3, ":"))) {
@@ -324,7 +575,13 @@ struct cl_cvd *cl_cvdparse(const char *head)
         free(cvd);
         return NULL;
     }
-    cvd->sigs = atoi(pt);
+    if (!cli_cvd_parse_uint(pt, &cvd->sigs)) {
+        cli_errmsg("cli_cvdparse: Invalid number of signatures\n");
+        free(pt);
+        free(cvd->time);
+        free(cvd);
+        return NULL;
+    }
     free(pt);
 
     if (!(pt = cli_strtok(head, 4, ":"))) {
@@ -333,7 +590,13 @@ struct cl_cvd *cl_cvdparse(const char *head)
         free(cvd);
         return NULL;
     }
-    cvd->fl = atoi(pt);
+    if (!cli_cvd_parse_uint(pt, &cvd->fl)) {
+        cli_errmsg("cli_cvdparse: Invalid functionality level\n");
+        free(pt);
+        free(cvd->time);
+        free(cvd);
+        return NULL;
+    }
     free(pt);
 
     if (!(cvd->md5 = cli_strtok(head, 5, ":"))) {
@@ -361,7 +624,16 @@ struct cl_cvd *cl_cvdparse(const char *head)
     }
 
     if ((pt = cli_strtok(head, 8, ":"))) {
-        cvd->stime = atoi(pt);
+        if (!cli_cvd_parse_uint(pt, &cvd->stime)) {
+            cli_errmsg("cli_cvdparse: Invalid creation time in seconds\n");
+            free(pt);
+            free(cvd->time);
+            free(cvd->md5);
+            free(cvd->dsig);
+            free(cvd->builder);
+            free(cvd);
+            return NULL;
+        }
         free(pt);
     } else {
         cli_dbgmsg("cli_cvdparse: No creation time in seconds (old file format)\n");
@@ -378,18 +650,25 @@ struct cl_cvd *cl_cvdhead(const char *file)
     int i;
     unsigned int bread;
 
+    if (file == NULL)
+        return NULL;
+
     if ((fs = fopen(file, "rb")) == NULL) {
         cli_errmsg("cl_cvdhead: Can't open file %s\n", file);
         return NULL;
     }
 
-    if (!(bread = fread(head, 1, 512, fs))) {
-        cli_errmsg("cl_cvdhead: Can't read CVD header in %s\n", file);
-        fclose(fs);
+    bread = fread(head, 1, 512, fs);
+    if (bread != 512 || ferror(fs)) {
+        cli_errmsg("cl_cvdhead: Can't read complete CVD header in %s\n", file);
+        (void)fclose(fs);
         return NULL;
     }
 
-    fclose(fs);
+    if (fclose(fs) != 0) {
+        cli_errmsg("cl_cvdhead: Can't close CVD header in %s\n", file);
+        return NULL;
+    }
 
     head[bread] = 0;
     if ((pt = strpbrk(head, "\n\r")))
@@ -404,6 +683,9 @@ struct cl_cvd *cl_cvdhead(const char *file)
 
 void cl_cvdfree(struct cl_cvd *cvd)
 {
+    if (cvd == NULL)
+        return;
+
     free(cvd->time);
     free(cvd->md5);
     free(cvd->dsig);
@@ -420,9 +702,17 @@ cl_error_t cl_cvdverify_ex(const char *file, const char *certs_directory, uint32
 {
     struct cl_engine *engine = NULL;
     cl_error_t ret;
-    cvd_type dbtype              = CVD_TYPE_UNKNOWN;
+    cvd_type dbtype              = cli_cvd_file_type(file);
     void *verifier               = NULL;
     FFIError *new_verifier_error = NULL;
+
+    if (file == NULL)
+        return CL_ENULLARG;
+
+    if (dbtype == CVD_TYPE_UNKNOWN) {
+        cli_errmsg("cl_cvdverify: File is not a CVD, CLD, or CUD: %s\n", file);
+        return CL_ECVD;
+    }
 
     if (!(engine = cl_engine_new())) {
         cli_errmsg("cl_cvdverify: Can't create new engine\n");
@@ -430,18 +720,6 @@ cl_error_t cl_cvdverify_ex(const char *file, const char *certs_directory, uint32
         goto done;
     }
     engine->cb_stats_submit = NULL; /* Don't submit stats if we're just verifying a CVD */
-
-    if (!!cli_strbcasestr(file, ".cvd")) {
-        dbtype = CVD_TYPE_CVD;
-    } else if (!!cli_strbcasestr(file, ".cld")) {
-        dbtype = CVD_TYPE_CLD;
-    } else if (!!cli_strbcasestr(file, ".cud")) {
-        dbtype = CVD_TYPE_CUD;
-    } else {
-        cli_errmsg("cl_cvdverify: File is not a CVD, CLD, or CUD: %s\n", file);
-        ret = CL_ECVD;
-        goto done;
-    }
 
     if (NULL != certs_directory) {
         ret = cl_engine_set_str(engine, CL_ENGINE_CVDCERTSDIR, certs_directory);
@@ -495,7 +773,10 @@ cl_error_t cli_cvdload(
     char *signer_name          = NULL;
     bool disable_legacy_dsig   = false;
 
-    dbio.hashctx = NULL;
+    if (engine == NULL || filename == NULL)
+        return CL_ENULLARG;
+
+    memset(&dbio, 0, sizeof(dbio));
 
     cli_dbgmsg("in cli_cvdload()\n");
 
@@ -664,6 +945,9 @@ cl_error_t cli_cvdverify(
     FFIError *cvd_verify_error = NULL;
     char *signer_name          = NULL;
 
+    if (file == NULL)
+        return CL_ENULLARG;
+
     cvd = cvd_open(file, &cvd_open_error);
     if (!cvd) {
         cli_errmsg("Can't open CVD file %s: %s\n", file, ffierror_fmt(cvd_open_error));
@@ -707,6 +991,9 @@ cl_error_t cli_cvdunpack_and_verify(
     FFIError *cvd_verify_error = NULL;
     FFIError *cvd_unpack_error = NULL;
     char *signer_name          = NULL;
+
+    if (file == NULL || dir == NULL)
+        return CL_ENULLARG;
 
     cvd = cvd_open(file, &cvd_open_error);
     if (!cvd) {
@@ -758,6 +1045,14 @@ cl_error_t cl_cvdunpack_ex(const char *file, const char *dir, const char *certs_
     FFIError *cvd_unpack_error   = NULL;
     char *signer_name            = NULL;
     void *verifier               = NULL;
+
+    if (file == NULL || dir == NULL)
+        return CL_ENULLARG;
+
+    if (cli_cvd_file_type(file) == CVD_TYPE_UNKNOWN) {
+        cli_errmsg("cl_cvdunpack_ex: File is not a CVD, CLD, or CUD: %s\n", file);
+        return CL_ECVD;
+    }
 
     cvd = cvd_open(file, &cvd_open_error);
     if (!cvd) {
@@ -832,6 +1127,9 @@ cl_error_t cl_cvdunpack(const char *file, const char *dir, bool dont_verify)
     FFIError *cvd_unpack_error = NULL;
     char *signer_name          = NULL;
     bool disable_legacy_dsig   = false;
+
+    if (file == NULL || dir == NULL)
+        return CL_ENULLARG;
 
     cvd = cvd_open(file, &cvd_open_error);
     if (!cvd) {
@@ -924,6 +1222,9 @@ cl_error_t cl_cvdgetage(const char *path, time_t *age_seconds)
     bool first_age_set = true;
     cl_error_t status  = CL_SUCCESS;
 
+    if (path == NULL || age_seconds == NULL)
+        return CL_ENULLARG;
+
     if (CLAMSTAT(path, &statbuf) == -1) {
         cli_errmsg("cl_cvdgetage: Can't get status of: %s\n", path);
         status = CL_ESTAT;
@@ -950,9 +1251,22 @@ cl_error_t cl_cvdgetage(const char *path, time_t *age_seconds)
         }
     }
 
-    while ((dent = readdir(dd))) {
-        char fname[1024] = {0};
+    for (;;) {
+        char *fname = NULL;
         time_t file_age;
+        size_t name_len;
+        size_t separator_len;
+        size_t full_len;
+
+        errno = 0;
+        dent  = readdir(dd);
+        if (dent == NULL) {
+            if (errno != 0) {
+                cli_errmsg("CVD directory enumeration failed for %s\n", path);
+                status = CL_EREAD;
+            }
+            break;
+        }
 
         if (!dent->d_ino)
             continue;
@@ -963,15 +1277,42 @@ cl_error_t cl_cvdgetage(const char *path, time_t *age_seconds)
         if (!CLI_DBEXT_SIGNATURE(dent->d_name))
             continue;
 
-        if (ends_with_sep)
-            snprintf(fname, sizeof(fname) - 1, "%s%s", path, dent->d_name);
-        else
-            snprintf(fname, sizeof(fname) - 1, "%s" PATHSEP "%s", path, dent->d_name);
+        /* Do not truncate a database path into a different filename. The
+         * directory entry is attacker-controlled when this API is used on a
+         * supplied database directory, so construct the complete path with
+         * checked size arithmetic before opening it. */
+        name_len      = strlen(dent->d_name);
+        separator_len = ends_with_sep ? 0 : strlen(PATHSEP);
+        if (path_len > SIZE_MAX - separator_len) {
+            cli_errmsg("cl_cvdgetage: Database path is too long: %s\n", path);
+            status = CL_ERESOURCE;
+            goto done;
+        }
+        full_len = path_len + separator_len;
+        if (full_len == SIZE_MAX || name_len > SIZE_MAX - full_len - 1) {
+            cli_errmsg("cl_cvdgetage: Database filename is too long: %s\n", dent->d_name);
+            status = CL_ERESOURCE;
+            goto done;
+        }
+        full_len += name_len + 1;
+        fname = cli_max_malloc(full_len);
+        if (fname == NULL) {
+            cli_errmsg("cl_cvdgetage: Unable to allocate database path\n");
+            status = CL_EMEM;
+            goto done;
+        }
+        memcpy(fname, path, path_len);
+        if (separator_len != 0)
+            memcpy(fname + path_len, PATHSEP, separator_len);
+        memcpy(fname + path_len + separator_len, dent->d_name, name_len);
+        fname[full_len - 1] = '\0';
 
         if ((status = cvdgetfileage(fname, &file_age)) != CL_SUCCESS) {
             cli_errmsg("cl_cvdgetage: cvdgetfileage() failed for %s\n", fname);
+            free(fname);
             goto done;
         }
+        free(fname);
 
         if (first_age_set) {
             first_age_set = false;
@@ -982,8 +1323,10 @@ cl_error_t cl_cvdgetage(const char *path, time_t *age_seconds)
     }
 
 done:
-    if (dd)
-        closedir(dd);
+    if (dd != NULL && closedir(dd) != 0) {
+        cli_errmsg("cl_cvdgetage: Can't close directory %s\n", path);
+        status = cli_merge_cleanup_status(status, CL_EREAD);
+    }
 
     return status;
 }

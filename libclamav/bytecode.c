@@ -27,7 +27,10 @@
 
 #include <string.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdint.h>
 
 #include "json.h"
 #include "dconf.h"
@@ -48,6 +51,7 @@
 #endif
 #define BC_EVENTS_PER_SIG 2
 #define MAX_BC_SIGEVENT_ID MAX_TRACKED_BC *BC_EVENTS_PER_SIG
+#define NUM_STATIC_TYPES 4
 
 cli_events_t *g_sigevents = NULL;
 unsigned int g_sigid;
@@ -57,8 +61,8 @@ static void bytecode_note_cleanup_failure(cli_ctx *cctx, cl_error_t *status,
 {
     if (cctx)
         cli_mark_scan_incomplete(cctx, reason);
-    if (status && (*status == CL_SUCCESS || *status == CL_VERIFIED || *status == CL_BREAK))
-        *status = failure;
+    if (status)
+        *status = cli_merge_cleanup_status(*status, failure);
 }
 
 /* dummy values */
@@ -104,7 +108,6 @@ static const uint64_t nooffsets64[64] = {
     CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64,
     CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64,
     CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64,
-    CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64,
     CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64, CLI_OFF_NONE64};
 
 static const uint16_t nokind;
@@ -115,6 +118,26 @@ static const struct cli_pe_hook_data nopedata;
 static inline bool bytecode_uses_v2(const struct cli_bc *bc)
 {
     return bc && bc->metadata.formatlevel == BC_FORMAT_LEVEL_V2;
+}
+
+int cli_bytecode_api_allowed_for_format(unsigned formatlevel, unsigned api_id)
+{
+    if (api_id == 0 || api_id > cli_apicall_maxapi)
+        return 0;
+    if (formatlevel == BC_FORMAT_LEVEL_V2)
+        return 1;
+    return (formatlevel == BC_FORMAT_096 || formatlevel == BC_FORMAT_LEVEL) &&
+           api_id <= BC_V1_API_COUNT;
+}
+
+int cli_bytecode_global_allowed_for_format(unsigned formatlevel, unsigned global_id)
+{
+    if (global_id < _FIRST_GLOBAL || global_id >= _LAST_GLOBAL)
+        return 0;
+    if (formatlevel == BC_FORMAT_LEVEL_V2)
+        return 1;
+    return (formatlevel == BC_FORMAT_096 || formatlevel == BC_FORMAT_LEVEL) &&
+           global_id <= BC_V1_MAX_GLOBAL;
 }
 
 static bool bytecode_offsets_to_legacy(const uint64_t *offsets, uint32_t *legacy_offsets)
@@ -163,6 +186,9 @@ static void context_safe(struct cli_bc_ctx *ctx)
 static void bytecode_context_reset(struct cli_bc_ctx *ctx)
 {
     unsigned i;
+#if !USE_MPOOL
+    size_t j;
+#endif
 
     free(ctx->opsizes);
     ctx->opsizes = NULL;
@@ -179,7 +205,7 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
             bytecode_note_cleanup_failure(cctx, NULL, CL_EWRITE, "Bytecode temporary output could not be closed");
         ctx->outfd = -1;
 
-        if (ctx->tempfile && (!cctx || !cctx->engine->keeptmp)) {
+        if (ctx->tempfile && (!cctx || !cctx->engine || !cctx->engine->keeptmp)) {
             if (cli_unlink(ctx->tempfile))
                 bytecode_note_cleanup_failure(cctx, NULL, CL_EUNLINK, "Bytecode temporary output could not be removed");
         }
@@ -191,6 +217,13 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
         cli_scan_release_temporary((cli_ctx *)ctx->ctx, ctx->temporary_reserved);
         ctx->temporary_reserved = 0;
     }
+
+    /* Finalize outstanding normalizers before disposing their output
+     * directory. A limit or decoder failure can leave a live normalizer
+     * behind until context teardown, and cli_bcapi_jsnorm_done() still needs
+     * this path to publish its completed output. */
+    for (i = 0; i < ctx->njsnorms; i++)
+        cli_bcapi_jsnorm_done(ctx, i);
 
     if (ctx->jsnormdir) {
         char fullname[1025];
@@ -223,7 +256,7 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
             }
         }
 
-        if (!cctx || !cctx->engine->keeptmp) {
+        if (!cctx || !cctx->engine || !cctx->engine->keeptmp) {
             if (cli_rmdirs(ctx->jsnormdir) != 0)
                 bytecode_note_cleanup_failure(cctx, &ret, CL_EUNLINK,
                                                "Bytecode normalized JavaScript output could not be removed");
@@ -242,6 +275,7 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
      * timeout, pdf* */
     ctx->off           = 0;
     ctx->written       = 0;
+    ctx->output_failed = 0;
     ctx->jsnormwritten = 0;
 #if USE_MPOOL
     if (ctx->mpool) {
@@ -249,7 +283,11 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
         ctx->mpool = NULL;
     }
 #else
-    /*TODO: implement for no-mmap case too*/
+    for (j = 0; j < ctx->nmallocs; j++)
+        free(ctx->mallocs[j]);
+    free(ctx->mallocs);
+    ctx->mallocs  = NULL;
+    ctx->nmallocs = 0;
 #endif
     for (i = 0; i < ctx->ninflates; i++)
         cli_bcapi_inflate_done(ctx, i);
@@ -281,8 +319,6 @@ static void bytecode_context_reset(struct cli_bc_ctx *ctx)
     ctx->hashsets  = NULL;
     ctx->nhashsets = 0;
 
-    for (i = 0; i < ctx->njsnorms; i++)
-        cli_bcapi_jsnorm_done(ctx, i);
     free(ctx->jsnorms);
     ctx->jsnorms   = NULL;
     ctx->njsnorms  = 0;
@@ -317,7 +353,7 @@ static inline void bytecode_context_initialize(struct cli_bc_ctx *ctx)
 
 struct cli_bc_ctx *cli_bytecode_context_alloc(void)
 {
-    struct cli_bc_ctx *ctx = calloc(1, sizeof(*ctx));
+    struct cli_bc_ctx *ctx = cli_max_calloc(1, sizeof(*ctx));
     if (!ctx) {
         cli_errmsg("Failed to allocate bytecode context\n");
         return NULL;
@@ -339,6 +375,14 @@ int cli_bytecode_context_getresult_file(struct cli_bc_ctx *ctx, char **tempfilen
 {
     int fd;
 
+    if (ctx->output_failed) {
+        if (ctx->ctx)
+            cli_mark_scan_incomplete((cli_ctx *)ctx->ctx, "Bytecode extracted output was incomplete");
+        *tempfilename       = NULL;
+        *temporary_reserved = 0;
+        return -1;
+    }
+
     *tempfilename = ctx->tempfile;
     *temporary_reserved = ctx->temporary_reserved;
     fd            = ctx->outfd;
@@ -348,88 +392,306 @@ int cli_bytecode_context_getresult_file(struct cli_bc_ctx *ctx, char **tempfilen
     return fd;
 }
 
+static bool bytecode_type_index(const struct cli_bc *bc, uint16_t type,
+                                unsigned *index)
+{
+    unsigned normalized = (unsigned)(type & 0x7fff);
+
+    if (!bc || !bc->types || normalized <= 64 ||
+        bc->num_types <= NUM_STATIC_TYPES ||
+        normalized - 65 >= bc->num_types - 1)
+        return false;
+    if (index)
+        *index = normalized - 65;
+    return true;
+}
+
 static unsigned typesize(const struct cli_bc *bc, uint16_t type)
 {
-    struct cli_bc_type *ty;
-    unsigned j;
+    unsigned index;
+    unsigned normalized = (unsigned)(type & 0x7fff);
 
-    type &= 0x7fff;
-    if (!type)
+    if (!normalized)
         return 0;
-    if (type <= 8)
+    if (normalized <= 8)
         return 1;
-    if (type <= 16)
+    if (normalized <= 16)
         return 2;
-    if (type <= 32)
+    if (normalized <= 32)
         return 4;
-    if (type <= 64)
+    if (normalized <= 64)
         return 8;
-    ty = &bc->types[type - 65];
-    if (ty->size)
-        return ty->size;
-    switch (ty->kind) {
-        case 2:
-        case 3:
-            for (j = 0; j < ty->numElements; j++)
-                ty->size += typesize(bc, ty->containedTypes[j]);
-            break;
-        case 4:
-            ty->size = ty->numElements * typesize(bc, ty->containedTypes[0]);
-            break;
-        default:
-            break;
-    }
-    if (!ty->size && ty->kind != DFunctionType) {
-        cli_warnmsg("type %d size is 0\n", type - 65);
-    }
-    return ty->size;
+    if (!bytecode_type_index(bc, type, &index))
+        return 0;
+    return bc->types[index].size;
 }
 
 static unsigned typealign(const struct cli_bc *bc, uint16_t type)
 {
-    type &= 0x7fff;
-    if (type <= 64) {
+    unsigned index;
+    unsigned normalized = (unsigned)(type & 0x7fff);
+
+    if (normalized <= 64) {
         unsigned size = typesize(bc, type);
         return size ? size : 1;
     }
-    return bc->types[type - 65].align;
+    if (!bytecode_type_index(bc, type, &index))
+        return 0;
+    return bc->types[index].align;
+}
+
+struct bytecode_type_layout_frame {
+    unsigned index;
+    unsigned next;
+    uint64_t size;
+};
+
+/* Resolve all by-value type dependencies without using the C call stack.
+ * Pointers and function signatures do not require their contained types to be
+ * laid out, so recursive pointer graphs remain valid while recursive
+ * structures and arrays are rejected. */
+static cl_error_t validate_type_layouts(struct cli_bc *bc)
+{
+    unsigned i, type_count, top;
+    uint8_t *state;
+    struct bytecode_type_layout_frame *stack;
+
+    if (bc->num_types <= NUM_STATIC_TYPES)
+        return CL_EMALFDB;
+    type_count = bc->num_types - NUM_STATIC_TYPES - 1;
+    if (!type_count)
+        return CL_SUCCESS;
+    if (type_count > CLI_MAX_ALLOCATION / sizeof(*state) ||
+        type_count > CLI_MAX_ALLOCATION / sizeof(*stack)) {
+        cli_errmsg("bytecode: type layout table is too large\n");
+        return CL_EMEM;
+    }
+    state = cli_max_calloc(type_count, sizeof(*state));
+    stack = cli_max_malloc(type_count * sizeof(*stack));
+    if (!state || !stack) {
+        free(state);
+        free(stack);
+        cli_errmsg("bytecode: unable to allocate type layout state\n");
+        return CL_EMEM;
+    }
+
+    for (i = NUM_STATIC_TYPES; i < bc->num_types - 1; i++) {
+        if (state[i - NUM_STATIC_TYPES] == 2)
+            continue;
+        top = 0;
+        stack[top].index = i;
+        stack[top].next  = 0;
+        stack[top].size  = 0;
+        state[i - NUM_STATIC_TYPES] = 1;
+        top++;
+
+        while (top) {
+            struct bytecode_type_layout_frame *frame = &stack[top - 1];
+            struct cli_bc_type *ty                    = &bc->types[frame->index];
+            uint16_t child;
+            unsigned child_index;
+            unsigned child_size;
+
+            switch (ty->kind) {
+                case DFunctionType:
+                    ty->size = ty->align = sizeof(void *);
+                    state[frame->index - NUM_STATIC_TYPES] = 2;
+                    top--;
+                    continue;
+                case DPointerType:
+                    if (!ty->containedTypes || ty->numElements != 1) {
+                        cli_errmsg("bytecode: malformed pointer type %u\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    ty->size = ty->align = 8;
+                    state[frame->index - NUM_STATIC_TYPES] = 2;
+                    top--;
+                    continue;
+                case DStructType:
+                case DPackedStructType:
+                    if (ty->numElements && !ty->containedTypes) {
+                        cli_errmsg("bytecode: malformed structure type %u\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    if (frame->next == ty->numElements) {
+                        if (!frame->size || frame->size > CLI_MAX_ALLOCATION) {
+                            cli_errmsg("bytecode: structure type %u is too large or empty\n",
+                                       frame->index + 65);
+                            goto malformed;
+                        }
+                        ty->size  = (uint32_t)frame->size;
+                        ty->align = 8;
+                        state[frame->index - NUM_STATIC_TYPES] = 2;
+                        top--;
+                        continue;
+                    }
+                    child = ty->containedTypes[frame->next];
+                    if (bytecode_type_index(bc, child, &child_index) &&
+                        child_index >= NUM_STATIC_TYPES) {
+                        if (state[child_index - NUM_STATIC_TYPES] == 1) {
+                            cli_errmsg("bytecode: recursive by-value type %u\n",
+                                       child);
+                            goto malformed;
+                        }
+                        if (state[child_index - NUM_STATIC_TYPES] == 0) {
+                            if (top >= type_count) {
+                                cli_errmsg("bytecode: type layout traversal is too deep\n");
+                                goto malformed;
+                            }
+                            stack[top].index = child_index;
+                            stack[top].next  = 0;
+                            stack[top].size  = 0;
+                            state[child_index - NUM_STATIC_TYPES] = 1;
+                            top++;
+                            continue;
+                        }
+                    }
+                    child_size = typesize(bc, child);
+                    if (!child_size || frame->size > CLI_MAX_ALLOCATION - child_size) {
+                        cli_errmsg("bytecode: structure type %u exceeds the allocation limit\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    frame->size += child_size;
+                    frame->next++;
+                    continue;
+                case DArrayType:
+                    if (!ty->containedTypes || ty->numElements == 0) {
+                        cli_errmsg("bytecode: malformed or empty array type %u\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    if (frame->next == 0) {
+                        frame->next = 1;
+                        child = ty->containedTypes[0];
+                        if (bytecode_type_index(bc, child, &child_index) &&
+                            child_index >= NUM_STATIC_TYPES) {
+                            if (state[child_index - NUM_STATIC_TYPES] == 1) {
+                                cli_errmsg("bytecode: recursive by-value array type %u\n",
+                                           child);
+                                goto malformed;
+                            }
+                            if (state[child_index - NUM_STATIC_TYPES] == 0) {
+                                if (top >= type_count) {
+                                    cli_errmsg("bytecode: type layout traversal is too deep\n");
+                                    goto malformed;
+                                }
+                                stack[top].index = child_index;
+                                stack[top].next  = 0;
+                                stack[top].size  = 0;
+                                state[child_index - NUM_STATIC_TYPES] = 1;
+                                top++;
+                                continue;
+                            }
+                        }
+                    }
+                    child       = ty->containedTypes[0];
+                    child_size  = typesize(bc, child);
+                    if (!child_size ||
+                        (uint64_t)ty->numElements >
+                            CLI_MAX_ALLOCATION / child_size) {
+                        cli_errmsg("bytecode: array type %u exceeds the allocation limit\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    ty->size  = (uint32_t)((uint64_t)ty->numElements * child_size);
+                    ty->align = typealign(bc, child);
+                    if (!ty->align) {
+                        cli_errmsg("bytecode: array type %u has invalid alignment\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    if (!ty->size) {
+                        cli_errmsg("bytecode: array type %u has zero size\n",
+                                   frame->index + 65);
+                        goto malformed;
+                    }
+                    state[frame->index - NUM_STATIC_TYPES] = 2;
+                    top--;
+                    continue;
+                default:
+                    cli_errmsg("bytecode: invalid type kind %u\n", ty->kind);
+                    goto malformed;
+            }
+        }
+    }
+    free(state);
+    free(stack);
+    return CL_SUCCESS;
+
+malformed:
+    free(state);
+    free(stack);
+    return CL_EMALFDB;
 }
 
 cl_error_t cli_bytecode_context_setfuncid(struct cli_bc_ctx *ctx, const struct cli_bc *bc, unsigned funcid)
 {
-    unsigned i, s = 0;
+    unsigned i, offset = 0;
+    size_t layout_size = 0, next_size;
+    cl_error_t layout_ret;
     const struct cli_bc_func *func;
+
+    if (!ctx || !bc || !bc->funcs)
+        return CL_ENULLARG;
     if (funcid >= bc->num_func) {
         cli_errmsg("bytecode: function ID doesn't exist: %u\n", funcid);
         return CL_EARG;
     }
-    func = ctx->func = &bc->funcs[funcid];
+    func = &bc->funcs[funcid];
+    if (func->numArgs && !func->types)
+        return CL_EBYTECODE;
+    for (i = 0; i < func->numArgs; i++) {
+        unsigned al   = typealign(bc, func->types[i]);
+        unsigned size = typesize(bc, func->types[i]);
+        layout_ret    = cli_bytecode_layout_size_add(layout_size, al, size, &next_size);
+        if (layout_ret != CL_SUCCESS) {
+            cli_errmsg("bytecode: parameter layout exceeds the allocation limit\n");
+            return layout_ret;
+        }
+        layout_size = next_size;
+    }
+    layout_ret = cli_bytecode_layout_size_add(layout_size, 1, 8, &next_size);
+    if (layout_ret != CL_SUCCESS) {
+        cli_errmsg("bytecode: return-value layout exceeds the allocation limit\n");
+        return layout_ret;
+    }
+    layout_size = next_size;
+    ctx->func      = func;
     ctx->bc          = bc;
     ctx->numParams   = func->numArgs;
     ctx->funcid      = funcid;
     if (func->numArgs) {
-        ctx->operands = malloc(sizeof(*ctx->operands) * func->numArgs);
+        ctx->operands = cli_max_malloc(sizeof(*ctx->operands) * func->numArgs);
         if (!ctx->operands) {
             cli_errmsg("bytecode: error allocating memory for parameters\n");
             return CL_EMEM;
         }
-        ctx->opsizes = malloc(sizeof(*ctx->opsizes) * func->numArgs);
+        ctx->opsizes = cli_max_malloc(sizeof(*ctx->opsizes) * func->numArgs);
         if (!ctx->opsizes) {
             cli_errmsg("bytecode: error allocating memory for opsizes\n");
+            free(ctx->operands);
+            ctx->operands = NULL;
             return CL_EMEM;
         }
+        offset = 0;
         for (i = 0; i < func->numArgs; i++) {
             unsigned al          = typealign(bc, func->types[i]);
-            s                    = (s + al - 1) & ~(al - 1);
-            ctx->operands[i]     = s;
-            s += ctx->opsizes[i] = typesize(bc, func->types[i]);
+            offset               = (offset + al - 1) & ~(al - 1);
+            ctx->operands[i]     = offset;
+            offset += ctx->opsizes[i] = typesize(bc, func->types[i]);
         }
     }
-    s += 8; /* return value */
-    ctx->bytes  = s;
-    ctx->values = malloc(s);
+    ctx->bytes  = (unsigned)layout_size;
+    ctx->values = cli_max_malloc(ctx->bytes);
     if (!ctx->values) {
         cli_errmsg("bytecode: error allocating memory for parameters\n");
+        free(ctx->opsizes);
+        free(ctx->operands);
+        ctx->opsizes  = NULL;
+        ctx->operands = NULL;
         return CL_EMEM;
     }
     return CL_SUCCESS;
@@ -480,7 +742,16 @@ cl_error_t cli_bytecode_context_setparam_ptr(struct cli_bc_ctx *ctx, unsigned i,
 static inline uint64_t readNumber(const unsigned char *p, unsigned *off, unsigned len, bool *ok)
 {
     uint64_t n = 0;
-    unsigned i, newoff, lim, p0 = p[*off], shift = 0;
+    unsigned i, newoff, lim, p0, shift = 0;
+
+    if (!p || !off || !ok || !*ok || *off >= len) {
+        cli_errmsg("End of line encountered while reading number\n");
+        if (ok)
+            *ok = false;
+        return 0;
+    }
+
+    p0 = p[*off];
 
     lim = p0 - 0x60;
     if (lim > 0x10) {
@@ -488,12 +759,12 @@ static inline uint64_t readNumber(const unsigned char *p, unsigned *off, unsigne
         *ok = false;
         return 0;
     }
-    newoff = *off + lim + 1;
-    if (newoff > len) {
+    if (lim >= len - *off) {
         cli_errmsg("End of line encountered while reading number\n");
         *ok = false;
         return 0;
     }
+    newoff = *off + lim + 1;
 
     if (p0 == 0x60) {
         *off = newoff;
@@ -516,23 +787,69 @@ static inline uint64_t readNumber(const unsigned char *p, unsigned *off, unsigne
     return n;
 }
 
+static inline unsigned readUnsigned(const unsigned char *p, unsigned *off,
+                                    unsigned len, bool *ok)
+{
+    uint64_t value = readNumber(p, off, len, ok);
+
+    if (*ok && value > UINT_MAX) {
+        cli_errmsg("Bytecode number is too large for the host representation: %llu\n",
+                   (unsigned long long)value);
+        *ok = false;
+        return 0;
+    }
+    return (unsigned)value;
+}
+
+static inline uint16_t readU16(const unsigned char *p, unsigned *off,
+                               unsigned len, bool *ok)
+{
+    uint64_t value = readNumber(p, off, len, ok);
+
+    if (*ok && value > UINT16_MAX) {
+        cli_errmsg("Bytecode number is too large for a 16-bit field: %llu\n",
+                   (unsigned long long)value);
+        *ok = false;
+        return 0;
+    }
+    return (uint16_t)value;
+}
+
+static inline bool line_has(unsigned off, unsigned len, unsigned width)
+{
+    return off <= len && width <= len - off;
+}
+
 static inline funcid_t readFuncID(struct cli_bc *bc, unsigned char *p,
                                   unsigned *off, unsigned len, bool *ok)
 {
-    funcid_t id = readNumber(p, off, len, ok) - 1;
-    if (*ok && id >= bc->num_func) {
-        cli_errmsg("Called function out of range: %u >= %u\n", id, bc->num_func);
+    uint64_t encoded = readNumber(p, off, len, ok);
+    funcid_t id;
+
+    if (!*ok || encoded == 0 || encoded > bc->num_func) {
+        cli_errmsg("Called function out of range: %llu >= %u\n",
+                   (unsigned long long)encoded, bc->num_func);
         *ok = false;
         return ~0;
     }
+    id = (funcid_t)(encoded - 1);
     return id;
 }
 
 static inline funcid_t readAPIFuncID(struct cli_bc *bc, unsigned char *p,
                                      unsigned *off, unsigned len, bool *ok)
 {
-    funcid_t id = readNumber(p, off, len, ok) - 1;
-    if (*ok && !cli_bitset_test(bc->uses_apis, id)) {
+    uint64_t encoded = readNumber(p, off, len, ok);
+    funcid_t id;
+
+    if (!*ok || encoded == 0 || encoded > cli_apicall_maxapi) {
+        cli_errmsg("Called API function out of range: %llu\n",
+                   (unsigned long long)encoded);
+        *ok = false;
+        return ~0;
+    }
+    id = (funcid_t)(encoded - 1);
+    if (!cli_bitset_test(bc->uses_apis, id)) {
         cli_errmsg("Called undeclared API function: %u\n", id);
         *ok = false;
         return ~0;
@@ -543,13 +860,15 @@ static inline funcid_t readAPIFuncID(struct cli_bc *bc, unsigned char *p,
 static inline unsigned readFixedNumber(const unsigned char *p, unsigned *off,
                                        unsigned len, bool *ok, unsigned width)
 {
-    unsigned i, n = 0, shift = 0;
-    unsigned newoff = *off + width;
-    if (newoff > len) {
+    unsigned i, newoff, n = 0, shift = 0;
+
+    if (!p || !off || !ok || !*ok || *off > len || width > len - *off) {
         cli_errmsg("Newline encountered while reading number\n");
-        *ok = false;
+        if (ok)
+            *ok = false;
         return 0;
     }
+    newoff = *off + width;
     for (i = *off; i < newoff; i++) {
         unsigned v = p[i];
         if (UNLIKELY((v & 0xf0) != 0x60)) {
@@ -570,12 +889,25 @@ static inline operand_t readOperand(struct cli_bc_func *func, unsigned char *p,
                                     unsigned *off, unsigned len, bool *ok)
 {
     uint64_t v;
+    if (!p || !off || !ok || !*ok || *off >= len) {
+        cli_errmsg("End of line encountered while reading operand\n");
+        if (ok)
+            *ok = false;
+        return MAX_OP;
+    }
     if ((p[*off] & 0xf0) == 0x40 || p[*off] == 0x50) {
         uint64_t *dest;
         uint16_t ty;
         p[*off] |= 0x20;
         /* TODO: unique constants */
-        func->constants = cli_safer_realloc_or_free(func->constants, (func->numConstants + 1) * sizeof(*func->constants));
+        if (func->numConstants == UINT32_MAX ||
+            (size_t)(func->numConstants + 1) >
+                CLI_MAX_ALLOCATION / sizeof(*func->constants)) {
+            cli_errmsg("bytecode: constant table is too large\n");
+            *ok = false;
+            return MAX_OP;
+        }
+        func->constants = cli_max_realloc_or_free(func->constants, ((size_t)func->numConstants + 1) * sizeof(*func->constants));
         if (!func->constants) {
             *ok = false;
             return MAX_OP;
@@ -615,25 +947,39 @@ static inline operand_t readOperand(struct cli_bc_func *func, unsigned char *p,
 static inline char *readData(const unsigned char *p, unsigned *off, unsigned len, bool *ok, unsigned *datalen)
 {
     unsigned char *dat, *q;
+    uint64_t l64;
     unsigned l, newoff, i;
+    if (!p || !off || !ok || !datalen || !*ok || *off >= len) {
+        cli_errmsg("End of line encountered while reading data\n");
+        if (ok)
+            *ok = false;
+        return NULL;
+    }
     if (p[*off] != '|') {
         cli_errmsg("Data start marker missing: %c\n", p[*off]);
         *ok = false;
         return NULL;
     }
     (*off)++;
-    l = readNumber(p, off, len, ok);
-    if (!l || !ok) {
-        *datalen = l;
+    l64 = readNumber(p, off, len, ok);
+    if (!*ok || l64 > UINT_MAX) {
+        cli_errmsg("Bytecode data length is out of range\n");
+        *ok = false;
+        *datalen = 0;
         return NULL;
     }
-    newoff = *off + 2 * l;
-    if (newoff > len) {
+    l = (unsigned)l64;
+    if (!l) {
+        *datalen = 0;
+        return NULL;
+    }
+    if (*off > len || l > (len - *off) / 2) {
         cli_errmsg("Line ended while reading data\n");
         *ok = false;
         return 0;
     }
-    dat = malloc(l);
+    newoff = *off + 2 * l;
+    dat    = cli_max_malloc(l);
     if (!dat) {
         cli_errmsg("Cannot allocate memory for data\n");
         *ok = false;
@@ -670,6 +1016,33 @@ static inline char *readString(const unsigned char *p, unsigned *off, unsigned l
     return str;
 }
 
+cl_error_t cli_bytecode_table_size_check(size_t count, size_t element_size)
+{
+    if (element_size == 0)
+        return CL_EARG;
+
+    if (count > SIZE_MAX / element_size || count > CLI_MAX_ALLOCATION / element_size)
+        return CL_ERESOURCE;
+
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_bytecode_layout_size_add(size_t current, size_t alignment,
+                                        size_t amount, size_t *next)
+{
+    size_t aligned;
+
+    if (!next || !alignment || (alignment & (alignment - 1)) != 0)
+        return CL_EARG;
+    if (current > SIZE_MAX - (alignment - 1))
+        return CL_ERESOURCE;
+    aligned = (current + alignment - 1) & ~(alignment - 1);
+    if (aligned > CLI_MAX_ALLOCATION || amount > CLI_MAX_ALLOCATION - aligned)
+        return CL_ERESOURCE;
+    *next = aligned + amount;
+    return CL_SUCCESS;
+}
+
 static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned *linelength)
 {
     uint64_t magic1;
@@ -684,7 +1057,7 @@ static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned
     }
     offset                   = sizeof(BC_HEADER) - 1;
     len                      = strlen((const char *)buffer);
-    bc->metadata.formatlevel = readNumber(buffer, &offset, len, &ok);
+    bc->metadata.formatlevel = readUnsigned(buffer, &offset, len, &ok);
     if (!ok) {
         cli_errmsg("Unable to parse (format) functionality level in bytecode header\n");
         return CL_EMALFDB;
@@ -700,10 +1073,10 @@ static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned
     /* Optimistic parsing, check for error only at the end.*/
     bc->metadata.timestamp     = readNumber(buffer, &offset, len, &ok);
     bc->metadata.sigmaker      = readString(buffer, &offset, len, &ok);
-    bc->metadata.targetExclude = readNumber(buffer, &offset, len, &ok);
-    bc->kind                   = readNumber(buffer, &offset, len, &ok);
-    bc->metadata.minfunc       = readNumber(buffer, &offset, len, &ok);
-    bc->metadata.maxfunc       = readNumber(buffer, &offset, len, &ok);
+    bc->metadata.targetExclude = readUnsigned(buffer, &offset, len, &ok);
+    bc->kind                   = readUnsigned(buffer, &offset, len, &ok);
+    bc->metadata.minfunc       = readUnsigned(buffer, &offset, len, &ok);
+    bc->metadata.maxfunc       = readUnsigned(buffer, &offset, len, &ok);
     flevel                     = cl_retflevel();
     /* in 0.96 these 2 fields are unused / zero, in post 0.96 these mean
      * min/max flevel.
@@ -717,10 +1090,10 @@ static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned
                    bc->metadata.minfunc, bc->metadata.maxfunc, flevel);
         return CL_BREAK;
     }
-    bc->metadata.maxresource = readNumber(buffer, &offset, len, &ok);
+    bc->metadata.maxresource = readUnsigned(buffer, &offset, len, &ok);
     bc->metadata.compiler    = readString(buffer, &offset, len, &ok);
-    bc->num_types            = readNumber(buffer, &offset, len, &ok);
-    bc->num_func             = readNumber(buffer, &offset, len, &ok);
+    bc->num_types            = readUnsigned(buffer, &offset, len, &ok);
+    bc->num_func             = readUnsigned(buffer, &offset, len, &ok);
     bc->state                = bc_loaded;
     bc->uses_apis            = NULL;
     bc->dbgnodes             = NULL;
@@ -728,6 +1101,15 @@ static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned
     if (!ok) {
         cli_errmsg("Invalid bytecode header at %u\n", offset);
         return CL_EMALFDB;
+    }
+    if (bc->num_func > UINT16_MAX) {
+        cli_errmsg("Bytecode function table exceeds the function-id width\n");
+        return CL_EMALFDB;
+    }
+    if (cli_bytecode_table_size_check(bc->num_func, sizeof(*bc->funcs)) != CL_SUCCESS ||
+        cli_bytecode_table_size_check(bc->num_types, sizeof(*bc->types)) != CL_SUCCESS) {
+        cli_errmsg("Bytecode header tables exceed the allocation ceiling\n");
+        return CL_ERESOURCE;
     }
     magic1 = readNumber(buffer, &offset, len, &ok);
     magic2 = readFixedNumber(buffer, &offset, len, &ok, 2);
@@ -737,23 +1119,33 @@ static cl_error_t parseHeader(struct cli_bc *bc, unsigned char *buffer, unsigned
         cli_errmsg("Magic numbers don't match: %lx%lx, %u\n", m0, m1, magic2);
         return CL_EMALFDB;
     }
-    if (buffer[offset] != ':') {
-        cli_errmsg("Expected : but found: %c\n", buffer[offset]);
+    if (offset >= len || buffer[offset] != ':') {
+        cli_errmsg("Expected : but found: %c\n", offset < len ? buffer[offset] : '\0');
         return CL_EMALFDB;
     }
     offset++;
-    *linelength = strtol((const char *)buffer + offset, &pos, 10);
-    if (*pos != '\0') {
-        cli_errmsg("Invalid number: %s\n", buffer + offset);
+    if (offset >= len) {
+        cli_errmsg("Missing bytecode line length\n");
         return CL_EMALFDB;
     }
+    errno = 0;
+    {
+        long line_length = strtol((const char *)buffer + offset, &pos, 10);
+        if (errno || *pos != '\0' || line_length <= 0 ||
+            (uint64_t)line_length > CLI_MAX_ALLOCATION ||
+            (uint64_t)line_length > UINT_MAX) {
+            cli_errmsg("Invalid bytecode line length: %s\n", buffer + offset);
+            return CL_EMALFDB;
+        }
+        *linelength = (unsigned)line_length;
+    }
 
-    bc->funcs = calloc(bc->num_func, sizeof(*bc->funcs));
+    bc->funcs = cli_max_calloc(bc->num_func, sizeof(*bc->funcs));
     if (!bc->funcs) {
         cli_errmsg("Out of memory allocating %u functions\n", bc->num_func);
         return CL_EMEM;
     }
-    bc->types = calloc(bc->num_types, sizeof(*bc->types));
+    bc->types = cli_max_calloc(bc->num_types, sizeof(*bc->types));
     if (!bc->types) {
         cli_errmsg("Out of memory allocating %u types\n", bc->num_types);
         return CL_EMEM;
@@ -784,9 +1176,14 @@ static uint16_t readTypeID(struct cli_bc *bc, unsigned char *buffer,
                            unsigned *offset, unsigned len, bool *ok)
 {
     uint64_t t = readNumber(buffer, offset, len, ok);
-    if (!ok)
+    if (!*ok)
         return ~0;
-    if (t >= bc->num_types + bc->start_tid) {
+    /* The final type-table slot is reserved by the bytecode format.  Static
+     * pointer types occupy 65..68 and parsed types start at BC_START_TID. */
+    if (t > UINT16_MAX ||
+        (t >= BC_START_TID &&
+        (bc->num_types <= NUM_STATIC_TYPES ||
+         t - 65 >= bc->num_types - 1))) {
         cli_errmsg("Invalid type id: %llu\n", (unsigned long long)t);
         *ok = false;
         return ~0;
@@ -800,13 +1197,18 @@ static void parseType(struct cli_bc *bc, struct cli_bc_type *ty,
 {
     unsigned j;
 
-    ty->numElements = readNumber(buffer, off, len, ok);
+    ty->numElements = readUnsigned(buffer, off, len, ok);
     if (!*ok) {
         cli_errmsg("Error parsing type\n");
         *ok = false;
         return;
     }
-    ty->containedTypes = malloc(sizeof(*ty->containedTypes) * ty->numElements);
+    if (ty->numElements > CLI_MAX_ALLOCATION / sizeof(*ty->containedTypes)) {
+        cli_errmsg("Too many contained types: %u\n", ty->numElements);
+        *ok = false;
+        return;
+    }
+    ty->containedTypes = cli_max_malloc(sizeof(*ty->containedTypes) * ty->numElements);
     if (!ty->containedTypes) {
         cli_errmsg("Out of memory allocating %u types\n", ty->numElements);
         *ok = false;
@@ -818,8 +1220,6 @@ static void parseType(struct cli_bc *bc, struct cli_bc_type *ty,
 }
 
 static uint16_t containedTy[] = {8, 16, 32, 64};
-
-#define NUM_STATIC_TYPES 4
 static void add_static_types(struct cli_bc *bc)
 {
     unsigned i;
@@ -845,6 +1245,10 @@ static cl_error_t parseTypes(struct cli_bc *bc, unsigned char *buffer)
         cli_warnmsg("Type start id mismatch: %u != %u\n", bc->start_tid,
                     BC_START_TID);
         return CL_BREAK;
+    }
+    if (bc->num_types <= NUM_STATIC_TYPES) {
+        cli_errmsg("Bytecode type table is missing its reserved terminator\n");
+        return CL_EMALFDB;
     }
     add_static_types(bc);
     for (i = (BC_START_TID - 65); i < bc->num_types - 1; i++) {
@@ -882,7 +1286,7 @@ static cl_error_t parseTypes(struct cli_bc *bc, unsigned char *buffer)
             case 4:
                 ty->kind = DArrayType;
                 /* number of elements of array, not subtypes! */
-                ty->numElements = readNumber(buffer, &offset, len, &ok);
+                ty->numElements = readUnsigned(buffer, &offset, len, &ok);
                 if (!ok) {
                     cli_errmsg("Error parsing type %u\n", i);
                     return CL_EMALFDB;
@@ -893,7 +1297,7 @@ static cl_error_t parseTypes(struct cli_bc *bc, unsigned char *buffer)
                     ty->kind        = DPointerType;
                     ty->numElements = 1;
                 }
-                ty->containedTypes = malloc(sizeof(*ty->containedTypes));
+                ty->containedTypes = cli_max_malloc(sizeof(*ty->containedTypes));
                 if (!ty->containedTypes) {
                     cli_errmsg("Out of memory allocating containedType\n");
                     return CL_EMALFDB;
@@ -907,8 +1311,10 @@ static cl_error_t parseTypes(struct cli_bc *bc, unsigned char *buffer)
                     /* for interpreter, pointers 64-bit there */
                     ty->size = ty->align = 8;
                 } else {
-                    ty->size  = ty->numElements * typesize(bc, ty->containedTypes[0]);
-                    ty->align = typealign(bc, ty->containedTypes[0]);
+                    /* Array layouts are resolved after every type has been
+                     * parsed, so forward references cannot observe an
+                     * uninitialized type entry. */
+                    ty->size = ty->align = 0;
                 }
                 break;
             default:
@@ -916,14 +1322,7 @@ static cl_error_t parseTypes(struct cli_bc *bc, unsigned char *buffer)
                 return CL_EMALFDB;
         }
     }
-    for (i = (BC_START_TID - 65); i < bc->num_types - 1; i++) {
-        struct cli_bc_type *ty = &bc->types[i];
-        if (ty->kind == DArrayType) {
-            ty->size  = ty->numElements * typesize(bc, ty->containedTypes[0]);
-            ty->align = typealign(bc, ty->containedTypes[0]);
-        }
-    }
-    return CL_SUCCESS;
+    return validate_type_layouts(bc);
 }
 
 /* checks whether the type described by tid is the same as the one described by
@@ -976,14 +1375,18 @@ static cl_error_t parseApis(struct cli_bc *bc, unsigned char *buffer)
         return CL_EMALFDB;
     }
 
-    maxapi = readNumber(buffer, &offset, len, &ok);
+    maxapi = readUnsigned(buffer, &offset, len, &ok);
     if (!ok)
         return CL_EMALFDB;
     if (maxapi > cli_apicall_maxapi) {
         cli_dbgmsg("bytecode using API %u, but highest API known to libclamav is %u, skipping\n", maxapi, cli_apicall_maxapi);
         return CL_BREAK;
     }
-    calls = readNumber(buffer, &offset, len, &ok);
+    if (maxapi != 0 && !cli_bytecode_api_allowed_for_format(bc->metadata.formatlevel, maxapi)) {
+        cli_errmsg("bytecode format %u cannot declare API %u\n", bc->metadata.formatlevel, maxapi);
+        return CL_EMALFDB;
+    }
+    calls = readUnsigned(buffer, &offset, len, &ok);
     if (!ok)
         return CL_EMALFDB;
     if (calls > maxapi) {
@@ -995,18 +1398,19 @@ static cl_error_t parseApis(struct cli_bc *bc, unsigned char *buffer)
         cli_errmsg("Out of memory allocating apis bitset\n");
         return CL_EMEM;
     }
-    apity2ty = calloc(cli_apicall_maxtypes, sizeof(*cli_apicall_types));
+    apity2ty = cli_max_calloc(cli_apicall_maxtypes, sizeof(*cli_apicall_types));
     if (!apity2ty) {
         cli_errmsg("Out of memory allocating apity2ty\n");
         return CL_EMEM;
     }
     for (i = 0; i < calls; i++) {
-        unsigned id  = readNumber(buffer, &offset, len, &ok);
+        unsigned id  = readUnsigned(buffer, &offset, len, &ok);
         uint16_t tid = readTypeID(bc, buffer, &offset, len, &ok);
         char *name   = readString(buffer, &offset, len, &ok);
 
         /* validate APIcall prototype */
-        if (id > maxapi) {
+        if (id == 0 || id > maxapi ||
+            !cli_bytecode_api_allowed_for_format(bc->metadata.formatlevel, id)) {
             cli_errmsg("bytecode: API id %u out of range, max %u\n", id, maxapi);
             ok = false;
         }
@@ -1035,34 +1439,183 @@ static cl_error_t parseApis(struct cli_bc *bc, unsigned char *buffer)
     return CL_SUCCESS;
 }
 
-static uint16_t type_components(struct cli_bc *bc, uint16_t id, bool *ok)
+struct bytecode_component_frame {
+    uint16_t id;
+    unsigned next;
+    uint64_t total;
+};
+
+static unsigned type_components(struct cli_bc *bc, uint16_t id, bool *ok)
 {
-    unsigned i, sum = 0;
-    const struct cli_bc_type *ty;
-    if (id <= 64)
-        return 1;
-    ty = &bc->types[id - 65];
-    /* TODO: protect against recursive types */
-    switch (ty->kind) {
-        case DFunctionType:
-            cli_errmsg("bytecode: function type not accepted for constant: %u\n", id);
-            /* don't accept functions as constant initializers */
-            *ok = false;
-            return 0;
-        case DPointerType:
-            return 2;
-        case DStructType:
-        case DPackedStructType:
-            for (i = 0; i < ty->numElements; i++) {
-                sum += type_components(bc, ty->containedTypes[i], ok);
-            }
-            return sum;
-        case DArrayType:
-            return type_components(bc, ty->containedTypes[0], ok) * ty->numElements;
-        default:
-            *ok = false;
-            return 0;
+    unsigned frame_count, top;
+    unsigned result = 0;
+    bool have_result = false;
+    struct bytecode_component_frame *stack;
+
+    if (!*ok)
+        return 0;
+    if (bc->num_types <= NUM_STATIC_TYPES) {
+        cli_errmsg("bytecode: invalid type table for constant\n");
+        *ok = false;
+        return 0;
     }
+    frame_count = bc->num_types - NUM_STATIC_TYPES;
+    if (frame_count > (unsigned)UINT16_MAX)
+        frame_count = UINT16_MAX;
+    if (frame_count > CLI_MAX_ALLOCATION / sizeof(*stack)) {
+        cli_errmsg("bytecode: type component traversal is too large\n");
+        *ok = false;
+        return 0;
+    }
+    stack = cli_max_malloc(frame_count * sizeof(*stack));
+    if (!stack) {
+        cli_errmsg("bytecode: unable to allocate type component traversal\n");
+        *ok = false;
+        return 0;
+    }
+    top = 0;
+    stack[top].id    = id & 0x7fff;
+    stack[top].next  = 0;
+    stack[top].total = 0;
+    top++;
+
+    while (top && *ok) {
+        struct bytecode_component_frame *frame = &stack[top - 1];
+        unsigned index;
+        unsigned child_count;
+        const struct cli_bc_type *ty;
+        uint16_t child;
+
+        if ((frame->id & 0x7fff) <= 64) {
+            result      = 1;
+            have_result = true;
+        } else if (!bytecode_type_index(bc, frame->id, &index)) {
+            cli_errmsg("bytecode: type id out of range for constant: %u\n",
+                       frame->id);
+            *ok = false;
+            break;
+        } else {
+            ty = &bc->types[index];
+            switch (ty->kind) {
+                case DFunctionType:
+                    cli_errmsg("bytecode: function type not accepted for constant: %u\n",
+                               frame->id);
+                    *ok = false;
+                    break;
+                case DPointerType:
+                    result      = 2;
+                    have_result = true;
+                    break;
+                case DStructType:
+                case DPackedStructType:
+                    child_count = ty->numElements;
+                    if (child_count && !ty->containedTypes) {
+                        cli_errmsg("bytecode: structure constant type is malformed: %u\n",
+                                   frame->id);
+                        *ok = false;
+                        break;
+                    }
+                    if (frame->next == child_count) {
+                        if (!frame->total ||
+                            frame->total > CLI_MAX_ALLOCATION / sizeof(*bc->globals[0])) {
+                            cli_errmsg("bytecode: structure constant is too large or empty\n");
+                            *ok = false;
+                            break;
+                        }
+                        result      = (unsigned)frame->total;
+                        have_result = true;
+                        break;
+                    }
+                    child = ty->containedTypes[frame->next++];
+                    if (child >= BC_START_TID) {
+                        unsigned j;
+                        for (j = 0; j < top; j++) {
+                            if (stack[j].id == (child & 0x7fff)) {
+                                cli_errmsg("bytecode: recursive constant type %u\n", child);
+                                *ok = false;
+                                break;
+                            }
+                        }
+                        if (!*ok)
+                            break;
+                    }
+                    if (top >= frame_count) {
+                        cli_errmsg("bytecode: constant type traversal is too deep\n");
+                        *ok = false;
+                        break;
+                    }
+                    stack[top].id    = child & 0x7fff;
+                    stack[top].next  = 0;
+                    stack[top].total = 0;
+                    top++;
+                    continue;
+                case DArrayType:
+                    if (!ty->containedTypes || !ty->numElements) {
+                        cli_errmsg("bytecode: array constant type is malformed: %u\n",
+                                   frame->id);
+                        *ok = false;
+                        break;
+                    }
+                    if (frame->next == 0) {
+                        frame->next = 1;
+                        child       = ty->containedTypes[0];
+                        if (child >= BC_START_TID) {
+                            unsigned j;
+                            for (j = 0; j < top; j++) {
+                                if (stack[j].id == (child & 0x7fff)) {
+                                    cli_errmsg("bytecode: recursive array constant type %u\n",
+                                               child);
+                                    *ok = false;
+                                    break;
+                                }
+                            }
+                            if (!*ok)
+                                break;
+                        }
+                        if (top >= frame_count) {
+                            cli_errmsg("bytecode: constant type traversal is too deep\n");
+                            *ok = false;
+                            break;
+                        }
+                        stack[top].id    = child & 0x7fff;
+                        stack[top].next  = 0;
+                        stack[top].total = 0;
+                        top++;
+                        continue;
+                    }
+                    if (!frame->total ||
+                        (uint64_t)frame->total >
+                            CLI_MAX_ALLOCATION / sizeof(*bc->globals[0]) / ty->numElements) {
+                        cli_errmsg("bytecode: array constant is too large or empty\n");
+                        *ok = false;
+                        break;
+                    }
+                    result      = (unsigned)(frame->total * ty->numElements);
+                    have_result = true;
+                    break;
+                default:
+                    cli_errmsg("bytecode: invalid constant type kind %u\n", ty->kind);
+                    *ok = false;
+                    break;
+            }
+        }
+
+        if (have_result) {
+            top--;
+            if (top) {
+                if (stack[top - 1].total >
+                    CLI_MAX_ALLOCATION / sizeof(*bc->globals[0]) - result) {
+                    cli_errmsg("bytecode: constant component count is too large\n");
+                    *ok = false;
+                } else {
+                    stack[top - 1].total += result;
+                }
+                have_result = false;
+            }
+        }
+    }
+    free(stack);
+    return *ok && !top ? result : 0;
 }
 
 static void readConstant(struct cli_bc *bc, unsigned i, unsigned comp,
@@ -1070,14 +1623,20 @@ static void readConstant(struct cli_bc *bc, unsigned i, unsigned comp,
                          unsigned len, bool *ok)
 {
     unsigned j = 0;
-    if (*ok && buffer[*offset] == 0x40 &&
+    if (!*ok || !line_has(*offset, len, 1))
+        goto malformed;
+    if (line_has(*offset, len, 2) && buffer[*offset] == 0x40 &&
         buffer[*offset + 1] == 0x60) {
         /* zero initializer */
         memset(bc->globals[i], 0, sizeof(*bc->globals[0]) * comp);
         (*offset) += 2;
         return;
     }
-    while (*ok && buffer[*offset] != 0x60) {
+    while (*ok) {
+        if (!line_has(*offset, len, 1))
+            goto malformed;
+        if (buffer[*offset] == 0x60)
+            break;
         if (j >= comp) {
             cli_errmsg("bytecode: constant has too many subcomponents, expected %u\n", comp);
             *ok = false;
@@ -1086,11 +1645,18 @@ static void readConstant(struct cli_bc *bc, unsigned i, unsigned comp,
         buffer[*offset] |= 0x20;
         bc->globals[i][j++] = readNumber(buffer, offset, len, ok);
     }
-    if (*ok && j != comp) {
+    if (!*ok)
+        return;
+    if (j != comp) {
         cli_errmsg("bytecode: constant has too few subcomponents: %u < %u\n", j, comp);
         *ok = false;
     }
     (*offset)++;
+    return;
+
+malformed:
+    cli_errmsg("bytecode: constant initializer exceeds line\n");
+    *ok = false;
 }
 
 /* parse constant globals with constant initializers */
@@ -1104,18 +1670,25 @@ static cl_error_t parseGlobals(struct cli_bc *bc, unsigned char *buffer)
         cli_errmsg("bytecode: Invalid globals header: %c\n", buffer[0]);
         return CL_EMALFDB;
     }
-    maxglobal = readNumber(buffer, &offset, len, &ok);
+    maxglobal = readUnsigned(buffer, &offset, len, &ok);
     if (maxglobal > cli_apicall_maxglobal) {
         cli_dbgmsg("bytecode using global %u, but highest global known to libclamav is %u, skipping\n", maxglobal, cli_apicall_maxglobal);
         return CL_BREAK;
     }
-    numglobals  = readNumber(buffer, &offset, len, &ok);
-    bc->globals = calloc(numglobals, sizeof(*bc->globals));
+    if (maxglobal >= _FIRST_GLOBAL &&
+        !cli_bytecode_global_allowed_for_format(bc->metadata.formatlevel, maxglobal)) {
+        cli_errmsg("bytecode format %u cannot declare global %u\n", bc->metadata.formatlevel, maxglobal);
+        return CL_EMALFDB;
+    }
+    numglobals  = readUnsigned(buffer, &offset, len, &ok);
+    if (!ok)
+        return CL_EMALFDB;
+    bc->globals = cli_max_calloc(numglobals, sizeof(*bc->globals));
     if (!bc->globals) {
         cli_errmsg("bytecode: OOM allocating memory for %u globals\n", numglobals);
         return CL_EMEM;
     }
-    bc->globaltys = calloc(numglobals, sizeof(*bc->globaltys));
+    bc->globaltys = cli_max_calloc(numglobals, sizeof(*bc->globaltys));
     if (!bc->globaltys) {
         cli_errmsg("bytecode: OOM allocating memory for %u global types\n", numglobals);
         return CL_EMEM;
@@ -1126,13 +1699,25 @@ static cl_error_t parseGlobals(struct cli_bc *bc, unsigned char *buffer)
     for (i = 0; i < numglobals; i++) {
         unsigned comp;
         bc->globaltys[i] = readTypeID(bc, buffer, &offset, len, &ok);
+        if (!ok)
+            return CL_EMALFDB;
         comp             = type_components(bc, bc->globaltys[i], &ok);
         if (!ok)
             return CL_EMALFDB;
-        bc->globals[i] = malloc(sizeof(*bc->globals[0]) * comp);
+        bc->globals[i] = cli_max_malloc(sizeof(*bc->globals[0]) * comp);
         if (!bc->globals[i])
             return CL_EMEM;
         readConstant(bc, i, comp, buffer, &offset, len, &ok);
+        if (ok && bc->globaltys[i] >= BC_START_TID &&
+            bc->types[bc->globaltys[i] - 65].kind == DPointerType &&
+            bc->globals[i][1] >= _FIRST_GLOBAL &&
+            (bc->globals[i][1] > maxglobal ||
+             !cli_bytecode_global_allowed_for_format(
+                 bc->metadata.formatlevel, (unsigned)bc->globals[i][1]))) {
+            cli_errmsg("bytecode format %u cannot reference global " STDu64 "\n",
+                       bc->metadata.formatlevel, bc->globals[i][1]);
+            return CL_EMALFDB;
+        }
     }
     if (!ok)
         return CL_EMALFDB;
@@ -1147,45 +1732,69 @@ static cl_error_t parseGlobals(struct cli_bc *bc, unsigned char *buffer)
 static cl_error_t parseMD(struct cli_bc *bc, unsigned char *buffer)
 {
     unsigned offset = 1, len = strlen((const char *)buffer);
-    unsigned numMD, i, b;
+    uint64_t num_md64;
+    unsigned numMD, i, b, new_count;
+    struct cli_bc_dbgnode *new_nodes;
     bool ok = true;
     if (buffer[0] != 'D')
         return CL_EMALFDB;
-    numMD = readNumber(buffer, &offset, len, &ok);
+    num_md64 = readNumber(buffer, &offset, len, &ok);
     if (!ok) {
         cli_errmsg("Unable to parse number of MD nodes\n");
         return CL_EMALFDB;
     }
+    if (num_md64 > UINT_MAX || num_md64 > UINT_MAX - bc->dbgnode_cnt) {
+        cli_errmsg("Too many MD nodes\n");
+        return CL_EMALFDB;
+    }
+    numMD = (unsigned)num_md64;
+    if (!numMD)
+        return CL_SUCCESS;
+
     b = bc->dbgnode_cnt;
-    bc->dbgnode_cnt += numMD;
-    bc->dbgnodes = cli_safer_realloc(bc->dbgnodes, bc->dbgnode_cnt * sizeof(*bc->dbgnodes));
-    if (!bc->dbgnodes)
+    new_count = b + numMD;
+#if SIZE_MAX <= UINT_MAX
+    if (new_count > SIZE_MAX / sizeof(*new_nodes)) {
+        cli_errmsg("MD node table size overflows native allocation size\n");
+        return CL_EMALFDB;
+    }
+#endif
+    new_nodes = cli_max_realloc(bc->dbgnodes, (size_t)new_count * sizeof(*new_nodes));
+    if (!new_nodes)
         return CL_EMEM;
+    memset(new_nodes + b, 0, (size_t)numMD * sizeof(*new_nodes));
+    bc->dbgnodes    = new_nodes;
+    bc->dbgnode_cnt = new_count;
+
     for (i = 0; i < numMD; i++) {
         unsigned j;
         struct cli_bc_dbgnode_element *elts;
-        unsigned el = readNumber(buffer, &offset, len, &ok);
+        unsigned el = readUnsigned(buffer, &offset, len, &ok);
         if (!ok) {
             cli_errmsg("Unable to parse number of elements\n");
             return CL_EMALFDB;
         }
         bc->dbgnodes[b + i].numelements = el;
-        bc->dbgnodes[b + i].elements = elts = calloc(el, sizeof(*elts));
+        bc->dbgnodes[b + i].elements = elts = cli_max_calloc(el, sizeof(*elts));
         if (!elts)
             return CL_EMEM;
         for (j = 0; j < el; j++) {
+            if (!line_has(offset, len, 1)) {
+                cli_errmsg("Unable to parse debug node element\n");
+                return CL_EMALFDB;
+            }
             if (buffer[offset] == '|') {
                 elts[j].string = readData(buffer, &offset, len, &ok, &elts[j].len);
                 if (!ok)
                     return CL_EMALFDB;
             } else {
-                elts[j].len = readNumber(buffer, &offset, len, &ok);
+                elts[j].len = readUnsigned(buffer, &offset, len, &ok);
                 if (!ok)
                     return CL_EMALFDB;
                 if (elts[j].len) {
                     elts[j].constant = readNumber(buffer, &offset, len, &ok);
                 } else
-                    elts[j].nodeid = readNumber(buffer, &offset, len, &ok);
+                    elts[j].nodeid = readUnsigned(buffer, &offset, len, &ok);
                 if (!ok)
                     return CL_EMALFDB;
             }
@@ -1216,28 +1825,33 @@ static cl_error_t parseFunctionHeader(struct cli_bc *bc, unsigned fn, unsigned c
     offset           = 1;
     func->numArgs    = readFixedNumber(buffer, &offset, len, &ok, 1);
     func->returnType = readTypeID(bc, buffer, &offset, len, &ok);
-    if (buffer[offset] != 'L') {
-        cli_errmsg("Invalid function locals header: %c\n", buffer[offset]);
+    if (!ok || !line_has(offset, len, 1) || buffer[offset] != 'L') {
+        cli_errmsg("Invalid function locals header: %c\n",
+                   line_has(offset, len, 1) ? buffer[offset] : '\0');
         return CL_EMALFDB;
     }
     offset++;
-    func->numLocals = readNumber(buffer, &offset, len, &ok);
+    func->numLocals = readU16(buffer, &offset, len, &ok);
     if (!ok) {
         cli_errmsg("Invalid number of arguments/locals\n");
+        return CL_EMALFDB;
+    }
+    if ((uint64_t)func->numLocals + (uint64_t)func->numArgs > UINT_MAX) {
+        cli_errmsg("Too many function arguments and locals\n");
         return CL_EMALFDB;
     }
     all_locals = func->numArgs + func->numLocals;
     if (!all_locals) {
         func->types = NULL;
     } else {
-        func->types = calloc(all_locals, sizeof(*func->types));
+        func->types = cli_max_calloc(all_locals, sizeof(*func->types));
         if (!func->types) {
             cli_errmsg("Out of memory allocating function arguments\n");
             return CL_EMEM;
         }
     }
     for (i = 0; i < all_locals; i++) {
-        func->types[i] = readNumber(buffer, &offset, len, &ok);
+        func->types[i] = readTypeID(bc, buffer, &offset, len, &ok);
         if (readFixedNumber(buffer, &offset, len, &ok, 1))
             func->types[i] |= 0x8000;
     }
@@ -1245,12 +1859,13 @@ static cl_error_t parseFunctionHeader(struct cli_bc *bc, unsigned fn, unsigned c
         cli_errmsg("Invalid local types\n");
         return CL_EMALFDB;
     }
-    if (buffer[offset] != 'F') {
-        cli_errmsg("Invalid function body header: %c\n", buffer[offset]);
+    if (!line_has(offset, len, 1) || buffer[offset] != 'F') {
+        cli_errmsg("Invalid function body header: %c\n",
+                   line_has(offset, len, 1) ? buffer[offset] : '\0');
         return CL_EMALFDB;
     }
     offset++;
-    func->numInsts = readNumber(buffer, &offset, len, &ok);
+    func->numInsts = readUnsigned(buffer, &offset, len, &ok);
     if (!ok) {
         cli_errmsg("Invalid instructions count\n");
         return CL_EMALFDB;
@@ -1258,17 +1873,17 @@ static cl_error_t parseFunctionHeader(struct cli_bc *bc, unsigned fn, unsigned c
     func->numValues    = func->numArgs + func->numLocals;
     func->insn_idx     = 0;
     func->numConstants = 0;
-    func->allinsts     = calloc(func->numInsts, sizeof(*func->allinsts));
+    func->allinsts     = cli_max_calloc(func->numInsts, sizeof(*func->allinsts));
     if (!func->allinsts) {
         cli_errmsg("Out of memory allocating instructions\n");
         return CL_EMEM;
     }
-    func->numBB = readNumber(buffer, &offset, len, &ok);
+    func->numBB = readU16(buffer, &offset, len, &ok);
     if (!ok) {
         cli_errmsg("Invalid basic block count\n");
         return CL_EMALFDB;
     }
-    func->BB = calloc(func->numBB, sizeof(*func->BB));
+    func->BB = cli_max_calloc(func->numBB, sizeof(*func->BB));
     if (!func->BB) {
         cli_errmsg("Out of memory allocating basic blocks\n");
         return CL_EMEM;
@@ -1278,7 +1893,7 @@ static cl_error_t parseFunctionHeader(struct cli_bc *bc, unsigned fn, unsigned c
 
 static bbid_t readBBID(struct cli_bc_func *func, const unsigned char *buffer, unsigned *off, unsigned len, bool *ok)
 {
-    unsigned id = readNumber(buffer, off, len, ok);
+    unsigned id = readUnsigned(buffer, off, len, ok);
     if (!id || id >= func->numBB) {
         cli_errmsg("Basic block ID out of range: %u\n", id);
         *ok = false;
@@ -1330,6 +1945,10 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
         // Initialize instruction to zero
         memset(&inst, 0, sizeof(inst));
 
+        if (!line_has(offset, len, 1)) {
+            cli_errmsg("Missing basic block instruction\n");
+            return CL_EMALFDB;
+        }
         if (buffer[offset] == 'T') {
             last = 1;
             offset++;
@@ -1337,8 +1956,8 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
             inst.type = 0;
             inst.dest = 0;
         } else {
-            inst.type = readNumber(buffer, &offset, len, &ok);
-            inst.dest = readNumber(buffer, &offset, len, &ok);
+            inst.type = readTypeID(bc, buffer, &offset, len, &ok);
+            inst.dest = readUnsigned(buffer, &offset, len, &ok);
         }
         inst.opcode = readFixedNumber(buffer, &offset, len, &ok, 2);
         if (!ok) {
@@ -1355,7 +1974,7 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
                 inst.u.jump = readBBID(bcfunc, buffer, &offset, len, &ok);
                 break;
             case OP_BC_RET:
-                inst.type      = readNumber(buffer, &offset, len, &ok);
+                inst.type      = readTypeID(bc, buffer, &offset, len, &ok);
                 inst.u.unaryop = readOperand(bcfunc, buffer, &offset, len, &ok);
                 break;
             case OP_BC_BRANCH:
@@ -1372,7 +1991,7 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
                     if (!numOp) {
                         inst.u.ops.ops = NULL;
                     } else {
-                        inst.u.ops.ops = calloc(numOp, sizeof(*inst.u.ops.ops));
+                        inst.u.ops.ops = cli_max_calloc(numOp, sizeof(*inst.u.ops.ops));
                         if (!inst.u.ops.ops) {
                             cli_errmsg("Out of memory allocating operands\n");
                             return CL_EMEM;
@@ -1391,6 +2010,10 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
             case OP_BC_SEXT:
             case OP_BC_TRUNC:
                 inst.u.cast.source = readOperand(bcfunc, buffer, &offset, len, &ok);
+                if (!ok || inst.u.cast.source >= bcfunc->numValues) {
+                    ok = false;
+                    break;
+                }
                 inst.u.cast.mask   = bcfunc->types[inst.u.cast.source];
                 if (inst.u.cast.mask == 1)
                     inst.u.cast.size = 0;
@@ -1408,7 +2031,7 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
                 break;
             case OP_BC_GEP1:
             case OP_BC_GEPZ:
-                inst.u.three[0] = readNumber(buffer, &offset, len, &ok);
+                inst.u.three[0] = readTypeID(bc, buffer, &offset, len, &ok);
                 inst.u.three[1] = readOperand(bcfunc, buffer, &offset, len, &ok);
                 inst.u.three[2] = readOperand(bcfunc, buffer, &offset, len, &ok);
                 break;
@@ -1417,12 +2040,12 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
                 if (ok) {
                     inst.u.ops.numOps  = numOp + 2;
                     inst.u.ops.opsizes = NULL;
-                    inst.u.ops.ops     = calloc(numOp + 2, sizeof(*inst.u.ops.ops));
+                    inst.u.ops.ops     = cli_max_calloc(numOp + 2, sizeof(*inst.u.ops.ops));
                     if (!inst.u.ops.ops) {
                         cli_errmsg("Out of memory allocating operands\n");
                         return CL_EMEM;
                     }
-                    inst.u.ops.ops[0] = readNumber(buffer, &offset, len, &ok);
+                    inst.u.ops.ops[0] = readUnsigned(buffer, &offset, len, &ok);
                     for (i = 1; i < numOp + 2; i++)
                         inst.u.ops.ops[i] = readOperand(bcfunc, buffer, &offset, len, &ok);
                 }
@@ -1496,7 +2119,8 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
             return CL_EMALFDB;
         }
 
-        if (bcfunc->insn_idx + BB->numInsts >= bcfunc->numInsts) {
+        if (bcfunc->insn_idx >= bcfunc->numInsts ||
+            BB->numInsts >= bcfunc->numInsts - bcfunc->insn_idx) {
             cli_errmsg("More instructions than declared in total: %u > %u!\n",
                        bcfunc->insn_idx + BB->numInsts, bcfunc->numInsts);
             return CL_EMALFDB;
@@ -1519,25 +2143,30 @@ static cl_error_t parseBB(struct cli_bc *bc, unsigned func, unsigned bb, unsigne
         BB->insts[BB->numInsts++] = inst;
     }
     if (bb + 1 == bc->funcs[func].numBB) {
-        if (buffer[offset] != 'E') {
-            cli_errmsg("Missing basicblock terminator, got: %c\n", buffer[offset]);
+        if (!line_has(offset, len, 1) || buffer[offset] != 'E') {
+            cli_errmsg("Missing basicblock terminator, got: %c\n",
+                       line_has(offset, len, 1) ? buffer[offset] : '\0');
             return CL_EMALFDB;
         }
         offset++;
     }
-    if (buffer[offset] == 'D') {
+    if (line_has(offset, len, 1) && buffer[offset] == 'D') {
         uint32_t num;
-        offset += 3;
-        if (offset >= len)
+        if (!line_has(offset, len, 3))
             return CL_EMALFDB;
-        num = (uint32_t)readNumber(buffer, &offset, len, &ok);
+        offset += 3;
+        num = readUnsigned(buffer, &offset, len, &ok);
         if (!ok)
             return CL_EMALFDB;
         if (num != bcfunc->numInsts) {
             cli_errmsg("invalid number of dbg nodes, expected: %u, got: %u\n", bcfunc->numInsts, num);
             return CL_EMALFDB;
         }
-        bcfunc->dbgnodes = malloc(num * sizeof(*bcfunc->dbgnodes));
+        if (num > CLI_MAX_ALLOCATION / sizeof(*bcfunc->dbgnodes)) {
+            cli_errmsg("Too many debug nodes: %u\n", num);
+            return CL_EMALFDB;
+        }
+        bcfunc->dbgnodes = cli_max_malloc(num * sizeof(*bcfunc->dbgnodes));
         if (!bcfunc->dbgnodes) {
             cli_errmsg("Unable to allocate memory for dbg nodes: %u\n", num * (uint32_t)sizeof(*bcfunc->dbgnodes));
             return CL_EMEM;
@@ -1715,9 +2344,16 @@ cl_error_t cli_bytecode_load(struct cli_bc *bc, FILE *f, struct cli_dbio *dbio, 
     if (rc == CL_BREAK) {
         const char *len = strchr(firstbuf, ':');
         bc->state       = bc_skip;
-        if (!linelength) {
-            linelength = len ? atoi(len + 1) : 4096;
+        if (!linelength && len) {
+            char *end;
+            unsigned long parsed;
+            errno = 0;
+            parsed = strtoul(len + 1, &end, 10);
+            if (!errno && end != len + 1 && *end == '\0' && parsed <= UINT_MAX)
+                linelength = (unsigned)parsed;
         }
+        if (!linelength)
+            linelength = 4096;
         if (linelength < 4096)
             linelength = 4096;
         cli_dbgmsg("line: %d\n", linelength);
@@ -1728,7 +2364,7 @@ cl_error_t cli_bytecode_load(struct cli_bc *bc, FILE *f, struct cli_dbio *dbio, 
         cli_errmsg("Error at bytecode line %u\n", row);
         return rc;
     }
-    buffer = malloc(linelength);
+    buffer = cli_max_malloc(linelength);
     if (!buffer) {
         cli_errmsg("Out of memory allocating line of length %u\n", linelength);
         return CL_EMEM;
@@ -1894,15 +2530,17 @@ static int register_events(cli_events_t *ev)
 cl_error_t cli_bytecode_run(const struct cli_all_bc *bcs, const struct cli_bc *bc, struct cli_bc_ctx *ctx)
 {
     cl_error_t ret = CL_SUCCESS;
+    cl_error_t output_ret = CL_SUCCESS;
     struct cli_bc_inst inst;
     struct cli_bc_func func;
     cli_events_t *jit_ev = NULL, *interp_ev = NULL;
 
     bool test_mode = 0;
-    cli_ctx *cctx  = (cli_ctx *)ctx->ctx;
+    cli_ctx *cctx;
 
-    if (!ctx || !ctx->bc || !ctx->func)
+    if (!bcs || !ctx || !ctx->bc || !ctx->func)
         return CL_ENULLARG;
+    cctx = (cli_ctx *)ctx->ctx;
     if (ctx->numParams && (!ctx->values || !ctx->operands))
         return CL_ENULLARG;
 
@@ -1971,8 +2609,11 @@ cl_error_t cli_bytecode_run(const struct cli_all_bc *bcs, const struct cli_bc *b
         cli_event_string(interp_ev, BCEV_VIRUSNAME, ctx->virname);
 
         /* need to be called here to catch any extracted but not yet scanned files */
-        if (ctx->outfd != -1 && (ret != CL_VIRUS))
-            cli_bcapi_extract_new(ctx, -1);
+        if (ctx->outfd != -1 && (ret != CL_VIRUS)) {
+            output_ret = (cl_error_t)cli_bcapi_extract_new(ctx, -1);
+            if (output_ret == (cl_error_t)-1)
+                output_ret = CL_EWRITE;
+        }
     }
     if (bc->state == bc_jit || test_mode) {
         if (test_mode) {
@@ -1990,9 +2631,17 @@ cl_error_t cli_bytecode_run(const struct cli_all_bc *bcs, const struct cli_bc *b
         cli_event_string(jit_ev, BCEV_VIRUSNAME, ctx->virname);
 
         /* need to be called here to catch any extracted but not yet scanned files */
-        if (ctx->outfd != -1 && (ret != CL_VIRUS))
-            cli_bcapi_extract_new(ctx, -1);
+        if (ctx->outfd != -1 && (ret != CL_VIRUS)) {
+            cl_error_t extract_ret = (cl_error_t)cli_bcapi_extract_new(ctx, -1);
+            if (extract_ret == (cl_error_t)-1)
+                extract_ret = CL_EWRITE;
+            if (output_ret == CL_SUCCESS)
+                output_ret = extract_ret;
+        }
     }
+    if (output_ret != CL_SUCCESS &&
+        (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK))
+        ret = output_ret;
     cli_event_time_stop(g_sigevents, bc->sigtime_id);
     if (ctx->virname)
         cli_event_count(g_sigevents, bc->sigmatch_id);
@@ -2117,8 +2766,8 @@ void cli_bytecode_destroy(struct cli_bc *bc)
         operand_t o = val;                                                                                                  \
         if (o & 0x80000000) {                                                                                               \
             o &= 0x7fffffff;                                                                                                \
-            if (o > bc->num_globals) {                                                                                      \
-                cli_errmsg("bytecode: global out of range: %u > %u, for instruction %u in function %u\n",                   \
+            if (o >= bc->num_globals) {                                                                                     \
+                cli_errmsg("bytecode: global out of range: %u >= %u, for instruction %u in function %u\n",                  \
                            o, (unsigned)bc->num_globals, j, i);                                                             \
                 free(map);                                                                                                  \
                 free(gmap);                                                                                                 \
@@ -2153,7 +2802,7 @@ static inline int64_t ptr_compose(int32_t id, uint32_t offset)
 static inline int get_geptypesize(const struct cli_bc *bc, uint16_t tid)
 {
     const struct cli_bc_type *ty;
-    if (tid >= bc->num_types + 65) {
+    if (tid >= bc->num_types + 64) {
         cli_errmsg("bytecode: typeid out of range %u >= %u\n", tid, bc->num_types);
         return -1;
     }
@@ -2174,7 +2823,7 @@ static int calc_gepz(struct cli_bc *bc, struct cli_bc_func *func, uint16_t tid, 
     unsigned off = 0, i;
     uint32_t *gepoff;
     const struct cli_bc_type *ty;
-    if (tid >= bc->num_types + 65) {
+    if (tid >= bc->num_types + 64) {
         cli_errmsg("bytecode: typeid out of range %u >= %u\n", tid, bc->num_types);
         return -1;
     }
@@ -2190,6 +2839,11 @@ static int calc_gepz(struct cli_bc *bc, struct cli_bc_func *func, uint16_t tid, 
     ty = &bc->types[ty->containedTypes[0] - 65];
     if (ty->kind != DStructType && ty->kind != DPackedStructType)
         return 0;
+    if ((op & 0x80000000) || op < func->numValues ||
+        op - func->numValues >= func->numConstants) {
+        cli_errmsg("bytecode: gep offset is not a valid constant\n");
+        return -1;
+    }
     gepoff = (uint32_t *)&func->constants[op - func->numValues];
     if (*gepoff >= ty->numElements) {
         cli_errmsg("bytecode: gep offset out of range: %d >= %d\n", (uint32_t)*gepoff, ty->numElements);
@@ -2206,24 +2860,34 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
 {
     unsigned i, j, k;
     uint64_t *gmap;
+    size_t global_size = 0, next_size;
     unsigned bcglobalid = cli_apicall_maxglobal - _FIRST_GLOBAL + 2;
     cl_error_t ret      = CL_SUCCESS;
     bc->numGlobalBytes  = 0;
-    gmap                = malloc(bc->num_globals * sizeof(*gmap));
+    if (bc->num_globals > CLI_MAX_ALLOCATION / sizeof(*gmap)) {
+        cli_errmsg("interpreter: global map is too large: %zu\n", bc->num_globals);
+        return CL_EMEM;
+    }
+    gmap                = cli_max_malloc(bc->num_globals * sizeof(*gmap));
     if (!gmap) {
         cli_errmsg("interpreter: Unable to allocate memory for global map: %zu\n", bc->num_globals * sizeof(*gmap));
         return CL_EMEM;
     }
     for (j = 0; j < bc->num_globals; j++) {
-        uint16_t ty    = bc->globaltys[j];
-        unsigned align = typealign(bc, ty);
-        assert(align);
-        bc->numGlobalBytes = (bc->numGlobalBytes + align - 1) & (~(align - 1));
-        gmap[j]            = bc->numGlobalBytes;
-        bc->numGlobalBytes += typesize(bc, ty);
+        uint16_t ty     = bc->globaltys[j];
+        unsigned align  = typealign(bc, ty);
+        unsigned size   = typesize(bc, ty);
+        if (cli_bytecode_layout_size_add(global_size, align, size, &next_size) != CL_SUCCESS) {
+            cli_errmsg("interpreter: global layout exceeds the allocation limit\n");
+            free(gmap);
+            return CL_ERESOURCE;
+        }
+        gmap[j]    = global_size;
+        global_size = next_size;
     }
+    bc->numGlobalBytes = (uint32_t)global_size;
     if (bc->numGlobalBytes) {
-        bc->globalBytes = calloc(1, bc->numGlobalBytes);
+        bc->globalBytes = cli_max_calloc(1, bc->numGlobalBytes);
         if (!bc->globalBytes) {
             cli_errmsg("interpreter: Unable to allocate memory for globalBytes: %u\n", bc->numGlobalBytes);
             free(gmap);
@@ -2244,12 +2908,12 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
                     ptr = ptr_compose(bc->globals[j][1] - _FIRST_GLOBAL + 1,
                                       bc->globals[j][0]);
                 } else {
-                    if (bc->globals[j][1] > bc->num_globals)
+                    if (bc->globals[j][1] >= bc->num_globals)
                         continue;
                     ptr = ptr_compose(bcglobalid,
                                       gmap[bc->globals[j][1]] + bc->globals[j][0]);
                 }
-                *(uint64_t *)&bc->globalBytes[gmap[j]] = ptr;
+                memcpy(&bc->globalBytes[gmap[j]], &ptr, sizeof(ptr));
                 break;
             }
             case DArrayType: {
@@ -2262,16 +2926,22 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
                             bc->globalBytes[off + i] = bc->globals[j][i];
                         break;
                     case 2:
-                        for (i = 0; i < ty->numElements; i++)
-                            *(uint16_t *)&bc->globalBytes[off + i * 2] = bc->globals[j][i];
+                        for (i = 0; i < ty->numElements; i++) {
+                            uint16_t value = (uint16_t)bc->globals[j][i];
+                            memcpy(&bc->globalBytes[off + i * 2], &value, sizeof(value));
+                        }
                         break;
                     case 4:
-                        for (i = 0; i < ty->numElements; i++)
-                            *(uint32_t *)&bc->globalBytes[off + i * 4] = bc->globals[j][i];
+                        for (i = 0; i < ty->numElements; i++) {
+                            uint32_t value = (uint32_t)bc->globals[j][i];
+                            memcpy(&bc->globalBytes[off + i * 4], &value, sizeof(value));
+                        }
                         break;
                     case 8:
-                        for (i = 0; i < ty->numElements; i++)
-                            *(uint64_t *)&bc->globalBytes[off + i * 8] = bc->globals[j][i];
+                        for (i = 0; i < ty->numElements; i++) {
+                            uint64_t value = bc->globals[j][i];
+                            memcpy(&bc->globalBytes[off + i * 8], &value, sizeof(value));
+                        }
                         break;
                     default:
                         cli_dbgmsg("interpreter: unsupported elsize: %u\n", elsize);
@@ -2288,34 +2958,72 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
 
     for (i = 0; i < bc->num_func && ret == CL_SUCCESS; i++) {
         struct cli_bc_func *bcfunc = &bc->funcs[i];
-        unsigned totValues         = bcfunc->numValues + bcfunc->numConstants + bc->num_globals;
-        unsigned *map              = malloc(sizeof(*map) * (size_t)totValues);
+        uint64_t total_values      = (uint64_t)bcfunc->numValues +
+                                     (uint64_t)bcfunc->numConstants +
+                                     (uint64_t)bc->num_globals;
+        size_t function_size = 0, next_size;
+        unsigned totValues;
+        unsigned *map;
+        if (total_values > UINT_MAX ||
+            total_values > CLI_MAX_ALLOCATION / sizeof(*map)) {
+            cli_errmsg("interpreter: value map is too large\n");
+            free(gmap);
+            return CL_EMEM;
+        }
+        totValues = (unsigned)total_values;
+        map       = cli_max_malloc(sizeof(*map) * (size_t)totValues);
         if (!map) {
             cli_errmsg("interpreter: Unable to allocate memory for map: %zu\n", sizeof(*map) * (size_t)totValues);
             free(gmap);
             return CL_EMEM;
         }
-        bcfunc->numBytes = 0;
         for (j = 0; j < bcfunc->numValues; j++) {
             uint16_t ty = bcfunc->types[j];
             unsigned align;
+            unsigned size;
+
             align = typealign(bc, ty);
-            assert(!ty || typesize(bc, ty));
-            assert(align);
-            bcfunc->numBytes = (bcfunc->numBytes + align - 1) & (~(align - 1));
-            map[j]           = bcfunc->numBytes;
-            /* printf("%d -> %d, %u\n", j, map[j], typesize(bc, ty)); */
-            bcfunc->numBytes += typesize(bc, ty);
-            /* TODO: don't allow size 0, it is always a bug! */
+            size  = typesize(bc, ty);
+            if (cli_bytecode_layout_size_add(function_size, align, size, &next_size) != CL_SUCCESS) {
+                cli_errmsg("interpreter: function value layout exceeds the allocation limit\n");
+                free(map);
+                free(gmap);
+                return CL_ERESOURCE;
+            }
+            map[j]      = (unsigned)(next_size - size);
+            function_size = next_size;
         }
-        bcfunc->numBytes = (bcfunc->numBytes + 7) & ~7;
+        if (cli_bytecode_layout_size_add(function_size, 8, 0, &next_size) != CL_SUCCESS) {
+            cli_errmsg("interpreter: function value alignment exceeds the allocation limit\n");
+            free(map);
+            free(gmap);
+            return CL_ERESOURCE;
+        }
+        function_size = next_size;
         for (j = 0; j < bcfunc->numConstants; j++) {
-            map[bcfunc->numValues + j] = bcfunc->numBytes;
-            bcfunc->numBytes += 8;
+            map[bcfunc->numValues + j] = (unsigned)function_size;
+            if (cli_bytecode_layout_size_add(function_size, 1, 8, &next_size) != CL_SUCCESS) {
+                cli_errmsg("interpreter: function constant layout exceeds the allocation limit\n");
+                free(map);
+                free(gmap);
+                return CL_ERESOURCE;
+            }
+            function_size = next_size;
         }
+        bcfunc->numBytes = (uint32_t)function_size;
         for (j = 0; j < bcfunc->numInsts && ret == CL_SUCCESS; j++) {
             struct cli_bc_inst *inst = &bcfunc->allinsts[j];
-            inst->dest               = map[inst->dest];
+            if (inst->opcode != OP_BC_JMP && inst->opcode != OP_BC_BRANCH &&
+                inst->opcode != OP_BC_RET && inst->opcode != OP_BC_RET_VOID) {
+                if (inst->dest >= totValues) {
+                    cli_errmsg("bytecode: destination out of range: %u >= %u, for instruction %u in function %u\n",
+                               inst->dest, totValues, j, i);
+                    free(map);
+                    free(gmap);
+                    return CL_EBYTECODE;
+                }
+                inst->dest = map[inst->dest];
+            }
             switch (inst->opcode) {
                 case OP_BC_ADD:
                 case OP_BC_SUB:
@@ -2367,11 +3075,13 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
                 case OP_BC_CALL_DIRECT: {
                     struct cli_bc_func *target = NULL;
                     if (inst->opcode == OP_BC_CALL_DIRECT) {
-                        target = &bc->funcs[inst->u.ops.funcid];
-                        if (inst->u.ops.funcid > bc->num_func) {
-                            cli_errmsg("bytecode: called function out of range: %u > %u\n", inst->u.ops.funcid, bc->num_func);
+                        if (inst->u.ops.funcid >= bc->num_func) {
+                            cli_errmsg("bytecode: called function out of range: %u >= %u\n", inst->u.ops.funcid, bc->num_func);
                             ret = CL_EBYTECODE;
-                        } else if (inst->u.ops.numOps != target->numArgs) {
+                        } else {
+                            target = &bc->funcs[inst->u.ops.funcid];
+                        }
+                        if (ret == CL_SUCCESS && inst->u.ops.numOps != target->numArgs) {
                             cli_errmsg("bytecode: call operands don't match function prototype\n");
                             ret = CL_EBYTECODE;
                         }
@@ -2385,7 +3095,7 @@ static cl_error_t cli_bytecode_prepare_interpreter(struct cli_bc *bc)
                     if (ret != CL_SUCCESS)
                         break;
                     if (inst->u.ops.numOps > 0) {
-                        inst->u.ops.opsizes = malloc(sizeof(*inst->u.ops.opsizes) * inst->u.ops.numOps);
+                        inst->u.ops.opsizes = cli_max_malloc(sizeof(*inst->u.ops.opsizes) * inst->u.ops.numOps);
                         if (!inst->u.ops.opsizes) {
                             cli_errmsg("Out of memory when allocating operand sizes\n");
                             ret = CL_EMEM;
@@ -2491,17 +3201,17 @@ static cl_error_t add_selfcheck(struct cli_all_bc *bcs)
 
     bc->trusted     = 1;
     bc->num_globals = 1;
-    bc->globals     = calloc(1, sizeof(*bc->globals));
+    bc->globals     = cli_max_calloc(1, sizeof(*bc->globals));
     if (!bc->globals) {
         cli_errmsg("Failed to allocate memory for globals\n");
         return CL_EMEM;
     }
-    bc->globals[0] = calloc(1, sizeof(*bc->globals[0]));
+    bc->globals[0] = cli_max_calloc(1, sizeof(*bc->globals[0]));
     if (!bc->globals[0]) {
         cli_errmsg("Failed to allocate memory for globals\n");
         return CL_EMEM;
     }
-    bc->globaltys = calloc(1, sizeof(*bc->globaltys));
+    bc->globaltys = cli_max_calloc(1, sizeof(*bc->globaltys));
     if (!bc->globaltys) {
         cli_errmsg("Failed to allocate memory for globaltypes\n");
         return CL_EMEM;
@@ -2512,7 +3222,7 @@ static cl_error_t add_selfcheck(struct cli_all_bc *bcs)
     bc->kind         = 0;
     bc->num_types    = 5;
     bc->num_func     = 1;
-    bc->funcs        = calloc(1, sizeof(*bc->funcs));
+    bc->funcs        = cli_max_calloc(1, sizeof(*bc->funcs));
     if (!bc->funcs) {
         cli_errmsg("Failed to allocate memory for func\n");
         return CL_EMEM;
@@ -2524,25 +3234,25 @@ static cl_error_t add_selfcheck(struct cli_all_bc *bcs)
     func->numConstants = 1;
     func->numBB        = 1;
     func->returnType   = 32;
-    func->types        = calloc(1, sizeof(*func->types));
+    func->types        = cli_max_calloc(1, sizeof(*func->types));
     if (!func->types) {
         cli_errmsg("Failed to allocate memory for types\n");
         return CL_EMEM;
     }
     func->types[0] = 32;
-    func->BB       = calloc(1, sizeof(*func->BB));
+    func->BB       = cli_max_calloc(1, sizeof(*func->BB));
     if (!func->BB) {
         cli_errmsg("Failed to allocate memory for BB\n");
         return CL_EMEM;
     }
-    func->allinsts = calloc(2, sizeof(*func->allinsts));
+    func->allinsts = cli_max_calloc(2, sizeof(*func->allinsts));
     if (!func->allinsts) {
         cli_errmsg("Failed to allocate memory for insts\n");
         return CL_EMEM;
     }
     func->BB->numInsts = 2;
     func->BB->insts    = func->allinsts;
-    func->constants    = calloc(1, sizeof(*func->constants));
+    func->constants    = cli_max_calloc(1, sizeof(*func->constants));
     if (!func->constants) {
         cli_errmsg("Failed to allocate memory for constants\n");
         return CL_EMEM;
@@ -2553,7 +3263,7 @@ static cl_error_t add_selfcheck(struct cli_all_bc *bcs)
     inst->opcode        = OP_BC_CALL_API;
     inst->u.ops.numOps  = 1;
     inst->u.ops.opsizes = NULL;
-    inst->u.ops.ops     = calloc(1, sizeof(*inst->u.ops.ops));
+    inst->u.ops.ops     = cli_max_calloc(1, sizeof(*inst->u.ops.ops));
     if (!inst->u.ops.ops) {
         cli_errmsg("Failed to allocate memory for instructions\n");
         return CL_EMEM;
@@ -2682,7 +3392,7 @@ static cl_error_t run_builtin_or_loaded(struct cli_all_bc *bcs, uint8_t kind, co
     if (!bc) {
         /* no loaded bytecode found, load the builtin one! */
         struct cli_dbio dbio;
-        bc = calloc(1, sizeof(*bc));
+        bc = cli_max_calloc(1, sizeof(*bc));
         if (!bc) {
             cli_errmsg("Out of memory allocating bytecode\n");
             return CL_EMEM;
@@ -2737,6 +3447,7 @@ cl_error_t cli_bytecode_prepare2(struct cl_engine *engine, struct cli_all_bc *bc
 {
     unsigned i, interp = 0, jitcount = 0;
     cl_error_t rc;
+    cl_error_t context_status = CL_SUCCESS;
     struct cli_bc_ctx *ctx;
 
     if (!bcs->count) {
@@ -2744,7 +3455,9 @@ cl_error_t cli_bytecode_prepare2(struct cl_engine *engine, struct cli_all_bc *bc
         return CL_SUCCESS;
     }
 
-    engine->bytecode_mode = CL_BYTECODE_MODE_AUTO;
+    /* The caller selected Auto, forced interpreter/JIT, or comparison mode.
+     * Replacing that choice here silently runs qualification in the wrong
+     * runtime and also disables the caller's fail-closed forced-JIT policy. */
     cli_detect_environment(&bcs->env);
     switch (bcs->env.arch) {
         case arch_i386:
@@ -2797,23 +3510,33 @@ cl_error_t cli_bytecode_prepare2(struct cl_engine *engine, struct cli_all_bc *bc
         if (context_result != (uint64_t)0xda7aba5e) {
             cli_warnmsg("Bytecode: selftest failed with code " STDx64 ". Please report to https://github.com/Cisco-Talos/clamav/issues\n",
                         context_result);
-            if (engine->bytecode_mode == CL_BYTECODE_MODE_TEST)
-                return CL_EBYTECODE_TESTFAIL;
+            if (engine->bytecode_mode == CL_BYTECODE_MODE_TEST) {
+                context_status = CL_EBYTECODE_TESTFAIL;
+                goto context_cleanup;
+            }
         }
     }
     switch (ctx->bytecode_disable_status) {
         case 1:
-            if (set_mode(engine, CL_BYTECODE_MODE_INTERPRETER) == -1)
-                return CL_EBYTECODE_TESTFAIL;
+            if (set_mode(engine, CL_BYTECODE_MODE_INTERPRETER) == -1) {
+                context_status = CL_EBYTECODE_TESTFAIL;
+                goto context_cleanup;
+            }
             break;
         case 2:
-            if (set_mode(engine, CL_BYTECODE_MODE_OFF) == -1)
-                return CL_EBYTECODE_TESTFAIL;
+            if (set_mode(engine, CL_BYTECODE_MODE_OFF) == -1) {
+                context_status = CL_EBYTECODE_TESTFAIL;
+                goto context_cleanup;
+            }
             break;
         default:
             break;
     }
+
+context_cleanup:
     cli_bytecode_context_destroy(ctx);
+    if (context_status != CL_SUCCESS)
+        return context_status;
 
     if (engine->bytecode_mode != CL_BYTECODE_MODE_INTERPRETER &&
         engine->bytecode_mode != CL_BYTECODE_MODE_OFF) {
@@ -2913,7 +3636,8 @@ int cli_bytecode_file_size_compatible(uint64_t file_size)
 cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
                                 const struct cli_all_bc *bcs, unsigned bc_idx,
                                 const uint32_t *lsigcnt,
-                                const uint64_t *lsigsuboff, fmap_t *map)
+                                const uint64_t *lsigsuboff, fmap_t *map,
+                                uint64_t alert_anchor)
 {
     cl_error_t ret;
     struct cli_bc_ctx ctx;
@@ -3018,8 +3742,18 @@ cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
     }
     if (ctx.virname) {
         cl_error_t rc;
+        uint64_t discarded_offset;
         cli_dbgmsg("Bytecode found virus: %s\n", ctx.virname);
 
+        /* This successful CBC detection owns the optional alert coordinate.
+         * Do not let prior matcher work supply a stale offset when this
+         * logical trigger has no unique anchor. */
+        (void)cli_scan_report_take_match_offset(cctx->report, &discarded_offset);
+        /* Attribute only a sole, unique logical-trigger anchor supplied by
+         * the matcher. This is not an inferred bytecode-internal position;
+         * compound/repeated/unknown triggers deliberately supply NONE. */
+        if (alert_anchor != CLI_OFF_NONE64 && alert_anchor < (uint64_t)map->len)
+            cli_set_match_offset(cctx, alert_anchor);
         rc = cli_append_virus(cctx, ctx.virname);
 
         bytecode_context_reset(&ctx);
@@ -3097,8 +3831,14 @@ cl_error_t cli_bytecode_runhook(cli_ctx *cctx, const struct cl_engine *engine, s
         if (ret != CL_SUCCESS) {
             cli_dbgmsg("Bytecode hook %u cannot represent map length %zu\n", id, map->len);
             cli_mark_scan_incomplete(cctx, bytecode_uses_v2(bc) ? "bytecode v2 cannot represent the file coordinates" : "bytecode hook requires a 32-bit file size");
+            /* A large layer can contain both legacy and v2 hooks.  The
+             * legacy entry is incomplete, but returning here would also
+             * suppress a later v2 hook that can still inspect the layer. */
+            if (error_ret == CL_SUCCESS)
+                error_ret = ret;
+            errorflag = 1;
             bytecode_context_reset(ctx);
-            return ret;
+            continue;
         }
         ctx->hooks.match_offsets64 = bytecode_uses_v2(bc) ? ctx->lsigoff : nooffsets64;
         if (bytecode_uses_v2(bc)) {
@@ -3106,8 +3846,14 @@ cl_error_t cli_bytecode_runhook(cli_ctx *cctx, const struct cl_engine *engine, s
         } else {
             if (!bytecode_offsets_to_legacy(ctx->lsigoff, legacy_offsets)) {
                 cli_mark_scan_incomplete(cctx, "bytecode hook requires 64-bit matcher offsets");
+                /* The legacy entry is unavailable, but a later v2 hook can
+                 * still inspect the layer with the native offsets. Preserve
+                 * this admission error and continue the mixed-ABI table. */
+                if (error_ret == CL_SUCCESS)
+                    error_ret = CL_EMAXSIZE;
+                errorflag = 1;
                 bytecode_context_reset(ctx);
-                return CL_EMAXSIZE;
+                continue;
             }
             memcpy(ctx->lsigoff32, legacy_offsets, sizeof(ctx->lsigoff32));
             ctx->hooks.match_offsets = ctx->lsigoff32;
@@ -3184,8 +3930,7 @@ cl_error_t cli_bytecode_runhook(cli_ctx *cctx, const struct cl_engine *engine, s
                     if (ftruncate(fd, 0) == -1) {
                         cli_dbgmsg("ftruncate failed on %d\n", fd);
                         cli_mark_scan_incomplete(cctx, "Bytecode unpacked output could not be truncated");
-                        if (ret == CL_SUCCESS)
-                            ret = CL_EWRITE;
+                        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
                     }
                 }
 
@@ -3267,37 +4012,16 @@ void cli_bytecode_context_setctx(struct cli_bc_ctx *ctx, void *cctx)
     timeout  = scan_ctx->engine->bytecode_timeout;
 
     /* Bytecode has its own watchdog, but it must never outlive the scan's
-     * configured wall-clock deadline. Round the remaining time upward to the
+     * configured scan deadline. Round the remaining time upward to the
      * next millisecond because the VM timeout is expressed in milliseconds;
      * the post-run callers still perform the authoritative deadline check. */
-    if (scan_ctx->time_limit.tv_sec != 0) {
-        struct timeval now;
+    if (scan_ctx->monotonic_time_limit_set || scan_ctx->time_limit.tv_sec != 0) {
+        uint32_t remaining_ms = 1;
 
-        if (gettimeofday(&now, NULL) == 0) {
-            uint64_t remaining_ms;
-
-            if ((now.tv_sec > scan_ctx->time_limit.tv_sec) ||
-                (now.tv_sec == scan_ctx->time_limit.tv_sec &&
-                 now.tv_usec >= scan_ctx->time_limit.tv_usec)) {
-                remaining_ms = 1;
-            } else {
-                uint64_t seconds = (uint64_t)(scan_ctx->time_limit.tv_sec - now.tv_sec);
-                int64_t useconds  = (int64_t)scan_ctx->time_limit.tv_usec - now.tv_usec;
-
-                if (useconds < 0) {
-                    seconds--;
-                    useconds += 1000000;
-                }
-                remaining_ms = seconds * 1000U + ((uint64_t)useconds + 999U) / 1000U;
-                if (remaining_ms == 0)
-                    remaining_ms = 1;
-            }
-
-            if (remaining_ms > UINT32_MAX)
-                remaining_ms = UINT32_MAX;
-            if (timeout == 0 || remaining_ms < timeout)
-                timeout = (uint32_t)remaining_ms;
-        }
+        if (cli_scan_time_remaining_ms(scan_ctx, &remaining_ms) != CL_SUCCESS)
+            remaining_ms = 1;
+        if (timeout == 0 || remaining_ms < timeout)
+            timeout = remaining_ms;
     }
 
     ctx->bytecode_timeout = timeout;

@@ -28,11 +28,13 @@
 
 #include <stdlib.h>
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <check.h>
 
 // libclamav
 #include "clamav.h"
+#include "conv.h"
 #include "others.h"
 #include "str.h"
 #include "entconv.h"
@@ -180,6 +182,50 @@ START_TEST(hex2str)
 }
 END_TEST
 
+START_TEST(test_str2hex_rejects_output_size_wrap)
+{
+    static const char input[] = "ClamAV";
+    char *hex;
+    size_t native_wrap_len = (size_t)(UINT_MAX / 2U) + 1U;
+
+    hex = cli_str2hex(input, sizeof(input) - 1);
+    ck_assert_ptr_nonnull(hex);
+    ck_assert_str_eq(hex, "436c616d4156");
+    free(hex);
+
+    /* The old unsigned-int product allocated one byte for this length. */
+    ck_assert_ptr_null(cli_str2hex(input, (unsigned int)native_wrap_len));
+    ck_assert_ptr_null(cli_str2hex(input, UINT_MAX));
+}
+END_TEST
+
+START_TEST(test_base64_decode_rejects_length_overflow)
+{
+    static char valid[] = "Zg==";
+    static char input[] = "A";
+    unsigned char *decoded;
+    char *encoded;
+    size_t decoded_len = 0;
+
+    decoded = (unsigned char *)cl_base64_decode(valid, sizeof(valid) - 1, NULL, &decoded_len, 1);
+    ck_assert_ptr_nonnull(decoded);
+    ck_assert_uint_eq(decoded_len, 1);
+    ck_assert_int_eq(decoded[0], 'f');
+    free(decoded);
+
+    /* These lengths must be rejected before the decoder inspects input. */
+    ck_assert_ptr_null(cl_base64_decode(input, (size_t)-1, NULL, &decoded_len, 0));
+    ck_assert_ptr_null(cl_base64_decode(input, (size_t)CLI_MAX_ALLOCATION + 1U, NULL, &decoded_len, 0));
+    ck_assert_ptr_null(cl_base64_decode(NULL, 1, NULL, &decoded_len, 0));
+    ck_assert_ptr_null(cl_base64_encode(NULL, 1));
+    ck_assert_ptr_null(cl_base64_encode(input, SIZE_MAX));
+    ck_assert_ptr_null(cl_base64_encode(input, (size_t)INT_MAX));
+    encoded = cl_base64_encode(input, 1);
+    ck_assert_ptr_nonnull(encoded);
+    free(encoded);
+}
+END_TEST
+
 static struct base64lines {
     const char *line;
     const char *decoded;
@@ -265,18 +311,33 @@ START_TEST(test_message_move_text_preserves_materialization_limit)
     message *source = messageCreate();
     message *destination = messageCreate();
     text *body;
+    const size_t expected_bytes = strlen("body") + 1 + sizeof(text) + sizeof(line_t);
 
     ck_assert_ptr_nonnull(source);
     ck_assert_ptr_nonnull(destination);
     ck_assert_int_eq(messageAddStr(source, "body"), 1);
-    ck_assert_uint_eq(source->materialized_bytes, strlen("body") + 1);
+    ck_assert_uint_eq(source->materialized_bytes, expected_bytes);
     body = messageGetBody(source);
     ck_assert_ptr_nonnull(body);
     ck_assert_int_eq(messageMoveText(destination, body, source), 0);
-    ck_assert_uint_eq(destination->materialized_bytes, strlen("body") + 1);
+    ck_assert_uint_eq(destination->materialized_bytes, expected_bytes);
     ck_assert_uint_eq(source->materialized_bytes, 0);
     messageDestroy(destination);
     messageDestroy(source);
+}
+END_TEST
+
+START_TEST(test_message_addstr_deduplicated_blank_does_not_charge)
+{
+    message *m = messageCreate();
+    size_t materialized_bytes;
+
+    ck_assert_ptr_nonnull(m);
+    ck_assert_int_eq(messageAddStr(m, NULL), 1);
+    materialized_bytes = m->materialized_bytes;
+    ck_assert_int_eq(messageAddStr(m, NULL), 1);
+    ck_assert_uint_eq(m->materialized_bytes, materialized_bytes);
+    messageDestroy(m);
 }
 END_TEST
 
@@ -291,6 +352,90 @@ START_TEST(test_message_export_rejects_truncated_materialization)
     b = messageToBlob(m, 0);
     ck_assert_ptr_null(b);
     messageDestroy(m);
+}
+END_TEST
+
+START_TEST(test_message_table_size_rejects_product_wrap)
+{
+    size_t bytes;
+    message *m;
+
+    ck_assert_int_eq(cli_message_table_size(0, sizeof(char *), &bytes), CL_SUCCESS);
+    ck_assert_uint_eq(bytes, 0);
+    ck_assert_int_eq(cli_message_table_size(CLI_MAX_ALLOCATION / sizeof(char *),
+                                            sizeof(char *), &bytes),
+                     CL_SUCCESS);
+    ck_assert_uint_eq(bytes, CLI_MAX_ALLOCATION);
+    ck_assert_int_eq(cli_message_table_size(CLI_MAX_ALLOCATION / sizeof(char *) + 1,
+                                            sizeof(char *), &bytes),
+                     CL_ERESOURCE);
+    ck_assert_int_eq(cli_message_table_size(SIZE_MAX, sizeof(char *), &bytes), CL_ERESOURCE);
+    ck_assert_int_eq(cli_message_table_size(1, 0, &bytes), CL_EARG);
+    ck_assert_int_eq(cli_message_table_size(1, sizeof(char *), NULL), CL_EARG);
+
+    m = messageCreate();
+    ck_assert_ptr_nonnull(m);
+    messageAddArgument(m, "name=file");
+    ck_assert_uint_eq(m->numberOfArguments, 1);
+    messageSetEncoding(m, "base64");
+    ck_assert_int_eq(m->numberOfEncTypes, 1);
+    messageDestroy(m);
+}
+END_TEST
+
+START_TEST(test_message_header_admission_failures_are_fail_visible)
+{
+    cli_ctx ctx;
+    message *m;
+
+    memset(&ctx, 0, sizeof(ctx));
+    m = messageCreate();
+    ck_assert_ptr_nonnull(m);
+    messageSetCTX(m, &ctx);
+
+    /* Exercise the saturated pointer-table admission without allocating a
+     * SIZE_MAX-sized table. A failed header argument must taint the message
+     * and preserve the first incomplete reason for the outer scan. */
+    m->numberOfArguments = SIZE_MAX;
+    messageAddArgument(m, "name=file");
+    ck_assert(m->isTruncated);
+    ck_assert(ctx.scan_incomplete);
+    ck_assert_str_eq(ctx.scan_incomplete_reason,
+                     "MIME argument table exceeded its native representation");
+    messageDestroy(m);
+
+    memset(&ctx, 0, sizeof(ctx));
+    m = messageCreate();
+    ck_assert_ptr_nonnull(m);
+    messageSetCTX(m, &ctx);
+
+    /* The encoding table has the same bounded-admission contract. */
+    m->numberOfEncTypes = INT_MAX;
+    messageSetEncoding(m, "base64");
+    ck_assert(m->isTruncated);
+    ck_assert(ctx.scan_incomplete);
+    ck_assert_str_eq(ctx.scan_incomplete_reason,
+                     "MIME encoding table count is saturated");
+    messageDestroy(m);
+}
+END_TEST
+
+START_TEST(test_iconv_cache_table_size_rejects_product_wrap)
+{
+    size_t bytes;
+
+    ck_assert_int_eq(cli_iconv_cache_table_size(0, sizeof(void *), &bytes), CL_SUCCESS);
+    ck_assert_uint_eq(bytes, 0);
+    ck_assert_int_eq(cli_iconv_cache_table_size(CLI_MAX_ALLOCATION / sizeof(void *),
+                                                sizeof(void *), &bytes),
+                     CL_SUCCESS);
+    ck_assert_uint_eq(bytes, CLI_MAX_ALLOCATION);
+    ck_assert_int_eq(cli_iconv_cache_table_size(CLI_MAX_ALLOCATION / sizeof(void *) + 1,
+                                                sizeof(void *), &bytes),
+                     CL_ERESOURCE);
+    ck_assert_int_eq(cli_iconv_cache_table_size(SIZE_MAX, sizeof(void *), &bytes), CL_ERESOURCE);
+    ck_assert_int_eq(cli_iconv_cache_table_size(1, 0, &bytes), CL_EARG);
+    ck_assert_int_eq(cli_iconv_cache_table_size(1, sizeof(void *), NULL), CL_EARG);
 }
 END_TEST
 
@@ -335,6 +480,33 @@ START_TEST(test_u16_u8)
 }
 END_TEST
 
+START_TEST(test_utf16_to_utf8_rejects_length_overflow)
+{
+    /* This length makes length * 3 wrap to a tiny value on unsigned native
+     * arithmetic. The converter must reject it before reading the pointer. */
+    const size_t overflowing_length = SIZE_MAX / 3 + 1;
+    const size_t over_allocation_length =
+        (((size_t)CLI_MAX_ALLOCATION - 2) / 3 + 1) * 2;
+
+    ck_assert_ptr_null(cli_utf16_to_utf8((const char *)(uintptr_t)1,
+                                         overflowing_length, E_UTF16_LE));
+    ck_assert_ptr_null(cli_utf16_to_utf8((const char *)(uintptr_t)1,
+                                         over_allocation_length, E_UTF16_LE));
+}
+END_TEST
+
+START_TEST(test_utf16_helpers_reject_invalid_empty_boundaries)
+{
+    unsigned char output = 0;
+
+    ck_assert_ptr_null(u16_normalize_tobuffer('A', NULL, 0));
+    ck_assert_ptr_null(u16_normalize_tobuffer('A', &output, 0));
+    ck_assert_ptr_null(cli_utf16toascii(NULL, 2));
+    ck_assert_ptr_null(cli_utf16_to_utf8(NULL, 1, E_UTF16_LE));
+    ck_assert_ptr_null(cli_utf16_to_utf8(NULL, 2, E_UTF16_LE));
+}
+END_TEST
+
 Suite *test_str_suite(void)
 {
     Suite *s = suite_create("str");
@@ -358,6 +530,10 @@ Suite *test_str_suite(void)
     tc_str = tcase_create("str functions");
     suite_add_tcase(s, tc_str);
     tcase_add_test(tc_str, hex2str);
+    tcase_add_test(tc_str, test_str2hex_rejects_output_size_wrap);
+    tcase_add_test(tc_str, test_base64_decode_rejects_length_overflow);
+    tcase_add_test(tc_str, test_utf16_to_utf8_rejects_length_overflow);
+    tcase_add_test(tc_str, test_utf16_helpers_reject_invalid_empty_boundaries);
 
     tcase_add_loop_test(tc_str, test_u16_u8, 0, sizeof(u16_tests) / sizeof(u16_tests[0]));
 
@@ -368,7 +544,11 @@ Suite *test_str_suite(void)
     tcase_add_test(tc_str, test_message_addline_materialization_limit_is_fail_visible);
     tcase_add_test(tc_str, test_message_addstr_materialization_limit_is_fail_visible);
     tcase_add_test(tc_str, test_message_move_text_preserves_materialization_limit);
+    tcase_add_test(tc_str, test_message_addstr_deduplicated_blank_does_not_charge);
     tcase_add_test(tc_str, test_message_export_rejects_truncated_materialization);
+    tcase_add_test(tc_str, test_message_table_size_rejects_product_wrap);
+    tcase_add_test(tc_str, test_message_header_admission_failures_are_fail_visible);
+    tcase_add_test(tc_str, test_iconv_cache_table_size_rejects_product_wrap);
 
     return s;
 }

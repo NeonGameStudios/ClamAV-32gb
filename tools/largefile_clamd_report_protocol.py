@@ -7,16 +7,20 @@ a green service gate cannot accidentally omit a structured command family. It
 deliberately uses only Python's standard library.
 """
 
-import csv
 import hashlib
 import json
 import os
 import socket
 import struct
 import sys
+from pathlib import Path
+
+import largefile_acceptance_cases as acceptance_cases
+from largefile_service_workload_check import load_oracle as load_qualification_oracle, validate_outcome
 
 
 MAX_FRAME = 16 * 1024 * 1024
+MAX_LOGICAL_BYTES = 64 * 1024 * 1024 * 1024
 REPORT_FIELDS = (
     "status",
     "verdict",
@@ -57,11 +61,11 @@ def receive_report(sock):
     if frame_length > MAX_FRAME:
         fail(f"clamd report frame exceeds {MAX_FRAME} bytes")
     try:
-        report = json.loads(read_exact(sock, frame_length).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        report = acceptance_cases.load_json_object(
+            read_exact(sock, frame_length).decode("utf-8"), "clamd report"
+        )
+    except (UnicodeDecodeError, ValueError) as error:
         fail(f"clamd returned invalid report JSON: {error}")
-    if not isinstance(report, dict):
-        fail("clamd report JSON is not an object")
     terminator = struct.unpack("!I", read_exact(sock, 4))[0]
     if terminator != 0:
         fail("clamd report did not end with a zero-length frame")
@@ -69,23 +73,20 @@ def receive_report(sock):
 
 
 def load_oracle(path, role):
-    with open(path, newline="", encoding="utf-8") as stream:
-        rows = list(csv.reader(stream, delimiter="\t"))
-    if not rows or rows[0] != [
-        "role",
-        "expected_size",
-        "expected_sha256",
-        "expected_exit",
-        "expected_completion",
-        "expected_signature",
-        "expected_offset",
-        "expected_type",
-    ]:
-        fail("qualification oracle has an invalid header")
-    matches = [row for row in rows[1:] if row and row[0] == role]
-    if len(matches) != 1 or len(matches[0]) != 8:
+    oracle = load_qualification_oracle(Path(path))
+    if role not in oracle:
         fail(f"qualification oracle must contain one {role} row")
-    return matches[0]
+    size, digest, expected_exit, completion, signature, offset, file_type = oracle[role]
+    return [
+        role,
+        str(size),
+        digest,
+        str(expected_exit),
+        completion,
+        signature,
+        offset,
+        file_type,
+    ]
 
 
 def validate_input(path, oracle):
@@ -109,7 +110,9 @@ def validate_report(report, oracle, mode, expected_size):
     expected_exit = int(oracle[3])
     expected_completion = oracle[4]
     expected_signature = oracle[5]
+    expected_offset = oracle[6]
     expected_type = oracle[7]
+    validate_outcome(f"{mode} oracle", expected_exit, expected_completion, expected_signature)
     if expected_exit not in (0, 1, 2):
         fail(f"{mode} oracle has an unsupported expected exit status")
     if report.get("version") != 1:
@@ -124,16 +127,30 @@ def validate_report(report, oracle, mode, expected_size):
             fail(f"{mode} report field {field} is not a non-negative integer")
     if report["root_size"] != expected_size:
         fail(f"{mode} report root size does not match oracle")
+    if report.get("max_scan_size") != MAX_LOGICAL_BYTES:
+        fail(f"{mode} report max scan size is not the certified 64-GiB logical budget")
+    if report["logical_bytes"] > report["max_scan_size"]:
+        fail(f"{mode} report exceeds its declared logical-byte budget")
     last_alert = report.get("last_alert")
     if expected_signature == "-":
         if last_alert not in (None, ""):
             fail(f"{mode} clean oracle has an unexpected alert")
+        if report.get("last_alert_offset") is not None:
+            fail(f"{mode} clean oracle has an unexpected alert offset")
         if report.get("verdict") not in (0, 1):
             fail(f"{mode} clean oracle has an unexpected verdict")
     elif last_alert not in (expected_signature, f"{expected_signature}.UNOFFICIAL"):
         fail(f"{mode} report alert does not exactly match the oracle")
-    if expected_exit in (0, 1) and report["status"] != 0:
-        fail(f"{mode} report status is non-success for expected exit {expected_exit}")
+    elif report.get("verdict") not in (2, 3):
+        fail(f"{mode} detection report does not carry a non-clean verdict")
+    elif type(report.get("last_alert_offset")) is not int or report["last_alert_offset"] < 0:
+        fail(f"{mode} detection report does not carry a native-width alert offset")
+    elif report["last_alert_offset"] != int(expected_offset):
+        fail(f"{mode} report alert offset does not exactly match the oracle")
+    if expected_completion == "DETECTION_TERMINATED" and report["status"] not in (0, 1):
+        fail(f"{mode} report status is invalid for a detection")
+    if expected_completion == "COMPLETE" and report["status"] != 0:
+        fail(f"{mode} report status is non-success for expected clean result")
     if expected_exit == 2 and report["status"] == 0:
         fail(f"{mode} report status is clean for expected error exit 2")
     if expected_completion == "COMPLETE":
@@ -215,6 +232,17 @@ def main(argv):
     finally:
         sock.close()
     validate_report(report, oracle, mode, expected_size)
+    target = report.get("target") or scan_file
+    completion = report.get("completion")
+    if completion == "DETECTION_TERMINATED":
+        alert = report.get("last_alert")
+        print(f"{target}: {alert} FOUND")
+        if isinstance(report.get("last_alert_offset"), int):
+            print(f"signature {alert} matched at {report['last_alert_offset']}")
+    elif completion == "COMPLETE":
+        print(f"{target}: OK")
+    else:
+        print(f"{target}: INCOMPLETE ({report.get('reason', 'unknown')})")
     with open(output_path, "w", encoding="utf-8") as stream:
         json.dump(report, stream, separators=(",", ":"), sort_keys=True)
         stream.write("\n")

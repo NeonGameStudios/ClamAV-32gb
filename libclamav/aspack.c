@@ -46,6 +46,7 @@
 #define ASPACK_OEP_OFFSET_212 0x39b
 #define ASPACK_OEP_OFFSET_OTHER 0x401
 #define ASPACK_OEP_OFFSET_242 0x40d
+#define ASPACK_BLOCK_BUFFER_TAIL 0x10eU
 
 struct DICT_HELPER {
     uint32_t *starts;
@@ -66,7 +67,73 @@ struct ASPK {
     int dict_ok;
     uint8_t array2[758];
     uint8_t array1[19];
+    cli_ctx *ctx;
+    uint32_t ticks;
 };
+
+static int aspack_checktimelimit(struct ASPK *stream)
+{
+    if (stream->ctx == NULL)
+        return 0;
+
+    if (!(++stream->ticks & 0xfffU) || stream->ticks == 0) {
+        if (cli_checktimelimit(stream->ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(stream->ctx, "Aspack decompression reached the configured time limit");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+cl_error_t cli_aspack_block_buffer_size(uint32_t block_size, size_t *buffer_size)
+{
+    uint64_t required;
+
+    if (buffer_size == NULL)
+        return CL_EARG;
+
+    required = (uint64_t)block_size + (uint64_t)ASPACK_BLOCK_BUFFER_TAIL;
+    if (required > (uint64_t)SIZE_MAX || required > (uint64_t)CLI_MAX_ALLOCATION)
+        return CL_ERESOURCE;
+
+    *buffer_size = (size_t)required;
+    return CL_SUCCESS;
+}
+
+int cli_aspack_init_array_step(uint8_t multiplier, uint32_t current, uint32_t *next)
+{
+    uint32_t increment;
+
+    if (next == NULL || multiplier >= 32)
+        return -1;
+
+    increment = UINT32_C(1) << multiplier;
+    if (current > UINT32_MAX - increment)
+        return -1;
+
+    *next = current + increment;
+    return 0;
+}
+
+int cli_aspack_entry_window_offset(uint32_t entry_offset, uint32_t adjustment,
+                                   size_t available, size_t needed, size_t *offset)
+{
+    size_t base;
+
+    if (offset == NULL)
+        return -1;
+
+    base = (size_t)entry_offset;
+    if (base > available || (size_t)adjustment > available - base)
+        return -1;
+
+    *offset = base + (size_t)adjustment;
+    if (needed > available - *offset)
+        return -1;
+
+    return 0;
+}
 
 static inline int readstream(struct ASPK *stream)
 {
@@ -279,6 +346,8 @@ static int decrypt(struct ASPK *stream, uint8_t *stuff, uint32_t size, uint8_t *
 
     cli_dbgmsg("Aspack: decrypt size:%x\n", size);
     while (counter < size) {
+        if (aspack_checktimelimit(stream))
+            return 0;
         gen = getdec(stream, 0, &oob);
         if (oob) return 0;
         if (gen < 256) { /* implied within bounds */
@@ -337,6 +406,8 @@ static int decrypt(struct ASPK *stream, uint8_t *stuff, uint32_t size, uint8_t *
 
         if (!backbytes || backbytes > counter || backsize > size - counter) return 0;
         while (backsize--) {
+            if (aspack_checktimelimit(stream))
+                return 0;
             output[counter] = output[counter - backbytes];
             counter++;
         }
@@ -361,13 +432,16 @@ static int decomp_block(struct ASPK *stream, uint32_t size, uint8_t *stuff, uint
     stream.dict_helper[n].size   = sz;                             \
     wrkbuf                       = &wrkbuf[sz * sizeof(uint32_t) + 0x100];
 
-int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections, uint16_t sectcount, uint32_t ep, uint32_t base, int f, aspack_version_t version)
+int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections, uint16_t sectcount, uint32_t ep, uint32_t base, int f, aspack_version_t version, cli_ctx *ctx)
 {
     struct ASPK stream;
     uint32_t i = 0, j = 0;
     uint8_t *blocks    = NULL, *wrkbuf;
     uint32_t block_rva = 1, block_size;
+    int table_error = 0;
+    size_t block_buffer_size;
     struct cli_exe_section *outsects;
+    size_t blocks_offset_in_image, init_offset, comp_offset, wrkbuf_offset_in_image, oep_offset_in_image;
 
     uint32_t blocks_offset, stream_init_multiplier_offset, comp_block_offset, wrkbuf_offset, oep_offset;
 
@@ -401,7 +475,17 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
             return 0;
     }
 
-    blocks = image + ep + blocks_offset;
+    if (image == NULL || sections == NULL || sectcount == 0 ||
+        cli_aspack_entry_window_offset(ep, blocks_offset, size, 8, &blocks_offset_in_image) < 0 ||
+        cli_aspack_entry_window_offset(ep, comp_block_offset, size, 0x72, &comp_offset) < 0 ||
+        cli_aspack_entry_window_offset(ep, wrkbuf_offset, size, 1, &wrkbuf_offset_in_image) < 0 ||
+        cli_aspack_entry_window_offset(ep, oep_offset, size, 4, &oep_offset_in_image) < 0) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "Aspack entry metadata window is invalid");
+        return 0;
+    }
+
+    blocks = image + blocks_offset_in_image;
 
     if (!(wrkbuf = calloc(0x1800, sizeof(uint8_t)))) {
         cli_dbgmsg("Aspack: Unable to allocate dictionary\n");
@@ -413,35 +497,56 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
     INIT_DICT_HELPER(2, 8);   /* dictionary + db4 -> dictionary + dd4 */
     INIT_DICT_HELPER(3, 19);  /* dictionary + ed4 -> dictionary + f20 */
     stream.decrypt_dict = wrkbuf;
+    stream.ctx          = ctx;
+    stream.ticks        = 0;
 
     stream.hash = 0x10000;
 
     for (i = 0; i < 58; i++) {
         stream.init_array[i] = j;
-        if (ep + i + stream_init_multiplier_offset < size) {
-            j += (1 << image[ep + i + stream_init_multiplier_offset]);
+        if (cli_aspack_entry_window_offset(ep, stream_init_multiplier_offset, size, 0, &init_offset) == 0 &&
+            i < size - init_offset) {
+            if (cli_aspack_init_array_step(image[init_offset + i], j, &j) < 0) {
+                table_error = 1;
+                if (ctx)
+                    cli_mark_scan_incomplete(ctx, "Aspack stream-init multiplier is out of range or overflows");
+                break;
+            }
         }
+    }
+
+    if (table_error) {
+        free(stream.dict_helper[0].starts);
+        return 0;
     }
 
     memset(stream.array1, 0, sizeof(stream.array1));
     memset(stream.array2, 0, sizeof(stream.array2));
 
     i = 0;
-    while (CLI_ISCONTAINED(image, size, blocks, 8) && (block_rva = cli_readint32(blocks)) && (block_size = cli_readint32(blocks + 4)) && CLI_ISCONTAINED(image, size, image + block_rva, block_size)) {
+    while (CLI_ISCONTAINED(image, size, blocks, 8) && (block_rva = cli_readint32(blocks)) && (block_size = cli_readint32(blocks + 4)) && CLI_ISCONTAINED_0_TO(size, block_rva, block_size)) {
+
+        if (aspack_checktimelimit(&stream))
+            break;
 
         cli_dbgmsg("Aspack: unpacking block rva:%x - sz:%x\n", block_rva, block_size);
-        wrkbuf = (uint8_t *)cli_max_calloc(block_size + 0x10e, sizeof(uint8_t));
+        if (cli_aspack_block_buffer_size(block_size, &block_buffer_size) != CL_SUCCESS) {
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "Aspack block buffer exceeds allocation limits");
+            break;
+        }
+        wrkbuf = (uint8_t *)cli_max_calloc(block_buffer_size, sizeof(uint8_t));
 
         if (!wrkbuf) {
             cli_dbgmsg("Aspack: Null work buff\n");
             break;
         }
         stream.input = wrkbuf;
-        stream.iend  = &wrkbuf[block_size + 0x10e];
+        stream.iend  = &wrkbuf[block_buffer_size];
 
         memcpy(wrkbuf, image + block_rva, block_size);
 
-        if (!decomp_block(&stream, block_size, &image[ep + comp_block_offset], image + block_rva)) {
+        if (!decomp_block(&stream, block_size, &image[comp_offset], image + block_rva)) {
             cli_dbgmsg("Aspack: decomp_block failed\n");
             free(wrkbuf);
             break;
@@ -455,7 +560,7 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
                 uint8_t curbyte = image[block_rva + i];
                 if (curbyte == 0xe8 || curbyte == 0xe9) {
                     wrkbuf = &image[block_rva + i + 1];
-                    if (*wrkbuf == image[ep + wrkbuf_offset]) {
+                    if (*wrkbuf == image[wrkbuf_offset_in_image]) {
                         uint32_t target = cli_readint32(wrkbuf) & 0xffffff00;
                         CLI_ROL(target, 0x18);
                         cli_writeint32(wrkbuf, target - i);
@@ -466,21 +571,43 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
             }
         }
         if (version == ASPACK_VER_212) {
+            if ((size_t)(blocks - image) > (size_t)size - 8U) {
+                table_error = 1;
+                break;
+            }
             blocks += 8;
         } else {
+            if (size < 12U || (size_t)(blocks - image) > (size_t)size - 12U) {
+                table_error = 1;
+                break;
+            }
             blocks += 12;
+            if (!CLI_ISCONTAINED(image, size, blocks, 8)) {
+                table_error = 1;
+                break;
+            }
             block_size = cli_readint32(blocks + 4);
             while (!((block_size + 0x10e) & 0xffffffff)) {
+                if ((size_t)(blocks - image) > (size_t)size - 12U) {
+                    table_error = 1;
+                    break;
+                }
                 blocks += 12;
+                if (!CLI_ISCONTAINED(image, size, blocks, 8)) {
+                    table_error = 1;
+                    break;
+                }
                 block_size = cli_readint32(blocks + 4);
             }
+            if (table_error)
+                break;
         }
     }
 
     cli_dbgmsg("Aspack: leaving loop all uncompressed\n");
 
     free(stream.dict_helper[0].starts);
-    if (block_rva) {
+    if (block_rva || table_error) {
         cli_dbgmsg("Aspack: unpacking failure\n");
         return 0;
     }
@@ -490,7 +617,14 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
     }
     if (!(outsects = cli_max_malloc(sizeof(struct cli_exe_section) * sectcount))) {
         cli_dbgmsg("Aspack: OOM - rebuild failed\n");
-        cli_writen(f, image, size);
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "Aspack fallback output reached the configured time limit");
+            return 0;
+        }
+        if (cli_writen(f, image, size) != size) {
+            cli_mark_scan_incomplete(ctx, "Aspack fallback output could not be written completely");
+            return 0;
+        }
         return 1; /* No whatsoheader - won't infloop in pe.c */
     }
     memcpy(outsects, sections, sizeof(struct cli_exe_section) * sectcount);
@@ -499,9 +633,18 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
         outsects[i].rsz = outsects[i].vsz;
     }
 
-    if (!cli_rebuildpe((char *)image, outsects, sectcount, base, cli_readint32(image + ep + oep_offset), 0, 0, f)) {
+    if (!cli_rebuildpe_ctx(ctx, (char *)image, outsects, sectcount, base, cli_readint32(image + oep_offset_in_image), 0, 0, f)) {
         cli_dbgmsg("Aspack: rebuild failed\n");
-        cli_writen(f, image, size);
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "Aspack fallback output reached the configured time limit");
+            free(outsects);
+            return 0;
+        }
+        if (cli_writen(f, image, size) != size) {
+            cli_mark_scan_incomplete(ctx, "Aspack fallback output could not be written completely");
+            free(outsects);
+            return 0;
+        }
     } else {
         cli_dbgmsg("Aspack: successfully rebuilt\n");
     }

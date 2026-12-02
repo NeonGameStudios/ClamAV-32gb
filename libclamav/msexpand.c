@@ -71,6 +71,14 @@ struct msexp_hdr {
 #pragma pack
 #endif
 
+static cl_error_t msexpand_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
 #define B_SIZE 4096
 #define RW_SIZE 2048
 
@@ -91,6 +99,9 @@ struct msexp_hdr {
         cli_mark_scan_incomplete(ctx, "MSEXPAND output exceeded its declared size");          \
         return CL_EFORMAT;                                                                     \
     }                                                                                         \
+    status = msexpand_checktimelimit(ctx, "MSEXPAND output reached the configured time limit"); \
+    if (status != CL_SUCCESS)                                                                   \
+        return status;                                                                          \
     ret = cli_writen(ofd, wbuff, w);                                                          \
     if (ret == (size_t)-1 || (unsigned int)ret != w) {                                        \
         cli_mark_scan_incomplete(ctx, "MSEXPAND output could not be written completely");     \
@@ -98,8 +109,18 @@ struct msexp_hdr {
     }                                                                                         \
     wbytes += w;                                                                              \
     if (wbytes == fsize)                                                                      \
-        return CL_SUCCESS;                                                                    \
+        return msexpand_reconcile_status(ctx, CL_SUCCESS);                                    \
     w = 0;
+
+static cl_error_t msexpand_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
 
 cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
 {
@@ -109,12 +130,34 @@ cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
     const unsigned char *rbuff = NULL; // rbuff will be set to a real address by READBYTES
                                        // in the first iteration of the loop.
     unsigned int j = B_SIZE - 16, k, l, r = 0, w = 0, rbytes = 0, wbytes = 0;
-    fmap_t *map   = ctx->fmap;
-    off_t cur_off = sizeof(*hdr);
+    fmap_t *map;
+    size_t cur_off = sizeof(*hdr);
     unsigned int fsize;
     cl_error_t status;
     size_t ret;
 
+    if (ctx == NULL) {
+        cli_dbgmsg("MSEXPAND: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "MSEXPAND input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL) {
+        cli_dbgmsg("MSEXPAND: owning engine was NULL\n");
+        return CL_ENULLARG;
+    }
+
+    status = msexpand_checktimelimit(ctx, "MSEXPAND inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
+    if (map->len < sizeof(*hdr)) {
+        cli_mark_scan_incomplete(ctx, "MSEXPAND header is truncated");
+        return CL_EPARSE;
+    }
     if (!(hdr = fmap_need_off_once(map, 0, sizeof(*hdr)))) {
         cli_mark_scan_incomplete(ctx, "MSEXPAND header could not be read completely");
         return CL_EREAD;
@@ -122,6 +165,7 @@ cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
 
     if (EC32(hdr->magic1) != MAGIC1 || EC32(hdr->magic2) != MAGIC2 || EC16(hdr->magic3) != MAGIC3) {
         cli_dbgmsg("MSEXPAND: Not supported file format\n");
+        cli_mark_scan_incomplete(ctx, "MSEXPAND header has invalid magic");
         return CL_EFORMAT;
     }
 
@@ -143,6 +187,9 @@ cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
 
     memset(buff, 0, B_SIZE);
     while (1) {
+        status = msexpand_checktimelimit(ctx, "MSEXPAND traversal reached the configured time limit");
+        if (status != CL_SUCCESS)
+            return status;
 
         if (!rbytes || (r == rbytes)) {
             READBYTES;
@@ -183,6 +230,9 @@ cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
                 k += (l & 0xf0) << 4;
                 l = (l & 0x0f) + 3;
                 while (l--) {
+                    status = msexpand_checktimelimit(ctx, "MSEXPAND back-reference traversal reached the configured time limit");
+                    if (status != CL_SUCCESS)
+                        return status;
                     if (w == RW_SIZE) {
                         WRITEBYTES;
                     }
@@ -207,5 +257,5 @@ cl_error_t cli_msexpand(cli_ctx *ctx, int ofd, uint64_t *temporary_reserved)
         return CL_EPARSE;
     }
 
-    return CL_SUCCESS;
+    return msexpand_reconcile_status(ctx, CL_SUCCESS);
 }

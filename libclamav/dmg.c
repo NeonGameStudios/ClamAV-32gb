@@ -64,22 +64,54 @@
 #endif
 
 #define DMG_STREAM_CHUNK_SIZE (64U * 1024U)
+#define DMG_SORT_RUN_BYTES (4U * 1024U * 1024U)
+#define DMG_SORT_IO_RECORDS 256U
 
 struct dmg_xml_scan_state {
     unsigned int mishblocknum;
-    struct dmg_mish_with_stripes *mish_list;
-    struct dmg_mish_with_stripes *mish_list_tail;
+    unsigned int file;
+    char *dirname;
+    uint64_t dataForkOffset;
+    uint64_t dataForkLength;
+};
+
+struct dmg_sort_reader {
+    fmap_t *map;
+    uint64_t base;
+    uint64_t next;
+    uint64_t end;
+    size_t position;
+    size_t count;
+    struct dmg_block_data records[DMG_SORT_IO_RECORDS];
+};
+
+struct dmg_sort_writer {
+    cli_ctx *ctx;
+    int fd;
+    size_t count;
+    uint64_t total;
+    struct dmg_block_data records[DMG_SORT_IO_RECORDS];
 };
 
 static int dmg_extract_xml(cli_ctx *, char *, struct dmg_koly_block *);
 static int dmg_parse_mish_bytes(cli_ctx *, unsigned int *, uint8_t *, size_t,
                                 struct dmg_mish_with_stripes *);
+static int dmg_parse_mish_stream(cli_ctx *, unsigned int *, int, size_t,
+                                 struct dmg_mish_with_stripes *);
 static int dmg_decode_mish_fd(cli_ctx *, unsigned int *, int, struct dmg_mish_with_stripes *);
 static cl_error_t dmg_mish_decoded_cb(int, const char *, cli_ctx *, void *);
 static int cmp_mish_stripes(const void *stripe_a, const void *stripe_b);
+static int cmp_mish_stripes_be(const void *stripe_a, const void *stripe_b);
+int cli_dmg_external_sort_stripes(cli_ctx *, struct dmg_mish_with_stripes *);
 static int dmg_track_sectors(uint64_t *, uint8_t *, uint32_t, uint32_t, uint64_t);
+static int dmg_prepare_stripe(cli_ctx *, struct dmg_mish_with_stripes *, uint32_t,
+                              struct dmg_block_data *, uint64_t, uint64_t);
 static int dmg_handle_mish(cli_ctx *, unsigned int, char *, uint64_t, uint64_t,
                            struct dmg_mish_with_stripes *);
+static int dmg_read_stream_stripe(cli_ctx *, struct dmg_mish_with_stripes *, uint32_t,
+                                  struct dmg_block_data *);
+static const struct dmg_block_data *dmg_current_stripe(const struct dmg_mish_with_stripes *, uint32_t);
+static void dmg_release_mish(struct dmg_mish_with_stripes *);
 
 static int dmg_cleanup_temp_dir(cli_ctx *ctx, char **dirname, int status)
 {
@@ -88,9 +120,14 @@ static int dmg_cleanup_temp_dir(cli_ctx *ctx, char **dirname, int status)
 
     if (!ctx->engine->keeptmp && cli_rmdirs(*dirname) != 0) {
         cli_mark_scan_incomplete(ctx, "DMG temporary directory could not be removed");
-        if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
+
+    /* A required DMG operation may have preserved a sticky incomplete state
+     * while the outer parser continued far enough to reach cleanup. Direct
+     * callers must not observe a clean result after that partial inspection. */
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
 
     free(*dirname);
     *dirname = NULL;
@@ -124,6 +161,17 @@ static const uint8_t *dmg_map_window(cli_ctx *ctx, uint64_t offset, uint64_t rem
     return window;
 }
 
+static cl_error_t
+dmg_readn_full(int fd, void *buffer, size_t length)
+{
+    size_t read_length = cli_readn(fd, buffer, length);
+
+    if (read_length == length)
+        return CL_SUCCESS;
+
+    return read_length == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+}
+
 static int dmg_expected_output(cli_ctx *ctx, uint32_t index, uint64_t sector_count, uint64_t *expected)
 {
     if (!expected || sector_count > UINT64_MAX / DMG_SECTOR_SIZE) {
@@ -142,6 +190,10 @@ static int dmg_write_checked(cli_ctx *ctx, int fd, const uint8_t *buffer, size_t
     if (!written || !buffer || *written > expected || (uint64_t)length > expected - *written) {
         cli_mark_scan_incomplete(ctx, reason);
         return CL_EPARSE;
+    }
+    if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "DMG reconstructed output reached the configured time limit");
+        return CL_ETIMEOUT;
     }
     if (length != 0 && cli_writen(fd, buffer, length) != length) {
         cli_mark_scan_incomplete(ctx, "DMG reconstructed output could not be written completely");
@@ -163,15 +215,20 @@ int cli_scandmg(cli_ctx *ctx)
     size_t pos = 0;
     size_t trailer_read;
     char *dirname;
-    unsigned int file = 0;
-    struct dmg_mish_with_stripes *mish_list;
     static const struct key_entry dmg_xml_keys[] = {
         {"data", "DMGData", MSXML_SCAN_B64}};
 
-    if (!ctx || !ctx->fmap) {
-        cli_errmsg("cli_scandmg: Invalid context\n");
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_errmsg("cli_scandmg: Invalid context\n");
+        cli_mark_scan_incomplete(ctx, "DMG input map is unavailable");
+        return CL_EPARSE;
     }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
 
     maplen = ctx->fmap->len;
     if (maplen <= 512) {
@@ -274,39 +331,24 @@ int cli_scandmg(cli_ctx *ctx)
     }
 
     memset(&xml_state, 0, sizeof(xml_state));
+    xml_state.dirname        = dirname;
+    xml_state.dataForkOffset = hdr.dataForkOffset;
+    xml_state.dataForkLength = hdr.dataForkLength;
     memset(&mxctx, 0, sizeof(mxctx));
     mxctx.decoded_cb       = dmg_mish_decoded_cb;
-    mxctx.decoded_max_size = DMG_XML_PARSE_MAX_SIZE;
+    /* The decoded value is written to a temporary spool and admitted against
+     * the shared temporary quota. DMG validates its fixed-width blkx records
+     * from that spool instead of imposing an independent small cap. */
+    mxctx.decoded_max_size = 0;
     mxctx.scan_data        = &xml_state;
     ret                    = cli_msxml_parse_document_streaming(ctx, xml_map, dmg_xml_keys,
                                                                 sizeof(dmg_xml_keys) / sizeof(dmg_xml_keys[0]),
                                                                 MSXML_FLAG_FAIL_INCOMPLETE, &mxctx);
     free_duplicate_fmap(xml_map);
 
-    mish_list = xml_state.mish_list;
-    if (ret == CL_CLEAN && mish_list == NULL) {
+    if (ret == CL_CLEAN && xml_state.mishblocknum == 0) {
         cli_mark_scan_incomplete(ctx, "DMG XML did not provide any decodable blkx metadata");
         ret = CL_EPARSE;
-    }
-
-    /* Reconstruct and scan each parsed partition. */
-    while (ret == CL_CLEAN && mish_list != NULL) {
-        struct dmg_mish_with_stripes *next = mish_list->next;
-
-        ret = dmg_handle_mish(ctx, file++, dirname, hdr.dataForkOffset,
-                              hdr.dataForkLength, mish_list);
-        free(mish_list->mish);
-        free(mish_list);
-        mish_list = next;
-    }
-
-    /* Free parsed metadata that was not reached after a failure or detection. */
-    while (mish_list != NULL) {
-        struct dmg_mish_with_stripes *next = mish_list->next;
-
-        free(mish_list->mish);
-        free(mish_list);
-        mish_list = next;
     }
 
     return dmg_cleanup_temp_dir(ctx, &dirname, ret);
@@ -324,9 +366,13 @@ static int dmg_parse_mish_bytes(cli_ctx *ctx, unsigned int *mishblocknum, uint8_
     if (!ctx || !mishblocknum || !decoded || !mish_set)
         return CL_ENULLARG;
 
-    mish_set->mish    = NULL;
-    mish_set->stripes = NULL;
-    mish_set->next    = NULL;
+    mish_set->mish          = NULL;
+    mish_set->stripes       = NULL;
+    mish_set->next          = NULL;
+    mish_set->metadata_map  = NULL;
+    mish_set->metadata_fd   = -1;
+    mish_set->metadata_len  = 0;
+    mish_set->current_valid = 0;
     (*mishblocknum)++;
 
     dmg_parsemsg("dmg_parse_mish_bytes: decoded block %u is %lu bytes\n",
@@ -412,7 +458,180 @@ static int dmg_parse_mish_bytes(cli_ctx *ctx, unsigned int *mishblocknum, uint8_
         return CL_EFORMAT;
     }
 
+    /* Keep the retained legacy array in host order.  dmg_handle_mish()
+     * traverses it more than once (ordering, geometry, and reconstruction),
+     * so converting in the traversal helper would byte-swap valid values on
+     * every pass after the first.  Streamed metadata is converted by
+     * dmg_read_stream_stripe() as each record is read instead. */
+    for (i = 0; i < mish_set->mish->blockDataCount; i++) {
+        struct dmg_block_data *stripe = &mish_set->stripes[i];
+
+        stripe->type        = be32_to_host(stripe->type);
+        stripe->startSector = be64_to_host(stripe->startSector);
+        stripe->sectorCount = be64_to_host(stripe->sectorCount);
+        stripe->dataOffset  = be64_to_host(stripe->dataOffset);
+        stripe->dataLength  = be64_to_host(stripe->dataLength);
+    }
+
     return CL_CLEAN;
+}
+
+static int dmg_read_stream_stripe(cli_ctx *ctx, struct dmg_mish_with_stripes *mish_set,
+                                  uint32_t index, struct dmg_block_data *stripe)
+{
+    uint64_t offset;
+    size_t read_result;
+
+    if (!ctx || !mish_set || !mish_set->metadata_map || !mish_set->mish || !stripe ||
+        index >= mish_set->mish->blockDataCount)
+        return CL_ENULLARG;
+
+    if ((uint64_t)sizeof(struct dmg_mish_block) > UINT64_MAX -
+                                                    (uint64_t)index * sizeof(struct dmg_block_data)) {
+        cli_mark_scan_incomplete(ctx, "DMG blkx stripe offset overflowed");
+        return CL_EPARSE;
+    }
+    offset = (uint64_t)sizeof(struct dmg_mish_block) +
+             (uint64_t)index * (uint64_t)sizeof(struct dmg_block_data);
+    if (offset > (uint64_t)SIZE_MAX) {
+        cli_mark_scan_incomplete(ctx, "DMG blkx stripe metadata offset is not addressable");
+        return CL_EPARSE;
+    }
+    read_result = fmap_readn_full(mish_set->metadata_map, stripe, (size_t)offset, sizeof(*stripe));
+    if (read_result != sizeof(*stripe)) {
+        cli_mark_scan_incomplete(ctx, "DMG blkx stripe metadata could not be read completely");
+        return read_result == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+    }
+
+    stripe->type        = be32_to_host(stripe->type);
+    stripe->startSector = be64_to_host(stripe->startSector);
+    stripe->sectorCount = be64_to_host(stripe->sectorCount);
+    stripe->dataOffset  = be64_to_host(stripe->dataOffset);
+    stripe->dataLength  = be64_to_host(stripe->dataLength);
+    return CL_CLEAN;
+}
+
+static int dmg_parse_mish_stream(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
+                                 size_t decoded_len, struct dmg_mish_with_stripes *mish_set)
+{
+    static const uint8_t mish_magic[4] = {0x6d, 0x69, 0x73, 0x68};
+    struct dmg_mish_block header;
+    struct dmg_block_data stripe;
+    uint64_t expected_len;
+    uint32_t i;
+    unsigned int end_count = 0;
+    int ret;
+
+    if (!ctx || !mishblocknum || fd < 0 || !mish_set || decoded_len < sizeof(header))
+        return CL_ENULLARG;
+
+    memset(mish_set, 0, sizeof(*mish_set));
+    mish_set->metadata_fd  = fd;
+    mish_set->metadata_len = decoded_len;
+    mish_set->metadata_map = fmap_new(fd, 0, decoded_len, "dmg-mish", NULL);
+    if (!mish_set->metadata_map) {
+        cli_mark_scan_incomplete(ctx, "DMG decoded mish spool could not be exposed through a bounded fmap");
+        return CL_ERESOURCE;
+    }
+    if (fmap_readn(mish_set->metadata_map, &header, 0, sizeof(header)) != sizeof(header)) {
+        cli_mark_scan_incomplete(ctx, "DMG decoded mish header could not be read completely");
+        dmg_release_mish(mish_set);
+        return CL_EREAD;
+    }
+
+    (*mishblocknum)++;
+    if (memcmp(&header.magic, mish_magic, sizeof(mish_magic)) != 0) {
+        cli_dbgmsg("dmg_parse_mish_stream: block %u does not have mish magic\n", *mishblocknum);
+        dmg_release_mish(mish_set);
+        return CL_EFORMAT;
+    }
+
+    header.startSector    = be64_to_host(header.startSector);
+    header.sectorCount    = be64_to_host(header.sectorCount);
+    header.dataOffset     = be64_to_host(header.dataOffset);
+    header.blockDataCount = be32_to_host(header.blockDataCount);
+    if (header.blockDataCount == 0) {
+        cli_dbgmsg("dmg_parse_mish_stream: block %u has no stripe records\n", *mishblocknum);
+        dmg_release_mish(mish_set);
+        return CL_EFORMAT;
+    }
+
+    expected_len = (uint64_t)sizeof(struct dmg_mish_block) +
+                   (uint64_t)header.blockDataCount * (uint64_t)sizeof(struct dmg_block_data);
+    if (expected_len != (uint64_t)decoded_len) {
+        cli_dbgmsg("dmg_parse_mish_stream: block %u has an invalid decoded length\n", *mishblocknum);
+        dmg_release_mish(mish_set);
+        return CL_EFORMAT;
+    }
+
+    mish_set->mish = cli_max_malloc(sizeof(header));
+    if (!mish_set->mish) {
+        cli_mark_scan_incomplete(ctx, "DMG decoded mish header could not be allocated");
+        dmg_release_mish(mish_set);
+        return CL_EMEM;
+    }
+    *mish_set->mish = header;
+
+    for (i = 0; i < header.blockDataCount; i++) {
+        if ((i & 0xfffU) == 0 && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG blkx metadata validation reached the configured time limit");
+            dmg_release_mish(mish_set);
+            return CL_ETIMEOUT;
+        }
+
+        ret = dmg_read_stream_stripe(ctx, mish_set, i, &stripe);
+        if (ret != CL_CLEAN) {
+            dmg_release_mish(mish_set);
+            return ret;
+        }
+        if (stripe.type != DMG_STRIPE_END)
+            continue;
+
+        end_count++;
+        if (end_count != 1 || i + 1 != header.blockDataCount || stripe.sectorCount != 0 ||
+            stripe.dataLength != 0) {
+            cli_dbgmsg("dmg_parse_mish_stream: block %u has an invalid or non-terminal END stripe\n", *mishblocknum);
+            dmg_release_mish(mish_set);
+            return CL_EFORMAT;
+        }
+    }
+
+    if (end_count != 1) {
+        cli_dbgmsg("dmg_parse_mish_stream: block %u has no terminal END stripe\n", *mishblocknum);
+        dmg_release_mish(mish_set);
+        return CL_EFORMAT;
+    }
+
+    fmap_release_unlocked(mish_set->metadata_map);
+    return CL_CLEAN;
+}
+
+static const struct dmg_block_data *dmg_current_stripe(const struct dmg_mish_with_stripes *mish_set,
+                                                       uint32_t index)
+{
+    if (!mish_set)
+        return NULL;
+    if (mish_set->stripes)
+        return &mish_set->stripes[index];
+    if (mish_set->current_valid && mish_set->current_index == index)
+        return &mish_set->current_stripe;
+    return NULL;
+}
+
+static void dmg_release_mish(struct dmg_mish_with_stripes *mish_set)
+{
+    if (!mish_set)
+        return;
+    if (mish_set->metadata_map) {
+        fmap_free(mish_set->metadata_map);
+        mish_set->metadata_map = NULL;
+    }
+    free(mish_set->mish);
+    mish_set->mish          = NULL;
+    mish_set->stripes       = NULL;
+    mish_set->metadata_fd   = -1;
+    mish_set->metadata_len  = 0;
+    mish_set->current_valid = 0;
 }
 
 static int dmg_decode_mish_fd(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
@@ -421,7 +640,7 @@ static int dmg_decode_mish_fd(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
     STATBUF statbuf;
     uint8_t *decoded;
     size_t decoded_len;
-    size_t nread;
+    cl_error_t read_status;
 
     if (!ctx || !mishblocknum || fd < 0 || !mish_set)
         return CL_ENULLARG;
@@ -429,12 +648,19 @@ static int dmg_decode_mish_fd(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
         cli_mark_scan_incomplete(ctx, "DMG decoded mish spool could not be sized");
         return CL_ESTAT;
     }
-    if (statbuf.st_size == 0 || (uint64_t)statbuf.st_size > DMG_XML_PARSE_MAX_SIZE) {
-        cli_mark_scan_incomplete(ctx, "DMG decoded mish metadata exceeds its 64 MiB per-block limit");
+    if (statbuf.st_size == 0) {
+        cli_mark_scan_incomplete(ctx, "DMG decoded mish metadata is empty");
         return CL_EFORMAT;
+    }
+    if ((uint64_t)statbuf.st_size > (uint64_t)SIZE_MAX) {
+        cli_mark_scan_incomplete(ctx, "DMG decoded mish metadata exceeds the addressable fmap range");
+        return CL_ERESOURCE;
     }
 
     decoded_len = (size_t)statbuf.st_size;
+    if ((uint64_t)decoded_len > (uint64_t)DMG_MISH_SORT_MAX_SIZE)
+        return dmg_parse_mish_stream(ctx, mishblocknum, fd, decoded_len, mish_set);
+
     decoded     = cli_max_malloc(decoded_len);
     if (!decoded) {
         cli_mark_scan_incomplete(ctx, "DMG decoded mish metadata could not be allocated");
@@ -446,11 +672,11 @@ static int dmg_decode_mish_fd(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
         cli_mark_scan_incomplete(ctx, "DMG decoded mish spool could not be rewound");
         return CL_ESEEK;
     }
-    nread = cli_readn(fd, decoded, decoded_len);
-    if (nread == (size_t)-1 || nread != decoded_len) {
+    read_status = dmg_readn_full(fd, decoded, decoded_len);
+    if (read_status != CL_SUCCESS) {
         free(decoded);
         cli_mark_scan_incomplete(ctx, "DMG decoded mish spool could not be read completely");
-        return CL_EREAD;
+        return read_status;
     }
 
     return dmg_parse_mish_bytes(ctx, mishblocknum, decoded, decoded_len, mish_set);
@@ -459,39 +685,39 @@ static int dmg_decode_mish_fd(cli_ctx *ctx, unsigned int *mishblocknum, int fd,
 static cl_error_t dmg_mish_decoded_cb(int fd, const char *filepath, cli_ctx *ctx, void *cbdata)
 {
     struct dmg_xml_scan_state *state = cbdata;
-    struct dmg_mish_with_stripes *mish_set;
+    struct dmg_mish_with_stripes mish_set;
     cl_error_t ret;
 
     UNUSEDPARAM(filepath);
 
-    if (!state || !ctx || fd < 0)
+    if (!state || !ctx || fd < 0 || !state->dirname)
         return CL_ENULLARG;
 
-    mish_set = calloc(1, sizeof(*mish_set));
-    if (!mish_set) {
-        cli_mark_scan_incomplete(ctx, "DMG mish metadata could not be allocated");
-        return CL_EMEM;
-    }
-
-    ret = dmg_decode_mish_fd(ctx, &state->mishblocknum, fd, mish_set);
+    memset(&mish_set, 0, sizeof(mish_set));
+    ret = dmg_decode_mish_fd(ctx, &state->mishblocknum, fd, &mish_set);
     if (ret == CL_EFORMAT) {
         cli_mark_scan_incomplete(ctx, "DMG blkx mish metadata is malformed or unsupported");
-        free(mish_set);
         return CL_EPARSE;
     }
-    if (ret != CL_CLEAN) {
-        free(mish_set);
+    if (ret != CL_CLEAN)
         return ret;
+
+    /* Process one completed blkx block before the streaming XML parser can
+     * decode the next one. This keeps decoded metadata bounded to one block
+     * instead of retaining the entire DMG XML resource fork in heap memory. */
+    if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "DMG partition reconstruction reached the configured time limit");
+        ret = CL_ETIMEOUT;
+    } else if (state->file == UINT_MAX) {
+        cli_mark_scan_incomplete(ctx, "DMG partition file numbering exceeded its native limit");
+        ret = CL_ERESOURCE;
+    } else {
+        ret = dmg_handle_mish(ctx, state->file++, state->dirname, state->dataForkOffset,
+                              state->dataForkLength, &mish_set);
     }
 
-    if (state->mish_list_tail) {
-        state->mish_list_tail->next = mish_set;
-        state->mish_list_tail       = mish_set;
-    } else {
-        state->mish_list      = mish_set;
-        state->mish_list_tail = mish_set;
-    }
-    return CL_SUCCESS;
+    dmg_release_mish(&mish_set);
+    return ret == CL_CLEAN ? CL_SUCCESS : ret;
 }
 static int cmp_mish_stripes(const void *stripe_a, const void *stripe_b)
 {
@@ -501,6 +727,392 @@ static int cmp_mish_stripes(const void *stripe_a, const void *stripe_b)
     if (a->startSector > b->startSector)
         return 1;
     return 0;
+}
+
+static int cmp_mish_stripes_be(const void *stripe_a, const void *stripe_b)
+{
+    const struct dmg_block_data *a = stripe_a, *b = stripe_b;
+    uint64_t a_start               = be64_to_host(a->startSector);
+    uint64_t b_start               = be64_to_host(b->startSector);
+    uint32_t a_type;
+    uint32_t b_type;
+
+    if (a_start < b_start)
+        return -1;
+    if (a_start > b_start)
+        return 1;
+
+    a_type = be32_to_host(a->type);
+    b_type = be32_to_host(b->type);
+    if (a_type < b_type)
+        return -1;
+    if (a_type > b_type)
+        return 1;
+    return 0;
+}
+
+static int dmg_sort_reader_peek(cli_ctx *ctx, struct dmg_sort_reader *reader,
+                                const struct dmg_block_data **stripe)
+{
+    uint64_t offset;
+    size_t records;
+    size_t bytes;
+    size_t read_result;
+
+    if (!ctx || !reader || !reader->map || !stripe)
+        return CL_ENULLARG;
+    *stripe = NULL;
+
+    if (reader->position < reader->count) {
+        *stripe = &reader->records[reader->position];
+        return CL_CLEAN;
+    }
+    if (reader->next >= reader->end)
+        return CL_CLEAN;
+
+    if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort reached the configured time limit");
+        return CL_ETIMEOUT;
+    }
+
+    records = (size_t)MIN(reader->end - reader->next, (uint64_t)DMG_SORT_IO_RECORDS);
+    bytes   = records * sizeof(struct dmg_block_data);
+    if (reader->next > (UINT64_MAX - reader->base) / sizeof(struct dmg_block_data)) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort input offset overflowed");
+        return CL_EPARSE;
+    }
+    offset = reader->base + reader->next * (uint64_t)sizeof(struct dmg_block_data);
+    if (offset > (uint64_t)SIZE_MAX) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort input offset is not addressable");
+        return CL_EPARSE;
+    }
+    read_result = fmap_readn_full(reader->map, reader->records, (size_t)offset, bytes);
+    if (read_result != bytes) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort input could not be read completely");
+        return read_result == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+    }
+
+    reader->next += records;
+    reader->position = 0;
+    reader->count    = records;
+    *stripe          = &reader->records[0];
+    return CL_CLEAN;
+}
+
+static void dmg_sort_reader_advance(struct dmg_sort_reader *reader)
+{
+    if (reader && reader->position < reader->count)
+        reader->position++;
+}
+
+static int dmg_sort_writer_flush(struct dmg_sort_writer *writer)
+{
+    size_t bytes;
+
+    if (!writer || !writer->ctx || writer->fd < 0)
+        return CL_ENULLARG;
+    if (writer->count == 0)
+        return CL_CLEAN;
+    if (cli_checktimelimit(writer->ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(writer->ctx, "DMG external metadata sort reached the configured time limit");
+        return CL_ETIMEOUT;
+    }
+
+    bytes = writer->count * sizeof(struct dmg_block_data);
+    if (cli_writen(writer->fd, writer->records, bytes) != bytes) {
+        cli_mark_scan_incomplete(writer->ctx, "DMG external metadata sort output could not be written completely");
+        return CL_EWRITE;
+    }
+    writer->count = 0;
+    return CL_CLEAN;
+}
+
+static int dmg_sort_writer_put(struct dmg_sort_writer *writer, const struct dmg_block_data *stripe)
+{
+    int ret;
+
+    if (!writer || !stripe)
+        return CL_ENULLARG;
+    if (writer->count == DMG_SORT_IO_RECORDS) {
+        ret = dmg_sort_writer_flush(writer);
+        if (ret != CL_CLEAN)
+            return ret;
+    }
+    writer->records[writer->count++] = *stripe;
+    writer->total++;
+    return CL_CLEAN;
+}
+
+static int dmg_sort_merge_pair(cli_ctx *ctx, fmap_t *source, uint64_t source_base,
+                               uint64_t start, uint64_t middle, uint64_t end,
+                               struct dmg_sort_writer *writer)
+{
+    struct dmg_sort_reader left;
+    struct dmg_sort_reader right;
+    const struct dmg_block_data *left_stripe;
+    const struct dmg_block_data *right_stripe;
+    int ret;
+
+    memset(&left, 0, sizeof(left));
+    memset(&right, 0, sizeof(right));
+    left.map   = source;
+    left.base  = source_base;
+    left.next  = start;
+    left.end   = middle;
+    right.map  = source;
+    right.base = source_base;
+    right.next = middle;
+    right.end  = end;
+
+    for (;;) {
+        ret = dmg_sort_reader_peek(ctx, &left, &left_stripe);
+        if (ret != CL_CLEAN)
+            return ret;
+        ret = dmg_sort_reader_peek(ctx, &right, &right_stripe);
+        if (ret != CL_CLEAN)
+            return ret;
+        if (!left_stripe && !right_stripe)
+            return CL_CLEAN;
+
+        if (!right_stripe || (left_stripe && cmp_mish_stripes_be(left_stripe, right_stripe) <= 0)) {
+            ret = dmg_sort_writer_put(writer, left_stripe);
+            dmg_sort_reader_advance(&left);
+        } else {
+            ret = dmg_sort_writer_put(writer, right_stripe);
+            dmg_sort_reader_advance(&right);
+        }
+        if (ret != CL_CLEAN)
+            return ret;
+    }
+}
+
+static int dmg_sort_merge_pass(cli_ctx *ctx, fmap_t *source, uint64_t source_base,
+                               int destination_fd, uint64_t destination_base,
+                               uint64_t count, uint64_t width)
+{
+    struct dmg_sort_writer writer;
+    uint64_t start = 0;
+    off_t seek_offset;
+    int ret;
+
+    if (!ctx || !source || destination_fd < 0 || width == 0)
+        return CL_ENULLARG;
+    seek_offset = (off_t)destination_base;
+    if (seek_offset < 0 || (uint64_t)seek_offset != destination_base ||
+        lseek(destination_fd, seek_offset, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort output could not be positioned");
+        return CL_ESEEK;
+    }
+
+    memset(&writer, 0, sizeof(writer));
+    writer.ctx = ctx;
+    writer.fd  = destination_fd;
+    while (start < count) {
+        uint64_t middle = start + MIN(width, count - start);
+        uint64_t end    = middle + MIN(width, count - middle);
+
+        ret = dmg_sort_merge_pair(ctx, source, source_base, start, middle, end, &writer);
+        if (ret != CL_CLEAN)
+            return ret;
+        start = end;
+    }
+    ret = dmg_sort_writer_flush(&writer);
+    if (ret != CL_CLEAN)
+        return ret;
+    if (writer.total != count) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort produced an incomplete record set");
+        return CL_EPARSE;
+    }
+    return CL_CLEAN;
+}
+
+int cli_dmg_external_sort_stripes(cli_ctx *ctx, struct dmg_mish_with_stripes *mish_set)
+{
+    struct dmg_block_data *run   = NULL;
+    fmap_t *source_map           = NULL;
+    char *auxiliary_name         = NULL;
+    uint64_t auxiliary_reserved  = 0;
+    uint64_t contiguous_reserved = 0;
+    uint64_t count;
+    uint64_t stripe_bytes;
+    uint64_t start;
+    uint64_t width;
+    size_t run_records;
+    int auxiliary_fd = -1;
+    int source_fd;
+    int destination_fd;
+    uint64_t source_base;
+    uint64_t destination_base;
+    size_t source_length;
+    int ret            = CL_CLEAN;
+    cl_error_t cleanup_status = CL_SUCCESS;
+
+    if (!ctx || !ctx->engine || !mish_set || !mish_set->mish || !mish_set->metadata_map ||
+        mish_set->metadata_fd < 0 || mish_set->metadata_len < sizeof(struct dmg_mish_block))
+        return CL_ENULLARG;
+
+    count        = mish_set->mish->blockDataCount;
+    stripe_bytes = count * (uint64_t)sizeof(struct dmg_block_data);
+    if (count == 0 || stripe_bytes > (uint64_t)SIZE_MAX ||
+        stripe_bytes != (uint64_t)mish_set->metadata_len - sizeof(struct dmg_mish_block)) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort size is inconsistent");
+        return CL_EPARSE;
+    }
+
+    run_records = DMG_SORT_RUN_BYTES / sizeof(struct dmg_block_data);
+    if (run_records == 0)
+        return CL_EARG;
+    contiguous_reserved = run_records * sizeof(struct dmg_block_data);
+    ret = cli_scan_reserve_contiguous(ctx, contiguous_reserved);
+    if (ret != CL_CLEAN) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort exceeds contiguous memory limits");
+        return ret;
+    }
+    run = cli_max_malloc(run_records * sizeof(struct dmg_block_data));
+    if (!run) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort run could not be allocated");
+        ret = CL_EMEM;
+        goto done;
+    }
+
+    ret = cli_scan_reserve_temporary(ctx, stripe_bytes);
+    if (ret != CL_CLEAN) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort exceeds temporary storage limits");
+        goto done;
+    }
+    auxiliary_reserved = stripe_bytes;
+    ret = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "dmg-sort", &auxiliary_name, &auxiliary_fd);
+    if (ret != CL_CLEAN) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort spool could not be created");
+        goto done;
+    }
+
+    for (start = 0; start < count;) {
+        size_t records = (size_t)MIN((uint64_t)run_records, count - start);
+        size_t bytes   = records * sizeof(struct dmg_block_data);
+        uint64_t offset;
+        size_t read_result;
+
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort reached the configured time limit");
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+        offset = sizeof(struct dmg_mish_block) + start * (uint64_t)sizeof(struct dmg_block_data);
+        if (offset > (uint64_t)SIZE_MAX) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort run offset is not addressable");
+            ret = CL_EPARSE;
+            goto done;
+        }
+        read_result = fmap_readn_full(mish_set->metadata_map, run, (size_t)offset, bytes);
+        if (read_result != bytes) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort run could not be read completely");
+            ret = read_result == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+            goto done;
+        }
+        cli_qsort(run, records, sizeof(struct dmg_block_data), cmp_mish_stripes_be);
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort reached the configured time limit");
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+        if (cli_writen(auxiliary_fd, run, bytes) != bytes) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort run could not be written completely");
+            ret = CL_EWRITE;
+            goto done;
+        }
+        start += records;
+    }
+    free(run);
+    run = NULL;
+    cli_scan_release_contiguous(ctx, contiguous_reserved);
+    contiguous_reserved = 0;
+    fmap_release_unlocked(mish_set->metadata_map);
+    fmap_free(mish_set->metadata_map);
+    mish_set->metadata_map = NULL;
+
+    source_fd        = auxiliary_fd;
+    source_base      = 0;
+    source_length    = (size_t)stripe_bytes;
+    destination_fd   = mish_set->metadata_fd;
+    destination_base = sizeof(struct dmg_mish_block);
+    width             = run_records;
+    while (width < count) {
+        int next_source_fd;
+        uint64_t next_source_base;
+        size_t next_source_length;
+
+        source_map = fmap_new(source_fd, 0, source_length, "dmg-sort-source", NULL);
+        if (!source_map) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort source could not be mapped");
+            ret = CL_ERESOURCE;
+            goto done;
+        }
+        ret = dmg_sort_merge_pass(ctx, source_map, source_base, destination_fd, destination_base,
+                                  count, width);
+        fmap_free(source_map);
+        source_map = NULL;
+        if (ret != CL_CLEAN)
+            goto done;
+
+        next_source_fd     = destination_fd;
+        next_source_base   = destination_base;
+        next_source_length = destination_fd == mish_set->metadata_fd
+                                 ? mish_set->metadata_len
+                                 : (size_t)stripe_bytes;
+        destination_fd     = source_fd;
+        destination_base   = source_base;
+        source_fd          = next_source_fd;
+        source_base        = next_source_base;
+        source_length      = next_source_length;
+        width              = width > count - width ? count : width * 2;
+    }
+
+    if (source_fd != mish_set->metadata_fd) {
+        source_map = fmap_new(source_fd, 0, source_length, "dmg-sort-final", NULL);
+        if (!source_map) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort final source could not be mapped");
+            ret = CL_ERESOURCE;
+            goto done;
+        }
+        ret = dmg_sort_merge_pass(ctx, source_map, source_base, mish_set->metadata_fd,
+                                  sizeof(struct dmg_mish_block), count, count);
+        fmap_free(source_map);
+        source_map = NULL;
+        if (ret != CL_CLEAN)
+            goto done;
+    }
+
+    mish_set->metadata_map = fmap_new(mish_set->metadata_fd, 0, mish_set->metadata_len,
+                                      "dmg-mish-sorted", NULL);
+    if (!mish_set->metadata_map) {
+        cli_mark_scan_incomplete(ctx, "DMG sorted metadata spool could not be mapped");
+        ret = CL_ERESOURCE;
+        goto done;
+    }
+    mish_set->current_valid = 0;
+
+done:
+    free(run);
+    if (contiguous_reserved)
+        cli_scan_release_contiguous(ctx, contiguous_reserved);
+    if (source_map)
+        fmap_free(source_map);
+    if (auxiliary_fd >= 0 && close(auxiliary_fd) != 0) {
+        cli_mark_scan_incomplete(ctx, "DMG external metadata sort spool could not be closed");
+        cleanup_status = cli_merge_cleanup_status(cleanup_status, CL_EWRITE);
+    }
+    if (auxiliary_name) {
+        if (!ctx->engine->keeptmp && cli_unlink(auxiliary_name) != 0) {
+            cli_mark_scan_incomplete(ctx, "DMG external metadata sort spool could not be removed");
+            cleanup_status = cli_merge_cleanup_status(cleanup_status, CL_EUNLINK);
+        }
+        free(auxiliary_name);
+    }
+    if (auxiliary_reserved)
+        cli_scan_release_temporary(ctx, auxiliary_reserved);
+    ret = cli_merge_cleanup_status(ret, cleanup_status);
+    return ret;
 }
 
 /* Safely track sector sizes for output estimate */
@@ -561,11 +1173,10 @@ static int dmg_stripe_zeroes(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mi
     int ret;
     uint64_t expected;
     uint64_t written = 0;
-    int read_failed;
     uint8_t obuf[BUFSIZ];
 
     cli_dbgmsg("dmg_stripe_zeroes: stripe " STDu32 "\n", index);
-    ret = dmg_expected_output(ctx, index, mish_set->stripes[index].sectorCount, &expected);
+    ret = dmg_expected_output(ctx, index, dmg_current_stripe(mish_set, index)->sectorCount, &expected);
     if (ret != CL_CLEAN)
         return ret;
 
@@ -592,14 +1203,15 @@ static int dmg_stripe_zeroes(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mi
 static int dmg_stripe_store(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish_with_stripes *mish_set)
 {
     const uint8_t *input;
-    uint64_t off       = mish_set->stripes[index].dataOffset;
-    uint64_t remaining = mish_set->stripes[index].dataLength;
+    uint64_t off       = dmg_current_stripe(mish_set, index)->dataOffset;
+    uint64_t remaining = dmg_current_stripe(mish_set, index)->dataLength;
     uint64_t expected;
     uint64_t written = 0;
+    int read_failed;
     int ret;
 
     cli_dbgmsg("dmg_stripe_store: stripe " STDu32 "\n", index);
-    ret = dmg_expected_output(ctx, index, mish_set->stripes[index].sectorCount, &expected);
+    ret = dmg_expected_output(ctx, index, dmg_current_stripe(mish_set, index)->sectorCount, &expected);
     if (ret != CL_CLEAN)
         return ret;
     if (remaining != expected) {
@@ -641,14 +1253,14 @@ static int dmg_stripe_adc(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish_
     int adcret;
     int ret;
     adc_stream strm;
-    uint64_t off       = mish_set->stripes[index].dataOffset;
-    uint64_t remaining = mish_set->stripes[index].dataLength;
+    uint64_t off       = dmg_current_stripe(mish_set, index)->dataOffset;
+    uint64_t remaining = dmg_current_stripe(mish_set, index)->dataLength;
     uint64_t expected_len;
     uint64_t size_so_far = 0;
     uint8_t obuf[BUFSIZ];
     int read_failed;
 
-    ret = dmg_expected_output(ctx, index, mish_set->stripes[index].sectorCount, &expected_len);
+    ret = dmg_expected_output(ctx, index, dmg_current_stripe(mish_set, index)->sectorCount, &expected_len);
     if (ret != CL_CLEAN)
         return ret;
     cli_dbgmsg("dmg_stripe_adc: stripe " STDu32 " initial len " STDu64 " expected len " STDu64 "\n",
@@ -737,7 +1349,10 @@ static int dmg_stripe_adc(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish_
         }
     }
 
-    adc_decompressEnd(&strm);
+    if (adc_decompressEnd(&strm) != ADC_OK) {
+        cli_mark_scan_incomplete(ctx, "DMG ADC decompressor could not be finalized");
+        ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+    }
     cli_dbgmsg("dmg_stripe_adc: stripe " STDu32 " actual len " STDu64 " expected len " STDu64 "\n",
                index, size_so_far, expected_len);
     return ret;
@@ -749,15 +1364,15 @@ static int dmg_stripe_inflate(cli_ctx *ctx, int fd, uint32_t index, struct dmg_m
     int zstat;
     int ret;
     z_stream strm;
-    uint64_t off         = mish_set->stripes[index].dataOffset;
-    uint64_t remaining   = mish_set->stripes[index].dataLength;
+    uint64_t off         = dmg_current_stripe(mish_set, index)->dataOffset;
+    uint64_t remaining   = dmg_current_stripe(mish_set, index)->dataLength;
     uint64_t size_so_far = 0;
     uint64_t expected_len;
     uint8_t obuf[BUFSIZ];
     int read_failed;
 
     cli_dbgmsg("dmg_stripe_inflate: stripe " STDu32 "\n", index);
-    ret = dmg_expected_output(ctx, index, mish_set->stripes[index].sectorCount, &expected_len);
+    ret = dmg_expected_output(ctx, index, dmg_current_stripe(mish_set, index)->sectorCount, &expected_len);
     if (ret != CL_CLEAN)
         return ret;
     if (remaining == 0) {
@@ -846,7 +1461,10 @@ static int dmg_stripe_inflate(cli_ctx *ctx, int fd, uint32_t index, struct dmg_m
         }
     }
 
-    inflateEnd(&strm);
+    if (inflateEnd(&strm) != Z_OK) {
+        cli_mark_scan_incomplete(ctx, "DMG deflate decompressor could not be finalized");
+        ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+    }
     return ret;
 }
 
@@ -854,8 +1472,8 @@ static int dmg_stripe_inflate(cli_ctx *ctx, int fd, uint32_t index, struct dmg_m
 static int dmg_stripe_bzip(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish_with_stripes *mish_set)
 {
     int ret;
-    uint64_t off         = mish_set->stripes[index].dataOffset;
-    uint64_t remaining   = mish_set->stripes[index].dataLength;
+    uint64_t off         = dmg_current_stripe(mish_set, index)->dataOffset;
+    uint64_t remaining   = dmg_current_stripe(mish_set, index)->dataLength;
     uint64_t size_so_far = 0;
     uint64_t expected_len;
     int rc;
@@ -863,7 +1481,7 @@ static int dmg_stripe_bzip(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish
     uint8_t obuf[BUFSIZ];
     int read_failed;
 
-    ret = dmg_expected_output(ctx, index, mish_set->stripes[index].sectorCount, &expected_len);
+    ret = dmg_expected_output(ctx, index, dmg_current_stripe(mish_set, index)->sectorCount, &expected_len);
     if (ret != CL_CLEAN)
         return ret;
     cli_dbgmsg("dmg_stripe_bzip: stripe " STDu32 " initial len " STDu64 " expected len " STDu64 "\n",
@@ -949,8 +1567,58 @@ static int dmg_stripe_bzip(cli_ctx *ctx, int fd, uint32_t index, struct dmg_mish
         }
     }
 
-    BZ2_bzDecompressEnd(&strm);
+    if (BZ2_bzDecompressEnd(&strm) != BZ_OK) {
+        cli_mark_scan_incomplete(ctx, "DMG bzip2 decompressor could not be finalized");
+        ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+    }
     return ret;
+}
+
+static int dmg_prepare_stripe(cli_ctx *ctx, struct dmg_mish_with_stripes *mish_set, uint32_t index,
+                              struct dmg_block_data *stripe, uint64_t dataForkOffset,
+                              uint64_t dataForkLength)
+{
+    uint64_t sourceBase;
+    int ret;
+
+    if (!ctx || !mish_set || !mish_set->mish || !stripe)
+        return CL_ENULLARG;
+
+    if (!mish_set->stripes) {
+        ret = dmg_read_stream_stripe(ctx, mish_set, index, stripe);
+        if (ret != CL_CLEAN)
+            return ret;
+    }
+
+    /* UDIF chunk offsets are relative to both the koly data-fork offset and
+     * this mish block's dataOffset. Resolve them once for the current view. */
+    if (mish_set->mish->dataOffset > dataForkLength ||
+        stripe->dataOffset > dataForkLength - mish_set->mish->dataOffset) {
+        cli_mark_scan_incomplete(ctx, "DMG stripe source base is outside the declared data fork");
+        return CL_EPARSE;
+    }
+    sourceBase = mish_set->mish->dataOffset + stripe->dataOffset;
+    if (stripe->dataLength > dataForkLength - sourceBase ||
+        dataForkOffset > UINT64_MAX - sourceBase) {
+        cli_mark_scan_incomplete(ctx, "DMG stripe data is outside the declared data fork");
+        return CL_EPARSE;
+    }
+    stripe->dataOffset = dataForkOffset + sourceBase;
+    if ((stripe->type == DMG_STRIPE_SKIP || stripe->type == DMG_STRIPE_END ||
+         (stripe->type != DMG_STRIPE_EMPTY && stripe->type != DMG_STRIPE_ZEROES &&
+          stripe->type != DMG_STRIPE_STORED && stripe->type != DMG_STRIPE_ADC &&
+          stripe->type != DMG_STRIPE_DEFLATE && stripe->type != DMG_STRIPE_BZ)) &&
+        stripe->dataLength != 0) {
+        cli_mark_scan_incomplete(ctx, "DMG unsupported or control stripe references uninspected data");
+        return CL_EPARSE;
+    }
+
+    if (!mish_set->stripes) {
+        mish_set->current_stripe = *stripe;
+        mish_set->current_index  = index;
+        mish_set->current_valid  = 1;
+    }
+    return CL_CLEAN;
 }
 
 /* Given mish data, reconstruct the partition details */
@@ -959,63 +1627,59 @@ static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
                            struct dmg_mish_with_stripes *mish_set)
 {
     struct dmg_block_data *blocklist = mish_set->stripes;
+    struct dmg_block_data streamed_stripe;
+    uint64_t previous_start = 0;
     uint64_t totalSectors            = 0;
     uint64_t outputEnd               = 0;
-    uint64_t sourceBase;
     uint32_t i;
     uint64_t projected_size;
     uint64_t temporary_reserved = 0;
     int ret                     = CL_CLEAN, ofd;
-    uint8_t sorted = 1, writeable_data = 0;
+    uint8_t sorted = 1, have_previous_start = 0, writeable_data = 0;
     char outfile[PATH_MAX + 1];
 
-    /* First loop, fix endian-ness and check if already sorted */
+    /* First loop, fix endian-ness and check if already sorted. A large
+     * metadata spool is read one fixed-width stripe at a time; only the
+     * legacy bounded path retains a sortable in-memory array. */
     for (i = 0; i < mish_set->mish->blockDataCount; i++) {
-        blocklist[i].type = be32_to_host(blocklist[i].type);
-        // blocklist[i].reserved = be32_to_host(blocklist[i].reserved);
-        blocklist[i].startSector = be64_to_host(blocklist[i].startSector);
-        blocklist[i].sectorCount = be64_to_host(blocklist[i].sectorCount);
-        blocklist[i].dataOffset  = be64_to_host(blocklist[i].dataOffset);
-        blocklist[i].dataLength  = be64_to_host(blocklist[i].dataLength);
+        struct dmg_block_data *stripe = blocklist ? &blocklist[i] : &streamed_stripe;
+
+        if ((i & 0xfffU) == 0 && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG blkx metadata traversal reached the configured time limit");
+            return CL_ETIMEOUT;
+        }
+        ret = dmg_prepare_stripe(ctx, mish_set, i, stripe, dataForkOffset, dataForkLength);
+        if (ret != CL_CLEAN)
+            return ret;
         cli_dbgmsg("mish %u stripe " STDu32 " type " STDx32 " start " STDu64
                    " count " STDu64 " source " STDu64 " length " STDu64 "\n",
-                   mishblocknum, i, blocklist[i].type, blocklist[i].startSector, blocklist[i].sectorCount,
-                   blocklist[i].dataOffset, blocklist[i].dataLength);
-        /* UDIF chunk offsets are relative to both the koly data-fork offset
-         * and this mish block's dataOffset. Resolve the native file coordinate
-         * once, using subtraction-form bounds against the declared data fork.
-         */
-        if (mish_set->mish->dataOffset > dataForkLength ||
-            blocklist[i].dataOffset > dataForkLength - mish_set->mish->dataOffset) {
-            cli_mark_scan_incomplete(ctx, "DMG stripe source base is outside the declared data fork");
-            return CL_EPARSE;
+                   mishblocknum, i, stripe->type, stripe->startSector, stripe->sectorCount,
+                   stripe->dataOffset, stripe->dataLength);
+        if (stripe->type != DMG_STRIPE_SKIP && stripe->type != DMG_STRIPE_END) {
+            if (have_previous_start && sorted && stripe->startSector < previous_start) {
+                cli_dbgmsg("dmg_handle_mish: data stripes not in order, will have to sort\n");
+                sorted = 0;
+            }
+            previous_start      = stripe->startSector;
+            have_previous_start = 1;
         }
-        sourceBase = mish_set->mish->dataOffset + blocklist[i].dataOffset;
-        if (blocklist[i].dataLength > dataForkLength - sourceBase ||
-            dataForkOffset > UINT64_MAX - sourceBase) {
-            cli_mark_scan_incomplete(ctx, "DMG stripe data is outside the declared data fork");
-            return CL_EPARSE;
-        }
-        blocklist[i].dataOffset = dataForkOffset + sourceBase;
-        if ((blocklist[i].type == DMG_STRIPE_SKIP || blocklist[i].type == DMG_STRIPE_END ||
-             (blocklist[i].type != DMG_STRIPE_EMPTY && blocklist[i].type != DMG_STRIPE_ZEROES &&
-              blocklist[i].type != DMG_STRIPE_STORED && blocklist[i].type != DMG_STRIPE_ADC &&
-              blocklist[i].type != DMG_STRIPE_DEFLATE && blocklist[i].type != DMG_STRIPE_BZ)) &&
-            blocklist[i].dataLength != 0) {
-            cli_mark_scan_incomplete(ctx, "DMG unsupported or control stripe references uninspected data");
-            return CL_EPARSE;
-        }
-        if ((i > 0) && sorted && (blocklist[i].startSector < blocklist[i - 1].startSector)) {
-            cli_dbgmsg("dmg_handle_mish: stripes not in order, will have to sort\n");
-            sorted = 0;
-        }
-        if (dmg_track_sectors(&totalSectors, &writeable_data, i, blocklist[i].type, blocklist[i].sectorCount)) {
+        if (dmg_track_sectors(&totalSectors, &writeable_data, i, stripe->type, stripe->sectorCount)) {
             /* reason was logged from dmg_track_sector_count */
             cli_mark_scan_incomplete(ctx, "DMG contains invalid or unsupported non-empty stripe metadata");
             return CL_EPARSE;
         }
     }
 
+    if (!blocklist)
+        fmap_release_unlocked(mish_set->metadata_map);
+
+    if (!sorted && !blocklist) {
+        cli_dbgmsg("dmg_handle_mish: sorting large metadata through a quota-accounted spool\n");
+        ret = cli_dmg_external_sort_stripes(ctx, mish_set);
+        if (ret != CL_CLEAN)
+            return ret;
+        sorted = 1;
+    }
     if (!sorted) {
         cli_qsort(blocklist, mish_set->mish->blockDataCount, sizeof(struct dmg_block_data), cmp_mish_stripes);
     }
@@ -1026,16 +1690,32 @@ static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
      * into a different byte stream and scanning it as if it were complete.
      */
     for (i = 0; i < mish_set->mish->blockDataCount; i++) {
-        if (blocklist[i].type == DMG_STRIPE_SKIP || blocklist[i].type == DMG_STRIPE_END)
+        const struct dmg_block_data *stripe;
+
+        if ((i & 0xfffU) == 0 && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG blkx geometry validation reached the configured time limit");
+            return CL_ETIMEOUT;
+        }
+        if (blocklist) {
+            stripe = &blocklist[i];
+        } else {
+            ret = dmg_prepare_stripe(ctx, mish_set, i, &streamed_stripe, dataForkOffset, dataForkLength);
+            if (ret != CL_CLEAN)
+                return ret;
+            stripe = &streamed_stripe;
+        }
+        if (stripe->type == DMG_STRIPE_SKIP || stripe->type == DMG_STRIPE_END)
             continue;
         if (outputEnd > mish_set->mish->sectorCount ||
-            blocklist[i].startSector != outputEnd ||
-            blocklist[i].sectorCount > mish_set->mish->sectorCount - outputEnd) {
+            stripe->startSector != outputEnd ||
+            stripe->sectorCount > mish_set->mish->sectorCount - outputEnd) {
             cli_mark_scan_incomplete(ctx, "DMG stripe geometry has a gap, overlap, or out-of-range sector span");
             return CL_EPARSE;
         }
-        outputEnd += blocklist[i].sectorCount;
+        outputEnd += stripe->sectorCount;
     }
+    if (!blocklist)
+        fmap_release_unlocked(mish_set->metadata_map);
     if (outputEnd != mish_set->mish->sectorCount) {
         cli_mark_scan_incomplete(ctx, "DMG stripe geometry does not cover the declared mish sector span");
         return CL_EPARSE;
@@ -1079,13 +1759,28 @@ static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
                    outfile, cli_strerror(errno, err, sizeof(err)));
         cli_scan_release_temporary(ctx, temporary_reserved);
         cli_mark_scan_incomplete(ctx, "DMG reconstructed partition temporary file could not be opened");
-        return CL_ETMPFILE;
+        return CL_ECREAT;
     }
     cli_dbgmsg("dmg_handle_mish: extracting block %u to %s\n", mishblocknum, outfile);
 
     /* Push data, stripe by stripe */
     for (i = 0; i < mish_set->mish->blockDataCount && ret == CL_CLEAN; i++) {
-        switch (blocklist[i].type) {
+        const struct dmg_block_data *stripe;
+
+        if ((i & 0xfffU) == 0 && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG blkx reconstruction reached the configured time limit");
+            ret = CL_ETIMEOUT;
+            break;
+        }
+        if (blocklist) {
+            stripe = &blocklist[i];
+        } else {
+            ret = dmg_prepare_stripe(ctx, mish_set, i, &streamed_stripe, dataForkOffset, dataForkLength);
+            if (ret != CL_CLEAN)
+                break;
+            stripe = &streamed_stripe;
+        }
+        switch (stripe->type) {
             case DMG_STRIPE_EMPTY:
             case DMG_STRIPE_ZEROES:
                 ret = dmg_stripe_zeroes(ctx, ofd, i, mish_set);
@@ -1118,14 +1813,12 @@ static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
 
     if (close(ofd) == -1) {
         cli_mark_scan_incomplete(ctx, "DMG reconstructed partition could not be closed completely");
-        if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-            ret = CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
     cli_scan_release_temporary(ctx, temporary_reserved);
     if (!ctx->engine->keeptmp && cli_unlink(outfile)) {
         cli_mark_scan_incomplete(ctx, "DMG reconstructed partition temporary file could not be removed");
-        if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-            ret = CL_EUNLINK;
+        ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
     }
 
     return ret;
@@ -1133,11 +1826,12 @@ static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
 
 static int dmg_extract_xml(cli_ctx *ctx, char *dir, struct dmg_koly_block *hdr)
 {
-    char *xmlfile;
+    char *xmlfile = NULL;
     uint8_t buffer[DMG_STREAM_CHUNK_SIZE];
     uint64_t offset, remaining;
     size_t namelen;
-    int ofd;
+    int ofd = -1;
+    int ret = CL_SUCCESS;
     size_t read_result;
 
     namelen = strlen(dir) + 1 + 7 + 1;
@@ -1154,48 +1848,52 @@ static int dmg_extract_xml(cli_ctx *ctx, char *dir, struct dmg_koly_block *hdr)
         cli_errmsg("cli_scandmg: Can't create temporary file %s: %s\n",
                    xmlfile, cli_strerror(errno, err, sizeof(err)));
         cli_mark_scan_incomplete(ctx, "DMG XML temporary file could not be opened");
-        free(xmlfile);
-        return CL_ETMPFILE;
+        ret = CL_ECREAT;
+        goto done;
     }
 
     offset    = hdr->xmlOffset;
     remaining = hdr->xmlLength;
     while (remaining != 0) {
         size_t wanted = (size_t)MIN(remaining, (uint64_t)sizeof(buffer));
+
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "DMG XML staging reached the configured time limit");
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+
         read_result = offset > (uint64_t)SIZE_MAX
                           ? (size_t)-1
                           : fmap_readn(ctx->fmap, buffer, (size_t)offset, wanted);
         if (read_result != wanted) {
             cli_errmsg("cli_scandmg: Failed reading XML at offset " STDu64 "\n", offset);
-            close(ofd);
-            free(xmlfile);
             cli_mark_scan_incomplete(ctx, "DMG XML resource fork could not be read completely");
-            return read_result == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+            ret = read_result == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+            goto done;
         }
-        if (cli_scan_reserve_temporary(ctx, (uint64_t)wanted) != CL_SUCCESS) {
-            close(ofd);
-            free(xmlfile);
+        ret = cli_scan_reserve_temporary(ctx, (uint64_t)wanted);
+        if (ret != CL_SUCCESS) {
             cli_mark_scan_incomplete(ctx, "DMG XML retained copy exceeds temporary storage limits");
-            return CL_ERESOURCE;
+            goto done;
         }
         if (cli_writen(ofd, buffer, wanted) != wanted) {
             cli_scan_release_temporary(ctx, (uint64_t)wanted);
             cli_errmsg("cli_scandmg: Not all XML bytes were written!\n");
             cli_mark_scan_incomplete(ctx, "DMG XML temporary file could not be written completely");
-            close(ofd);
-            free(xmlfile);
-            return CL_EWRITE;
+            ret = CL_EWRITE;
+            goto done;
         }
         cli_scan_release_temporary(ctx, (uint64_t)wanted);
         offset += wanted;
         remaining -= wanted;
     }
 
-    if (close(ofd) == -1) {
+done:
+    if (ofd >= 0 && close(ofd) == -1) {
         cli_mark_scan_incomplete(ctx, "DMG XML temporary file could not be closed completely");
-        free(xmlfile);
-        return CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
     free(xmlfile);
-    return CL_SUCCESS;
+    return ret;
 }

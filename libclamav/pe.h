@@ -78,6 +78,15 @@ int cli_scanpe(cli_ctx *ctx);
  * incomplete resource failures rather than partial unpack attempts.
  */
 cl_error_t cli_pe_unpack_size_check(cli_ctx *ctx, const char *who, uint64_t size);
+cl_error_t cli_pe_fsg_section_table_size(size_t section_count, size_t *bytes);
+
+/**
+ * Convert a 32-bit section-relative coordinate into a bounded native offset.
+ * The target must be at or after the section RVA and the requested window
+ * must remain inside the already mapped section bytes.
+ */
+int cli_pe_relative_window_offset(uint32_t section_rva, uint32_t target_rva,
+                                  size_t available, size_t needed, size_t *offset);
 
 enum {
     CL_GENHASH_PE_CLASS_SECTION,
@@ -99,11 +108,15 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
 
 cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo);
 cl_error_t cli_pe_calculate_overlay_range(const struct cli_exe_section *sections, uint16_t nsections, size_t file_size, size_t *overlay_start, size_t *overlay_size);
+cl_error_t cli_pe_calculate_overlay_range64(const struct cli_exe_section64 *sections, uint16_t nsections, size_t file_size, size_t *overlay_start, size_t *overlay_size);
 cl_error_t cli_genhash_pe(cli_ctx *ctx, unsigned int class, cli_hash_type_t type, stats_section_t *hashes);
 
+uint64_t cli_rawaddr64(uint32_t, const struct cli_exe_section *, uint16_t, unsigned int *, size_t, uint32_t);
 uint32_t cli_rawaddr(uint32_t, const struct cli_exe_section *, uint16_t, unsigned int *, size_t, uint32_t);
 cl_error_t findres_ex(uint32_t, uint32_t, fmap_t *map, struct cli_exe_info *,
                       int (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *);
+cl_error_t findres_ex_ctx(uint32_t, uint32_t, fmap_t *, struct cli_exe_info *, cli_ctx *,
+                          int (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *);
 void findres(uint32_t, uint32_t, fmap_t *map, struct cli_exe_info *, int (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *);
 
 #endif

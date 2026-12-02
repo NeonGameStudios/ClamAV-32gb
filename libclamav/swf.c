@@ -53,9 +53,14 @@
 #define EC16(v) le16_to_host(v)
 #define EC32(v) le32_to_host(v)
 
-static cl_error_t swf_read_exact(fmap_t *map, void *dst, size_t offset, size_t length)
+static cl_error_t swf_read_exact(fmap_t *map, void *dst, size_t offset, size_t length, size_t end)
 {
-    size_t nread = fmap_readn(map, dst, offset, length);
+    size_t nread;
+
+    if (offset > end || length > end - offset)
+        return CL_EFORMAT;
+
+    nread = fmap_readn(map, dst, offset, length);
 
     if (nread == length)
         return CL_SUCCESS;
@@ -69,7 +74,13 @@ static cl_error_t swf_read_chunk(fmap_t *map, void *dst, size_t offset, size_t l
     *nread = fmap_readn(map, dst, offset, length);
     if (*nread != (size_t)-1)
         return CL_SUCCESS;
-    return offset < map->len ? CL_EREAD : CL_EFORMAT;
+    /* fmap_readn() clips a request that crosses EOF before asking the
+     * backing map for data. A callback failure in that clipped prefix is
+     * therefore still a truncated compressed stream, not an in-range read
+     * failure for the caller's original request. */
+    if (offset > map->len || length > map->len - offset)
+        return CL_EFORMAT;
+    return CL_EREAD;
 }
 
 static cl_error_t swf_read_failure(cli_ctx *ctx, cl_error_t status, const char *truncated_reason,
@@ -79,9 +90,61 @@ static cl_error_t swf_read_failure(cli_ctx *ctx, cl_error_t status, const char *
     return status;
 }
 
+static cl_error_t swf_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t swf_finalize_zlib(cli_ctx *ctx, z_stream *stream,
+                                    cl_error_t status)
+{
+    if (inflateEnd(stream) != Z_OK) {
+        cli_mark_scan_incomplete(ctx, "SWF zlib decoder could not be finalized");
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
+    }
+    return status;
+}
+
+cl_error_t cli_swf_output_size_add(size_t current, size_t amount, size_t *next)
+{
+    if (next == NULL)
+        return CL_EARG;
+    if (amount > SIZE_MAX - current)
+        return CL_ERESOURCE;
+    *next = current + amount;
+    return CL_SUCCESS;
+}
+
+static cl_error_t swf_scan_overlay(cli_ctx *ctx, fmap_t *map, size_t offset)
+{
+    if (map->len <= offset)
+        return CL_SUCCESS;
+
+    cli_dbgmsg("SWF: Found %zu additional bytes after the declared file; scanning as a nested file.\n",
+               map->len - offset);
+    if (ctx->engine == NULL) {
+        cli_mark_scan_incomplete(ctx, "SWF overlay scan requires an owning engine");
+        return CL_ENULLARG;
+    }
+    return cli_magic_scan_nested_fmap_type(map, offset, map->len - offset, ctx, CL_TYPE_ANY, NULL,
+                                           LAYER_ATTRIBUTES_NONE);
+}
+
+static cl_error_t swf_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+    return status;
+}
+
 #define INITBITS                                                                       \
     {                                                                                  \
-        cl_error_t read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c));    \
+        cl_error_t read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c), parse_end); \
         if (read_status == CL_SUCCESS) {                                               \
             bitpos = 8;                                                                \
             bitbuf = (unsigned int)get_c;                                              \
@@ -100,7 +163,7 @@ static cl_error_t swf_read_failure(cli_ctx *ctx, cl_error_t status, const char *
         while (getbits_n > bitpos) {                                                      \
             getbits_n -= bitpos;                                                          \
             bits |= bitbuf << getbits_n;                                                  \
-            read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c));             \
+            read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c), parse_end); \
             if (read_status == CL_SUCCESS) {                                             \
                 bitbuf = (unsigned int)get_c;                                             \
                 bitpos = 8;                                                               \
@@ -119,7 +182,7 @@ static cl_error_t swf_read_failure(cli_ctx *ctx, cl_error_t status, const char *
 
 #define GETWORD(v)                                                                    \
     {                                                                                 \
-        read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c));              \
+        read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c), parse_end);   \
         if (read_status == CL_SUCCESS) {                                              \
             getword_1 = (unsigned int)get_c;                                          \
             offset += sizeof(get_c);                                                  \
@@ -128,7 +191,7 @@ static cl_error_t swf_read_failure(cli_ctx *ctx, cl_error_t status, const char *
             return swf_read_failure(ctx, read_status, "SWF frame metadata was truncated", \
                                     "SWF frame metadata could not be read completely"); \
         }                                                                             \
-        read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c));              \
+        read_status = swf_read_exact(map, &get_c, offset, sizeof(get_c), parse_end);   \
         if (read_status == CL_SUCCESS) {                                              \
             getword_2 = (unsigned int)get_c;                                          \
             offset += sizeof(get_c);                                                  \
@@ -158,13 +221,11 @@ static cl_error_t swf_cleanup_temp(cli_ctx *ctx, int fd, char *tmpname, cl_error
 {
     if (close(fd) == -1) {
         cli_mark_scan_incomplete(ctx, "SWF temporary output could not be closed");
-        if ((status == CL_SUCCESS) || (status == CL_BREAK))
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EWRITE);
     }
     if (!ctx->engine->keeptmp && cli_unlink(tmpname)) {
         cli_mark_scan_incomplete(ctx, "SWF temporary output could not be removed");
-        if ((status == CL_SUCCESS) || (status == CL_BREAK))
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
     if (temporary_reserved)
         cli_scan_release_temporary(ctx, temporary_reserved);
@@ -178,6 +239,9 @@ static cl_error_t swf_reserve_output(cli_ctx *ctx, uint64_t *reserved, size_t by
 
     if (bytes == 0)
         return CL_SUCCESS;
+    status = swf_checktimelimit(ctx, "SWF temporary output reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
     if (NULL == reserved || UINT64_MAX - *reserved < (uint64_t)bytes) {
         cli_mark_scan_incomplete(ctx, "SWF output size overflowed temporary quota accounting");
         return CL_ERESOURCE;
@@ -188,6 +252,36 @@ static cl_error_t swf_reserve_output(cli_ctx *ctx, uint64_t *reserved, size_t by
         return status;
     }
     *reserved += (uint64_t)bytes;
+    return CL_SUCCESS;
+}
+
+static cl_error_t swf_write_output(cli_ctx *ctx, int fd, const void *data, size_t bytes,
+                                   uint64_t *reserved, const char *failure_reason)
+{
+    cl_error_t status;
+
+    status = swf_reserve_output(ctx, reserved, bytes);
+    if (status != CL_SUCCESS)
+        return status;
+
+    status = swf_checktimelimit(ctx, "SWF output write reached the configured time limit");
+    if (status != CL_SUCCESS) {
+        if (reserved != NULL && *reserved >= (uint64_t)bytes) {
+            cli_scan_release_temporary(ctx, (uint64_t)bytes);
+            *reserved -= (uint64_t)bytes;
+        }
+        return status;
+    }
+
+    if (cli_writen(fd, data, bytes) != bytes) {
+        if (reserved != NULL && *reserved >= (uint64_t)bytes) {
+            cli_scan_release_temporary(ctx, (uint64_t)bytes);
+            *reserved -= (uint64_t)bytes;
+        }
+        cli_mark_scan_incomplete(ctx, failure_reason);
+        return CL_EWRITE;
+    }
+
     return CL_SUCCESS;
 }
 
@@ -204,6 +298,7 @@ static cl_error_t scanzws(cli_ctx *ctx, struct swf_file_hdr *hdr)
     cl_error_t decode_status = CL_SUCCESS;
     int lret;
     size_t count;
+    size_t next_outsize;
     char *tmpname;
     int fd;
     size_t n_read;
@@ -211,21 +306,18 @@ static cl_error_t scanzws(cli_ctx *ctx, struct swf_file_hdr *hdr)
 
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
         cli_errmsg("scanzws: Can't generate temporary file\n");
+        cli_mark_scan_incomplete(ctx, "SWF LZMA temporary output could not be created");
         return ret;
     }
 
-    if ((ret = swf_reserve_output(ctx, &temporary_reserved, sizeof(struct swf_file_hdr))) != CL_SUCCESS) {
+    hdr->signature[0] = 'F';
+    if ((ret = swf_write_output(ctx, fd, hdr, sizeof(struct swf_file_hdr), &temporary_reserved,
+                                "SWF LZMA header could not be written completely")) != CL_SUCCESS) {
         return swf_cleanup_temp(ctx, fd, tmpname, ret, 0);
     }
 
-    hdr->signature[0] = 'F';
-    if (cli_writen(fd, hdr, sizeof(struct swf_file_hdr)) != sizeof(struct swf_file_hdr)) {
-        cli_errmsg("scanzws: Can't write to file %s\n", tmpname);
-        return swf_cleanup_temp(ctx, fd, tmpname, CL_EWRITE, temporary_reserved);
-    }
-
     /* read 4 bytes (for compressed 32-bit filesize) [not used for LZMA] */
-    ret = swf_read_exact(map, &d_insize, offset, sizeof(d_insize));
+    ret = swf_read_exact(map, &d_insize, offset, sizeof(d_insize), map->len);
     if (ret != CL_SUCCESS) {
         cli_errmsg("scanzws: Error reading SWF file\n");
         ret = swf_read_failure(ctx, ret, "SWF LZMA input-length field was truncated",
@@ -274,10 +366,17 @@ static cl_error_t scanzws(cli_ctx *ctx, struct swf_file_hdr *hdr)
     lret = cli_LzmaInit(&lz, hdr->filesize);
     if (lret != LZMA_RESULT_OK) {
         cli_errmsg("scanzws: LzmaInit() failed\n");
+        cli_mark_scan_incomplete(ctx, "SWF LZMA decoder could not be initialized");
         return swf_cleanup_temp(ctx, fd, tmpname, CL_EUNPACK, temporary_reserved);
     }
 
     while (lret == LZMA_RESULT_OK) {
+        ret = swf_checktimelimit(ctx, "SWF LZMA traversal reached the configured time limit");
+        if (ret != CL_SUCCESS) {
+            cli_LzmaShutdown(&lz);
+            return swf_cleanup_temp(ctx, fd, tmpname, ret, temporary_reserved);
+        }
+
         if (lz.avail_in == 0) {
             lz.next_in = inbuff;
 
@@ -297,18 +396,19 @@ static cl_error_t scanzws(cli_ctx *ctx, struct swf_file_hdr *hdr)
         lret  = cli_LzmaDecode(&lz);
         count = FILEBUFF - lz.avail_out;
         if (count) {
-            if ((decode_status = cli_checklimits("SWF", ctx, outsize + count, 0, 0)) != CL_SUCCESS)
+            if ((decode_status = cli_swf_output_size_add(outsize, count, &next_outsize)) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "SWF decompressed output size overflowed");
                 break;
-            if ((decode_status = swf_reserve_output(ctx, &temporary_reserved, count)) != CL_SUCCESS)
-                break;
-            if (cli_writen(fd, outbuff, count) != count) {
-                cli_errmsg("scanzws: Can't write to file %s\n", tmpname);
-                cli_mark_scan_incomplete(ctx, "SWF LZMA output could not be written completely");
-                decode_status = CL_EWRITE;
-                cli_LzmaShutdown(&lz);
-                return swf_cleanup_temp(ctx, fd, tmpname, CL_EWRITE, temporary_reserved);
             }
-            outsize += count;
+            if ((decode_status = cli_checklimits("SWF", ctx, next_outsize, 0, 0)) != CL_SUCCESS)
+                break;
+            if ((decode_status = swf_write_output(ctx, fd, outbuff, count, &temporary_reserved,
+                                                  "SWF LZMA output could not be written completely")) != CL_SUCCESS) {
+                cli_errmsg("scanzws: Can't write to file %s\n", tmpname);
+                cli_LzmaShutdown(&lz);
+                return swf_cleanup_temp(ctx, fd, tmpname, decode_status, temporary_reserved);
+            }
+            outsize = next_outsize;
         }
         lz.next_out  = outbuff;
         lz.avail_out = FILEBUFF;
@@ -348,11 +448,12 @@ static cl_error_t scancws(cli_ctx *ctx, struct swf_file_hdr *hdr)
     char inbuff[FILEBUFF], outbuff[FILEBUFF];
     fmap_t *map   = ctx->fmap;
     size_t offset = 8;
-    int zret      = Z_OK, zend;
+    int zret      = Z_OK;
     cl_error_t ret;
     cl_error_t decode_status = CL_SUCCESS;
     size_t outsize           = 8;
     size_t count;
+    size_t next_outsize;
     size_t n_read;
     char *tmpname;
     int fd;
@@ -360,17 +461,14 @@ static cl_error_t scancws(cli_ctx *ctx, struct swf_file_hdr *hdr)
 
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
         cli_errmsg("scancws: Can't generate temporary file\n");
+        cli_mark_scan_incomplete(ctx, "SWF zlib temporary output could not be created");
         return ret;
     }
 
-    if ((ret = swf_reserve_output(ctx, &temporary_reserved, sizeof(struct swf_file_hdr))) != CL_SUCCESS) {
-        return swf_cleanup_temp(ctx, fd, tmpname, ret, 0);
-    }
-
     hdr->signature[0] = 'F';
-    if (cli_writen(fd, hdr, sizeof(struct swf_file_hdr)) != sizeof(struct swf_file_hdr)) {
-        cli_errmsg("scancws: Can't write to file %s\n", tmpname);
-        return swf_cleanup_temp(ctx, fd, tmpname, CL_EWRITE, temporary_reserved);
+    if ((ret = swf_write_output(ctx, fd, hdr, sizeof(struct swf_file_hdr), &temporary_reserved,
+                                "SWF zlib header could not be written completely")) != CL_SUCCESS) {
+        return swf_cleanup_temp(ctx, fd, tmpname, ret, 0);
     }
 
     stream.avail_in  = 0;
@@ -384,18 +482,25 @@ static cl_error_t scancws(cli_ctx *ctx, struct swf_file_hdr *hdr)
     zret = inflateInit(&stream);
     if (zret != Z_OK) {
         cli_errmsg("scancws: inflateInit() failed\n");
+        cli_mark_scan_incomplete(ctx, "SWF zlib decoder could not be initialized");
         return swf_cleanup_temp(ctx, fd, tmpname, CL_EUNPACK, temporary_reserved);
     }
 
     do {
+        ret = swf_checktimelimit(ctx, "SWF zlib traversal reached the configured time limit");
+        if (ret != CL_SUCCESS) {
+            ret = swf_finalize_zlib(ctx, &stream, ret);
+            return swf_cleanup_temp(ctx, fd, tmpname, ret, temporary_reserved);
+        }
+
         if (stream.avail_in == 0) {
             stream.next_in = (Bytef *)inbuff;
             ret = swf_read_chunk(map, inbuff, offset, FILEBUFF, &n_read);
             if (ret != CL_SUCCESS) {
                 cli_errmsg("scancws: Error reading SWF file\n");
-                inflateEnd(&stream);
                 ret = swf_read_failure(ctx, ret, "SWF zlib compressed input was truncated",
                                        "SWF zlib compressed input could not be read completely");
+                ret = swf_finalize_zlib(ctx, &stream, ret);
                 return swf_cleanup_temp(ctx, fd, tmpname, ret, temporary_reserved);
             }
             if (0 == n_read)
@@ -406,29 +511,30 @@ static cl_error_t scancws(cli_ctx *ctx, struct swf_file_hdr *hdr)
         zret  = inflate(&stream, Z_SYNC_FLUSH);
         count = FILEBUFF - stream.avail_out;
         if (count) {
-            if ((decode_status = cli_checklimits("SWF", ctx, outsize + count, 0, 0)) != CL_SUCCESS)
+            if ((decode_status = cli_swf_output_size_add(outsize, count, &next_outsize)) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "SWF decompressed output size overflowed");
                 break;
-            if ((decode_status = swf_reserve_output(ctx, &temporary_reserved, count)) != CL_SUCCESS)
-                break;
-            if (cli_writen(fd, outbuff, count) != count) {
-                cli_errmsg("scancws: Can't write to file %s\n", tmpname);
-                cli_mark_scan_incomplete(ctx, "SWF zlib output could not be written completely");
-                decode_status = CL_EWRITE;
-                inflateEnd(&stream);
-                return swf_cleanup_temp(ctx, fd, tmpname, CL_EWRITE, temporary_reserved);
             }
-            outsize += count;
+            if ((decode_status = cli_checklimits("SWF", ctx, next_outsize, 0, 0)) != CL_SUCCESS)
+                break;
+            if ((decode_status = swf_write_output(ctx, fd, outbuff, count, &temporary_reserved,
+                                                  "SWF zlib output could not be written completely")) != CL_SUCCESS) {
+                cli_errmsg("scancws: Can't write to file %s\n", tmpname);
+                decode_status = swf_finalize_zlib(ctx, &stream, decode_status);
+                return swf_cleanup_temp(ctx, fd, tmpname, decode_status, temporary_reserved);
+            }
+            outsize = next_outsize;
         }
         stream.next_out  = (Bytef *)outbuff;
         stream.avail_out = FILEBUFF;
     } while (zret == Z_OK);
 
-    zend = inflateEnd(&stream);
+    decode_status = swf_finalize_zlib(ctx, &stream, decode_status);
 
     /* A CWS decoder must reach Z_STREAM_END; scanning output after a
      * truncated/error stream would turn a partial SWF into an apparent clean
      * result. */
-    if (decode_status != CL_SUCCESS || zret != Z_STREAM_END || zend != Z_OK) {
+    if (decode_status != CL_SUCCESS || zret != Z_STREAM_END) {
         if (decode_status == CL_SUCCESS) {
             cli_mark_scan_incomplete(ctx, "SWF zlib stream ended before decompression completed");
             decode_status = CL_EUNPACK;
@@ -464,7 +570,7 @@ static const char *tagname(tag_id id)
 cl_error_t cli_scanswf(cli_ctx *ctx)
 {
     struct swf_file_hdr file_hdr;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
     unsigned int bitpos, bitbuf, getbits_n, nbits, getword_1, getword_2, getdword_1, getdword_2;
     const char *pt;
     unsigned char get_c;
@@ -472,10 +578,26 @@ cl_error_t cli_scanswf(cli_ctx *ctx)
     unsigned int val, foo, tag_hdr, tag_type, tag_len;
     unsigned long int bits;
     cl_error_t read_status;
+    size_t parse_end = 0;
+    size_t tag_payload_end;
 
     cli_dbgmsg("in cli_scanswf()\n");
 
-    read_status = swf_read_exact(map, &file_hdr, offset, sizeof(file_hdr));
+    if (ctx == NULL) {
+        cli_dbgmsg("SWF: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "SWF input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    read_status = swf_checktimelimit(ctx, "SWF inspection reached the configured time limit");
+    if (read_status != CL_SUCCESS)
+        return read_status;
+
+    read_status = swf_read_exact(map, &file_hdr, offset, sizeof(file_hdr), map->len);
     if (read_status != CL_SUCCESS) {
         cli_dbgmsg("SWF: Can't read file header\n");
         if (read_status != CL_EREAD) {
@@ -497,16 +619,27 @@ cl_error_t cli_scanswf(cli_ctx *ctx)
 
     if (!strncmp(file_hdr.signature, "CWS", 3)) {
         cli_dbgmsg("SWF: zlib compressed file\n");
-        return scancws(ctx, &file_hdr);
+        if (ctx->engine == NULL) {
+            cli_errmsg("SWF compressed input requires a scan engine\n");
+            cli_mark_scan_incomplete(ctx, "SWF compressed input requires an owning engine");
+            return CL_ENULLARG;
+        }
+        return swf_reconcile_status(ctx, scancws(ctx, &file_hdr));
     } else if (!strncmp(file_hdr.signature, "ZWS", 3)) {
         cli_dbgmsg("SWF: LZMA compressed file\n");
-        return scanzws(ctx, &file_hdr);
+        if (ctx->engine == NULL) {
+            cli_errmsg("SWF compressed input requires a scan engine\n");
+            cli_mark_scan_incomplete(ctx, "SWF compressed input requires an owning engine");
+            return CL_ENULLARG;
+        }
+        return swf_reconcile_status(ctx, scanzws(ctx, &file_hdr));
     } else if (!strncmp(file_hdr.signature, "FWS", 3)) {
         cli_dbgmsg("SWF: Uncompressed file\n");
         if (file_hdr.filesize < sizeof(file_hdr) || file_hdr.filesize > map->len) {
             cli_mark_scan_incomplete(ctx, "SWF uncompressed file was shorter than its declared size");
             return CL_EPARSE;
         }
+        parse_end = (size_t)file_hdr.filesize;
     } else {
         cli_dbgmsg("SWF: Not a SWF file\n");
         return CL_CLEAN;
@@ -534,10 +667,14 @@ cl_error_t cli_scanswf(cli_ctx *ctx)
 
     /* Skip Flash tag walk unless debug mode */
     if (!cli_debug_flag) {
-        return CL_CLEAN;
+        return swf_reconcile_status(ctx, swf_scan_overlay(ctx, map, parse_end));
     }
 
-    while (offset < map->len) {
+    while (offset < parse_end) {
+        read_status = swf_checktimelimit(ctx, "SWF tag traversal reached the configured time limit");
+        if (read_status != CL_SUCCESS)
+            return read_status;
+
         GETWORD(tag_hdr);
         tag_type = tag_hdr >> 6;
         if (tag_type == 0)
@@ -546,16 +683,24 @@ cl_error_t cli_scanswf(cli_ctx *ctx)
         if (tag_len == 0x3f)
             GETDWORD(tag_len);
 
-        pt = tagname(tag_type);
-        cli_dbgmsg("SWF: %s\n", pt ? pt : "UNKNOWN TAG");
-        cli_dbgmsg("SWF: Tag length: %u\n", tag_len);
-        if ((size_t)tag_len > map->len - offset) {
+        tag_payload_end = offset;
+        if ((size_t)tag_len > parse_end - offset) {
             cli_warnmsg("SWF: Tag payload is truncated or its length is too large.\n");
             cli_mark_scan_incomplete(ctx, "SWF tag payload was truncated");
             return CL_EPARSE;
         }
+        tag_payload_end += tag_len;
+
+        if ((tag_type == TAG_SCRIPTLIMITS || tag_type == TAG_FILEATTRIBUTES) && tag_len < 4) {
+            cli_mark_scan_incomplete(ctx, "SWF fixed tag payload was shorter than its contents");
+            return CL_EPARSE;
+        }
+
+        pt = tagname(tag_type);
+        cli_dbgmsg("SWF: %s\n", pt ? pt : "UNKNOWN TAG");
+        cli_dbgmsg("SWF: Tag length: %u\n", tag_len);
         if (!pt) {
-            offset += tag_len;
+            offset = tag_payload_end;
             continue;
         }
 
@@ -588,10 +733,13 @@ cl_error_t cli_scanswf(cli_ctx *ctx)
                 break;
 
             default:
-                offset += tag_len;
+                offset = tag_payload_end;
                 continue;
         }
+
+        if (offset < tag_payload_end)
+            offset = tag_payload_end;
     }
 
-    return CL_CLEAN;
+    return swf_reconcile_status(ctx, swf_scan_overlay(ctx, map, parse_end));
 }

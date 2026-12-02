@@ -63,6 +63,28 @@ struct ICON_ENV {
 
 int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva);
 
+static int pe_icon_reconcile_status(cli_ctx *ctx, int status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static cl_error_t pe_icon_checktimelimit(struct ICON_ENV *icon_env)
+{
+    cl_error_t status;
+
+    if (icon_env == NULL || icon_env->ctx == NULL)
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(icon_env->ctx);
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(icon_env->ctx, "PE icon inspection reached the configured time limit");
+
+    return status;
+}
+
 static int icon_parse_error(struct ICON_ENV *icon_env, uint32_t *counter, const char *reason)
 {
     if (counter != NULL)
@@ -72,6 +94,20 @@ static int icon_parse_error(struct ICON_ENV *icon_env, uint32_t *counter, const 
     return CL_EPARSE;
 }
 
+static int icon_map_read_error(struct ICON_ENV *icon_env, uint32_t *counter,
+                               size_t offset, size_t length,
+                               const char *range_reason, const char *read_reason)
+{
+    fmap_t *map = icon_env->ctx->fmap;
+
+    if (map != NULL && offset <= map->len && length <= map->len - offset) {
+        cli_mark_scan_incomplete(icon_env->ctx, read_reason);
+        return CL_EREAD;
+    }
+
+    return icon_parse_error(icon_env, counter, range_reason);
+}
+
 static int groupicon_scan_cb(void *ptr, uint32_t type, uint32_t name, uint32_t lang, uint32_t rva)
 {
     struct ICON_ENV *icon_env = ptr;
@@ -79,6 +115,15 @@ static int groupicon_scan_cb(void *ptr, uint32_t type, uint32_t name, uint32_t l
 
     UNUSEDPARAM(type);
     UNUSEDPARAM(lang);
+
+    if (icon_env == NULL)
+        return 1;
+
+    ret = pe_icon_checktimelimit(icon_env);
+    if (ret != CL_SUCCESS) {
+        icon_env->result = ret;
+        return 1;
+    }
 
     cli_dbgmsg("groupicon_cb: scanning group %x\n", name);
     if (!icon_env->gcnt || icon_env->lastg == name) {
@@ -102,10 +147,20 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva);
 static int icon_scan_cb(void *ptr, uint32_t type, uint32_t name, uint32_t lang, uint32_t rva)
 {
     struct ICON_ENV *icon_env = ptr;
+    cl_error_t status;
 
     UNUSEDPARAM(type);
     UNUSEDPARAM(lang);
     UNUSEDPARAM(name);
+
+    if (icon_env == NULL)
+        return 1;
+
+    status = pe_icon_checktimelimit(icon_env);
+    if (status != CL_SUCCESS) {
+        icon_env->result = status;
+        return 1;
+    }
 
     /* scan icon */
     icon_env->result = parseicon(icon_env, rva);
@@ -120,9 +175,24 @@ static int icon_scan_cb(void *ptr, uint32_t type, uint32_t name, uint32_t lang, 
 int cli_scanicon(icon_groupset *set, cli_ctx *ctx, struct cli_exe_info *peinfo)
 {
     struct ICON_ENV icon_env;
-    fmap_t *map        = ctx->fmap;
+    fmap_t *map;
     uint32_t err_total = 0;
     cl_error_t status;
+
+    if (!set || !ctx || !peinfo) {
+        cli_errmsg("cli_scanicon: invalid icon scan argument\n");
+        return CL_ENULLARG;
+    }
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "PE icon input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine) {
+        cli_errmsg("cli_scanicon: scan engine is unavailable\n");
+        return CL_ENULLARG;
+    }
+
+    map = ctx->fmap;
 
     icon_env.ctx    = ctx;
     icon_env.gcnt   = 0;
@@ -142,8 +212,12 @@ int cli_scanicon(icon_groupset *set, cli_ctx *ctx, struct cli_exe_info *peinfo)
     icon_env.err_tstl  = 0;
     icon_env.err_insl  = 0;
 
+    status = pe_icon_checktimelimit(&icon_env);
+    if (status != CL_SUCCESS)
+        return status;
+
     /* icon group scan callback --> groupicon_scan_cb() */
-    status = findres_ex(14, 0xffffffff, map, peinfo, groupicon_scan_cb, &icon_env);
+    status = findres_ex_ctx(14, 0xffffffff, map, peinfo, ctx, groupicon_scan_cb, &icon_env);
     if (status != CL_SUCCESS) {
         if (status == CL_EREAD)
             cli_mark_scan_incomplete(ctx, "PE icon resource tree could not be read completely");
@@ -186,7 +260,7 @@ int cli_scanicon(icon_groupset *set, cli_ctx *ctx, struct cli_exe_info *peinfo)
     if (icon_env.result != CL_CLEAN)
         return icon_env.result;
 
-    return CL_CLEAN;
+    return pe_icon_reconcile_status(ctx, CL_CLEAN);
 }
 
 int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva)
@@ -198,26 +272,65 @@ int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva)
     int err            = 0;
     cl_error_t status;
     fmap_t *map        = ctx->fmap;
-    const uint8_t *grp = fmap_need_off_once(map, cli_rawaddr(rva, peinfo->sections, peinfo->nsections, (unsigned int *)(&err), map->len, peinfo->hdr_size), 16);
+    size_t group_offset;
+    const uint8_t *grp = NULL;
 
-    if (grp && !err) {
+    group_offset = cli_rawaddr(rva, peinfo->sections, peinfo->nsections, (unsigned int *)(&err), map->len, peinfo->hdr_size);
+    if (err)
+        return icon_parse_error(icon_env, NULL, "PE icon group resource was outside the input map");
+
+    grp = fmap_need_off_once(map, group_offset, 16);
+    if (grp == NULL)
+        return icon_map_read_error(icon_env, NULL, group_offset, 16,
+                                   "PE icon group resource was outside the input map",
+                                   "PE icon group resource could not be read completely");
+
+    if (grp) {
         uint32_t gsz = cli_readint32(grp + 4);
         if (gsz >= 6) {
             uint32_t icnt, raddr;
             unsigned int piconcnt;
+            uint64_t entry_offset = 6;
 
             raddr = cli_rawaddr(cli_readint32(grp), peinfo->sections, peinfo->nsections, (unsigned int *)(&err), map->len, peinfo->hdr_size);
             cli_dbgmsg("cli_scanicon: icon group @%x\n", raddr);
-            grp = fmap_need_off_once(map, raddr, gsz);
-            if (grp && !err) {
+            if (err)
+                return icon_parse_error(icon_env, NULL, "PE icon group data offset was invalid");
+
+            grp = fmap_need_off_once(map, raddr, 6);
+            if (!grp) {
+                if ((uint64_t)raddr <= map->len && 6 <= map->len - (size_t)raddr) {
+                    cli_mark_scan_incomplete(ctx, "PE icon group resource could not be read completely");
+                    return CL_EREAD;
+                }
+                return icon_parse_error(icon_env, NULL, "PE icon group data was outside the input map");
+            }
+            if (!err) {
                 icnt = cli_readint32(grp + 2) >> 16;
 
-                grp += 6;
                 gsz -= 6;
 
                 while (icnt && gsz >= 14 /* && (remaining amount of icons) */) {
                     uint16_t planes, depth, id;
                     uint32_t icon_size;
+                    size_t entry_at;
+
+                    status = pe_icon_checktimelimit(icon_env);
+                    if (status != CL_SUCCESS) {
+                        icon_env->result = status;
+                        return status;
+                    }
+
+                    if (entry_offset > UINT64_MAX - (uint64_t)raddr ||
+                        (entry_offset + (uint64_t)raddr) > map->len ||
+                        14 > map->len - (size_t)(entry_offset + (uint64_t)raddr))
+                        return icon_parse_error(icon_env, NULL, "PE icon group entry was truncated");
+                    entry_at = (size_t)(entry_offset + (uint64_t)raddr);
+                    grp      = fmap_need_off_once(map, entry_at, 14);
+                    if (!grp) {
+                        cli_mark_scan_incomplete(ctx, "PE icon group entry could not be read completely");
+                        return CL_EREAD;
+                    }
                     piconcnt = icon_env->hcnt;
 
                     planes    = cli_readint16(grp + 4);
@@ -227,8 +340,10 @@ int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva)
                     cli_dbgmsg("cli_scanicon: Icongrp @%x - %ux%ux%u - (id=%x, rsvd=%u, planes=%u, palcnt=%u, sz=%x)\n", rva, grp[0], grp[1], depth, id, planes, grp[2], grp[3], icon_size);
 
                     /* icon scan callback --> icon_scan_cb() */
-                    status = findres_ex(3, id, map, peinfo, icon_scan_cb, icon_env);
+                    status = findres_ex_ctx(3, id, map, peinfo, ctx, icon_scan_cb, icon_env);
                     if (status != CL_SUCCESS) {
+                        if (status == CL_ETIMEOUT)
+                            return CL_ETIMEOUT;
                         if (status == CL_EREAD) {
                             cli_mark_scan_incomplete(ctx, "PE icon resource tree could not be read completely");
                             return CL_EREAD;
@@ -251,7 +366,7 @@ int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva)
                         return icon_env->result;
                     }
 
-                    grp += 14;
+                    entry_offset += 14;
                     gsz -= 14;
                 }
 
@@ -266,8 +381,12 @@ int cli_groupiconscan(struct ICON_ENV *icon_env, uint32_t rva)
                 return icon_parse_error(icon_env, NULL, "PE icon group data was outside the input map");
         } else
             return icon_parse_error(icon_env, NULL, "PE icon group header was truncated");
-    } else
+    } else if (err)
         return icon_parse_error(icon_env, NULL, "PE icon group resource was outside the input map");
+    else
+        return icon_map_read_error(icon_env, NULL, group_offset, 16,
+                                   "PE icon group resource was outside the input map",
+                                   "PE icon group resource could not be read completely");
 
     return icon_env->result;
 }
@@ -1398,9 +1517,10 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
     unsigned int width, height, depth, x, y;
     unsigned int err, scalemode = 2, enginesize;
     fmap_t *map;
-    uint32_t icoff;
+    size_t icoff;
     struct icon_matcher *matcher;
     unsigned int special_32_is_32 = 0;
+    size_t bitmap_header_size;
 
     if (!ctx || !ctx->engine || !(matcher = ctx->engine->iconcheck))
         return CL_SUCCESS;
@@ -1409,14 +1529,21 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
     icoff = cli_rawaddr(rva, peinfo->sections, peinfo->nsections, &err, map->len, peinfo->hdr_size);
 
     /* read the bitmap header */
-    if (err || !(rawimage = fmap_need_off_once(map, icoff, 4))) {
+    if (err)
         return icon_parse_error(icon_env, &icon_env->err_oof, "PE icon data offset was outside the input map");
-    }
+    if (!(rawimage = fmap_need_off_once(map, icoff, 4)))
+        return icon_map_read_error(icon_env, &icon_env->err_oof, icoff, 4,
+                                   "PE icon data offset was outside the input map",
+                                   "PE icon data offset could not be read completely");
 
     rva   = cli_readint32(rawimage);
     icoff = cli_rawaddr(rva, peinfo->sections, peinfo->nsections, &err, map->len, peinfo->hdr_size);
-    if (err || fmap_readn(map, &bmphdr, icoff, sizeof(bmphdr)) != sizeof(bmphdr)) {
+    if (err || icoff > map->len || sizeof(bmphdr) > map->len - icoff) {
         return icon_parse_error(icon_env, &icon_env->err_bhoof, "PE icon bitmap header was truncated");
+    }
+    if (fmap_readn(map, &bmphdr, icoff, sizeof(bmphdr)) != sizeof(bmphdr)) {
+        cli_mark_scan_incomplete(ctx, "PE icon bitmap header could not be read completely");
+        return CL_EREAD;
     }
 
     if ((size_t)READ32(bmphdr.sz) < sizeof(bmphdr)) {
@@ -1424,7 +1551,10 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
     }
 
     /* seek to the end of v4/v5 header */
-    icoff += READ32(bmphdr.sz);
+    bitmap_header_size = READ32(bmphdr.sz);
+    if (icoff > map->len || bitmap_header_size > map->len - icoff)
+        return icon_parse_error(icon_env, NULL, "PE icon bitmap header extends beyond the input map");
+    icoff += bitmap_header_size;
 
     width  = READ32(bmphdr.w);
     height = READ32(bmphdr.h) / 2;
@@ -1463,9 +1593,17 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
         case 4:
         case 8:
             /* HAVE PALETTE */
-            if (!(palette = fmap_need_off(map, icoff, (1 << depth) * sizeof(int))))
-                return icon_parse_error(icon_env, NULL, "PE icon palette was truncated");
-            icoff += (1 << depth) * sizeof(int);
+            {
+                size_t palette_size = (size_t)(1U << depth) * sizeof(int);
+
+                if (icoff > map->len || palette_size > map->len - icoff)
+                    return icon_parse_error(icon_env, NULL, "PE icon palette was truncated");
+                if (!(palette = fmap_need_off(map, icoff, palette_size))) {
+                    cli_mark_scan_incomplete(ctx, "PE icon palette could not be read completely");
+                    return CL_EREAD;
+                }
+                icoff += palette_size;
+            }
             /* for(j=0; j<pcolcnt; j++) */
             /* cli_dbgmsg("Palette[%u] = %08x\n", j, palette[j]); */
             break;
@@ -1482,10 +1620,22 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
 
     /* read the raw image */
 
-    if (!(rawimage = fmap_need_off_once(map, icoff, height * (scanlinesz + andlinesz)))) {
-        if (palette)
-            fmap_unneed_ptr(map, palette, (1 << depth) * sizeof(int));
-        return icon_parse_error(icon_env, NULL, "PE icon pixel data was truncated");
+    {
+        size_t line_size;
+        size_t pixel_size;
+
+        line_size = (size_t)scanlinesz + (size_t)andlinesz;
+        if (line_size != 0 && (size_t)height > SIZE_MAX / line_size)
+            return icon_parse_error(icon_env, NULL, "PE icon pixel data size overflow");
+        pixel_size = (size_t)height * line_size;
+        if (icoff > map->len || pixel_size > map->len - icoff)
+            return icon_parse_error(icon_env, NULL, "PE icon pixel data was truncated");
+        if (!(rawimage = fmap_need_off_once(map, icoff, pixel_size))) {
+            if (palette)
+                fmap_unneed_ptr(map, palette, (1 << depth) * sizeof(int));
+            cli_mark_scan_incomplete(ctx, "PE icon pixel data could not be read completely");
+            return CL_EREAD;
+        }
     }
     if (!(imagedata = cli_max_malloc((size_t)width * (size_t)height * sizeof(*imagedata)))) {
         if (palette)
@@ -1549,11 +1699,40 @@ static int parseicon(struct ICON_ENV *icon_env, uint32_t rva)
     makebmp("0-noalpha", tempd, width, height, imagedata);
 
     if (depth == 32 && !special_32_is_32) { /* Sometimes it really is 24. Exploited live - see sample 0013839101 */
+        size_t mask_offset;
+        size_t mask_size;
+        size_t pixel_bytes;
+        bool mask_in_range = false;
+
         andlinesz = 4 * (width / 32) + 4 * (width % 32 != 0);
-        if (!(rawimage = fmap_need_off_once(map, icoff + height * scanlinesz, height * andlinesz))) {
-            /* Likely a broken sample - 32bit icon with 24bit data and a broken mask:
-           i could really break out here but i've got the full image, so i'm just forcing full alpha
-           Found in samples: 0008777448, 0009116157, 0009116157 */
+        if ((size_t)height > SIZE_MAX / (size_t)andlinesz) {
+            free(imagedata);
+            cli_mark_scan_incomplete(ctx, "PE icon alpha mask size overflowed");
+            return CL_EPARSE;
+        }
+
+        mask_size   = (size_t)height * (size_t)andlinesz;
+        pixel_bytes = (size_t)height * (size_t)scanlinesz;
+        if (icoff <= SIZE_MAX - pixel_bytes) {
+            mask_offset  = icoff + pixel_bytes;
+            mask_in_range = (mask_offset <= map->len) && (mask_size <= map->len - mask_offset);
+            rawimage     = fmap_need_off_once(map, mask_offset, mask_size);
+        } else {
+            rawimage = NULL;
+        }
+
+        if (!rawimage && mask_in_range) {
+            /* The complete mask range exists in the fmap, so a NULL lookup is
+             * a backing-read failure rather than the legacy malformed icon
+             * case. Required alpha-mask inspection must remain fail-visible. */
+            free(imagedata);
+            cli_mark_scan_incomplete(ctx, "PE icon alpha mask could not be read completely");
+            return CL_EREAD;
+        }
+
+        if (!rawimage) {
+            /* Preserve the legacy fallback for a genuinely out-of-range mask
+             * on a malformed 32-bit icon whose pixel data was complete. */
             for (y = 0; y < height; y++)
                 for (x = 0; x < width; x++)
                     imagedata[y * width + x] |= 0xff000000;

@@ -19,7 +19,7 @@
  */
 
 use std::{
-    ffi::{c_void, CStr},
+    ffi::{c_void, CStr, CString},
     fs::File,
     io::{prelude::*, BufReader},
     mem::ManuallyDrop,
@@ -46,6 +46,52 @@ use clam_sigutil::{
 use log::{debug, warn};
 
 use crate::{ffi_error, ffi_util::FFIError, sys::cl_retflevel, validate_str_param};
+
+const SIGNED_FILE_MAX_SIZE: u64 = 1024 * 1024 * 1024;
+
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    if file_size > SIGNED_FILE_MAX_SIZE || file_size > usize::MAX as u64 {
+        return Err(Error::CannotVerify(format!(
+            "File {:?} exceeds the individual allocation boundary",
+            path
+        )));
+    }
+
+    let expected_size = file_size as usize;
+    let mut data = Vec::new();
+    data.try_reserve_exact(expected_size).map_err(|_| {
+        Error::CannotVerify(format!(
+            "Unable to allocate the signed file {:?}",
+            path
+        ))
+    })?;
+
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        if count > expected_size || data.len() > expected_size - count {
+            return Err(Error::CannotVerify(format!(
+                "File {:?} changed beyond the individual allocation boundary",
+                path
+            )));
+        }
+        data.extend_from_slice(&buffer[..count]);
+    }
+
+    if data.len() != expected_size {
+        return Err(Error::CannotVerify(format!(
+            "File {:?} changed while it was being read",
+            path
+        )));
+    }
+
+    Ok(data)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -98,7 +144,12 @@ pub unsafe extern "C" fn codesign_sign_file(
     append: bool,
     err: *mut *mut FFIError,
 ) -> bool {
-    let target_file_path_str = validate_str_param!(target_file_path_str);
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+
+    let target_file_path_str = validate_str_param!(target_file_path_str, err = err);
     let target_file_path = match Path::new(target_file_path_str).canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -112,11 +163,21 @@ pub unsafe extern "C" fn codesign_sign_file(
         }
     };
 
-    let signature_file_path_str = validate_str_param!(signature_file_path_str);
+    let signature_file_path_str = validate_str_param!(signature_file_path_str, err = err);
     let signature_file_path = Path::new(signature_file_path_str);
 
-    let cert_path_strs: &[*const c_char] =
-        std::slice::from_raw_parts(cert_paths_str, cert_paths_len);
+    if cert_paths_len != 0 && cert_paths_str.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::SignFailed("Intermediate certificate path list is NULL".to_string())
+        );
+    }
+
+    let cert_path_strs: &[*const c_char] = if cert_paths_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(cert_paths_str, cert_paths_len)
+    };
 
     // now convert the cert_path_strs to a Vec<&Path>
     let mut cert_paths: Vec<PathBuf> = Vec::with_capacity(cert_paths_len);
@@ -130,16 +191,16 @@ pub unsafe extern "C" fn codesign_sign_file(
         }
 
         #[allow(unused_unsafe)]
-        let path_str = CStr::from_ptr(path_str)
-            .to_str()
-            .map_err(|e| {
+        let path_str = match CStr::from_ptr(path_str).to_str() {
+            Ok(path_str) => path_str,
+            Err(e) => {
                 warn!("Intermediate path string is not valid unicode: {e}");
-                ffi_error!(
+                return ffi_error!(
                     err = err,
-                    Error::SignFailed("Intermediate certificate path is NULL".to_string())
-                )
-            })
-            .unwrap();
+                    Error::SignFailed("Intermediate certificate path is not valid UTF-8".to_string())
+                );
+            }
+        };
 
         match Path::new(path_str).canonicalize() {
             Ok(path) => cert_paths.push(path),
@@ -155,7 +216,7 @@ pub unsafe extern "C" fn codesign_sign_file(
         }
     }
 
-    let signing_key_path_str = validate_str_param!(signing_key_path_str);
+    let signing_key_path_str = validate_str_param!(signing_key_path_str, err = err);
     let signing_key_path = match Path::new(signing_key_path_str).canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -199,7 +260,7 @@ where
 {
     let signer = Signer::new(signing_key_path, cert_paths)?;
 
-    let data = std::fs::read(target_file_path)?;
+    let data = read_bounded_file(&target_file_path)?;
     let pkcs7 = signer.sign(&data)?;
 
     // Now convert the pkcs7 to a DigitalSig struct which may be converted to a .sign file signature line.
@@ -263,7 +324,24 @@ pub unsafe extern "C" fn codesign_verify_file(
     signer_name: *mut *mut c_char,
     err: *mut *mut FFIError,
 ) -> bool {
-    let signed_file_path_str = validate_str_param!(signed_file_path_str);
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+    if verifier_ptr.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("verifier pointer is NULL".to_string())
+        );
+    }
+    if signer_name.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("signer_name output parameter is NULL".to_string())
+        );
+    }
+
+    let signed_file_path_str = validate_str_param!(signed_file_path_str, err = err);
     let signed_file_path = match Path::new(signed_file_path_str).canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -277,7 +355,7 @@ pub unsafe extern "C" fn codesign_verify_file(
         }
     };
 
-    let signature_file_path_str = validate_str_param!(signature_file_path_str);
+    let signature_file_path_str = validate_str_param!(signature_file_path_str, err = err);
     let signature_file_path = match Path::new(signature_file_path_str).canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -293,20 +371,19 @@ pub unsafe extern "C" fn codesign_verify_file(
 
     let verifier = ManuallyDrop::new(Box::from_raw(verifier_ptr as *mut Verifier));
 
-    // verify that signer_name is not NULL
-    if signer_name.is_null() {
-        // invalid parameter
-        return ffi_error!(
-            err = err,
-            Error::CannotVerify("signer_name output parameter is NULL".to_string())
-        );
-    }
-
     match verify_signed_file(&signed_file_path, &signature_file_path, &verifier) {
         Ok(signer) => {
             debug!("CVD verified successfully");
             // convert the signer_name to a CString and store it in the output parameter
-            let signer_cstr = std::ffi::CString::new(signer).unwrap();
+            let signer_cstr = match CString::new(signer) {
+                Ok(signer_cstr) => signer_cstr,
+                Err(_) => {
+                    return ffi_error!(
+                        err = err,
+                        Error::CannotVerify("signer name contains an interior NUL".to_string())
+                    );
+                }
+            };
             *signer_name = signer_cstr.into_raw();
             true
         }
@@ -329,6 +406,11 @@ pub unsafe extern "C" fn codesign_verifier_new(
     verifier: *mut *mut c_void,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+
     let certs_directory_str = validate_str_param!(certs_directory_str, err = err);
     let certs_directory = match Path::new(certs_directory_str).canonicalize() {
         Ok(p) => p,
@@ -390,16 +472,16 @@ pub fn verify_signed_file(
 ) -> Result<String, Error> {
     let signature_file: File = File::open(signature_file_path)?;
 
-    let mut signed_file: File = File::open(signed_file_path)?;
-
-    let mut file_data = Vec::<u8>::new();
-    let read_result = signed_file.read_to_end(&mut file_data);
-    if let Err(e) = read_result {
-        return Err(Error::CannotVerify(format!(
-            "Error reading file '{:?}': {}",
-            signed_file_path, e
-        )));
-    }
+    let file_data = match read_bounded_file(signed_file_path) {
+        Ok(file_data) => file_data,
+        Err(Error::IoError(e)) => {
+            return Err(Error::CannotVerify(format!(
+                "Error reading file '{:?}': {}",
+                signed_file_path, e
+            )));
+        }
+        Err(error) => return Err(error),
+    };
 
     let reader = BufReader::new(signature_file);
 
@@ -407,14 +489,13 @@ pub fn verify_signed_file(
         // First line should be "#clamsign-MAJOR.MINOR"
         if index == 0 {
             let line = line?;
-            if !line.starts_with("#clamsign") {
+            let Some(version) = line.strip_prefix("#clamsign-") else {
                 return Err(Error::CannotVerify(
                     "Unsupported signature file format, expected first line start with '#clamsign-1.0'".to_string(),
                 ));
-            }
+            };
 
             // Check clamsign version
-            let version = line.split('-').nth(1).unwrap();
             if version != "1.0" {
                 return Err(Error::CannotVerify(
                     "Unsupported signature file version, expected '1.0'".to_string(),
@@ -441,7 +522,15 @@ pub fn verify_signed_file(
 
         match parse_from_cvd_with_meta(SigType::DigitalSignature, &data.into()) {
             Ok((sig, meta)) => {
-                let sig = sig.downcast::<DigitalSig>().unwrap();
+                let sig = match sig.downcast::<DigitalSig>() {
+                    Ok(sig) => sig,
+                    Err(_) => {
+                        return Err(Error::CannotVerify(format!(
+                            "{:?}:{}: Parsed signature has an unexpected type",
+                            signature_file_path, index
+                        )));
+                    }
+                };
 
                 sig.validate(&meta).map_err(|e| {
                     Error::CannotVerify(format!(
@@ -452,7 +541,12 @@ pub fn verify_signed_file(
 
                 // verify the flevel bounds of this signature compared with the current flevel
                 let current_flevel = unsafe { cl_retflevel() };
-                let sig_flevel_range = meta.f_level.unwrap();
+                let Some(sig_flevel_range) = meta.f_level else {
+                    return Err(Error::CannotVerify(format!(
+                        "{:?}:{}: Signature is missing feature level bounds",
+                        signature_file_path, index
+                    )));
+                };
                 if !sig_flevel_range.contains(&current_flevel) {
                     debug!(
                         "{:?}:{}: Signature feature level range {:?} does not include current feature level {}",
@@ -518,7 +612,7 @@ impl Signer {
         let mut cert_stack: Stack<X509> = Stack::new()?;
 
         for cert_path in cert_paths {
-            let cert_bytes = std::fs::read(cert_path)?;
+            let cert_bytes = read_bounded_file(cert_path.as_ref())?;
             let certs = X509::stack_from_pem(&cert_bytes)?;
 
             for cert in certs {
@@ -540,7 +634,7 @@ impl Signer {
             ));
         };
 
-        let signing_key_bytes = std::fs::read(key_path)?;
+        let signing_key_bytes = read_bounded_file(key_path)?;
         let key = PKey::private_key_from_pem(&signing_key_bytes)?;
         debug!("Signing key: {:?}", key);
 
@@ -583,13 +677,15 @@ impl Verifier {
             let path = file.path();
             if path.is_file() {
                 let ext = path.extension();
-                if ext.is_some() && (ext.unwrap() == "pem" || ext.unwrap() == "crt") {
-                    let read_result = std::fs::read(&path);
-                    if let Err(e) = read_result {
-                        debug!("Error reading certificate file '{:?}': {}", path, e);
-                        continue;
-                    }
-                    let certs_in_file = X509::stack_from_pem(&read_result.unwrap())?;
+                if matches!(ext, Some(ext) if ext == "pem" || ext == "crt") {
+                    let cert_bytes = match read_bounded_file(&path) {
+                        Ok(cert_bytes) => cert_bytes,
+                        Err(e) => {
+                            debug!("Error reading certificate file '{:?}': {}", path, e);
+                            continue;
+                        }
+                    };
+                    let certs_in_file = X509::stack_from_pem(&cert_bytes)?;
 
                     for cert in certs_in_file {
                         // Some valid trust anchors do not carry a Common Name.
@@ -654,5 +750,58 @@ impl Verifier {
         } else {
             Err(Error::NotSigned)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_file_rejects_individual_allocation_overflow() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file()
+            .set_len(SIGNED_FILE_MAX_SIZE + 1)
+            .unwrap();
+
+        let result = read_bounded_file(file.path());
+        assert!(matches!(
+            result,
+            Err(Error::CannotVerify(message))
+                if message.contains("individual allocation boundary")
+        ));
+    }
+
+    #[test]
+    fn malformed_signature_header_is_fail_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let signed_file = directory.path().join("signed.bin");
+        let signature_file = directory.path().join("signed.bin.sign");
+        std::fs::write(&signed_file, b"signed data").unwrap();
+        std::fs::write(&signature_file, b"#clamsign\n").unwrap();
+
+        let verifier = Verifier::new(directory.path()).unwrap();
+        let result = verify_signed_file(&signed_file, &signature_file, &verifier);
+
+        assert!(matches!(
+            result,
+            Err(Error::CannotVerify(message))
+                if message.contains("signature file format")
+        ));
+    }
+
+    #[test]
+    fn verifier_new_rejects_null_error_output() {
+        let directory = std::ffi::CString::new(".").unwrap();
+
+        let result = unsafe {
+            codesign_verifier_new(
+                directory.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+
+        assert!(!result);
     }
 }

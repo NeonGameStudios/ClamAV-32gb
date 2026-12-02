@@ -89,11 +89,20 @@ static void unrar_dbgmsg_internal(const char* str, ...)
 
 uint8_t unrar_debug = 0;
 
+struct unrar_callback_data {
+    char* output_buffer;
+    cl_unrar_progress_callback_t progress;
+    void* progress_context;
+    uint64_t output_bytes;
+    uint64_t output_limit;
+    bool output_limit_exceeded;
+};
+
 /**
  * @brief  Translate an ERAR_<code> to the appropriate UNRAR_<code>
  *
  * @param errorCode ERAR_<code>
- * @return cl_unrar_error_t UNRAR_OK, UNRAR_ENCRYPTED, or UNRAR_ERR.
+ * @return cl_unrar_error_t The normalized UnRAR status.
  */
 static cl_unrar_error_t unrar_retcode(int retcode)
 {
@@ -140,18 +149,22 @@ static cl_unrar_error_t unrar_retcode(int retcode)
         }
         case ERAR_ECREATE: {
             unrar_dbgmsg("unrar_retcode: File create error.\n");
+            status = UNRAR_ECREATE;
             break;
         }
         case ERAR_ECLOSE: {
             unrar_dbgmsg("unrar_retcode: File close error.\n");
+            status = UNRAR_ECLOSE;
             break;
         }
         case ERAR_EREAD: {
             unrar_dbgmsg("unrar_retcode: Read error.\n");
+            status = UNRAR_EREAD;
             break;
         }
         case ERAR_EWRITE: {
             unrar_dbgmsg("unrar_retcode: Write error.\n");
+            status = UNRAR_EWRITE;
             break;
         }
         case ERAR_EREFERENCE: {
@@ -205,6 +218,10 @@ cl_unrar_error_t unrar_open(const char* filename, void** hArchive, char** commen
         goto done;
     }
 
+    *hArchive    = NULL;
+    *comment     = NULL;
+    *comment_size = 0;
+
     /* Enable debug messages in unrar_iface.cpp */
     unrar_debug = debug_flag;
 
@@ -239,11 +256,13 @@ cl_unrar_error_t unrar_open(const char* filename, void** hArchive, char** commen
         }
         case ERAR_BAD_DATA: {
             unrar_dbgmsg("unrar_open: Archive Comments may be broken.\n");
-            break;
+            status = UNRAR_ERR;
+            goto done;
         }
         case ERAR_SMALL_BUF: {
             unrar_dbgmsg("unrar_open: Comment buffer was too small, comments are not read completely.\n");
-            break;
+            status = UNRAR_ERR;
+            goto done;
         }
         case 1: {
             unrar_dbgmsg("unrar_open: Archive Comments read completely.\n");
@@ -251,10 +270,13 @@ cl_unrar_error_t unrar_open(const char* filename, void** hArchive, char** commen
         }
         case ERAR_NO_MEMORY: {
             unrar_dbgmsg("unrar_open: Not enough memory to extract comments!\n");
-            break;
+            status = UNRAR_EMEM;
+            goto done;
         }
         default: {
             unrar_dbgmsg("unrar_open: Unknown archive comment state %u!\n", archiveData->CmtState);
+            status = UNRAR_ERR;
+            goto done;
         }
     }
 
@@ -263,7 +285,8 @@ cl_unrar_error_t unrar_open(const char* filename, void** hArchive, char** commen
         *comment      = unrar_strndup(archiveData->CmtBuf, *comment_size);
         if (NULL == *comment) {
             unrar_dbgmsg("unrar_open: Error duplicating comment buffer.\n");
-            *comment_size = 0;
+            status = UNRAR_EMEM;
+            goto done;
         }
     }
 
@@ -279,6 +302,7 @@ cl_unrar_error_t unrar_open(const char* filename, void** hArchive, char** commen
 
     unrar_dbgmsg("unrar_open: Opened archive: %s\n", filename);
     *hArchive = (void*)archiveHandle;
+    archiveHandle = NULL;
     status    = UNRAR_OK;
 
 done:
@@ -289,6 +313,11 @@ done:
             archiveData->CmtBuf = NULL;
         }
         free(archiveData);
+    }
+
+    if (NULL != archiveHandle) {
+        RARCloseArchive(archiveHandle);
+        archiveHandle = NULL;
     }
 
     return status;
@@ -336,9 +365,10 @@ cl_unrar_error_t unrar_peek_file_header(void* hArchive, unrar_metadata_t* file_m
         goto done;
     }
 
-    file_metadata->unpack_size = headerData.UnpSize + ((int64_t)headerData.UnpSizeHigh << 32);
-    file_metadata->pack_size   = headerData.PackSize + ((int64_t)headerData.PackSizeHigh << 32);
-    strncpy(file_metadata->filename, headerData.FileName, 1024);
+    file_metadata->unpack_size = (uint64_t)headerData.UnpSize + ((uint64_t)headerData.UnpSizeHigh << 32);
+    file_metadata->pack_size   = (uint64_t)headerData.PackSize + ((uint64_t)headerData.PackSizeHigh << 32);
+    strncpy(file_metadata->filename, headerData.FileName, sizeof(file_metadata->filename) - 1);
+    file_metadata->filename[sizeof(file_metadata->filename) - 1] = '\0';
     file_metadata->crc       = headerData.FileCRC;
     file_metadata->encrypted = (headerData.Flags & RHDF_ENCRYPTED) ? 1 : 0;
     file_metadata->is_dir    = (headerData.Flags & RHDF_DIRECTORY) ? 1 : 0;
@@ -371,24 +401,36 @@ done:
     return status;
 }
 
-cl_unrar_error_t unrar_extract_file(void* hArchive, const char* destPath, char* outputBuffer)
+cl_unrar_error_t unrar_extract_file_ex(void* hArchive, const char* destPath, char* outputBuffer,
+                                       cl_unrar_progress_callback_t progress, void* progress_context,
+                                       uint64_t output_limit)
 {
     cl_unrar_error_t status = UNRAR_ERR;
     int process_file_ret    = 0;
+    struct unrar_callback_data callback_data;
 
     if (NULL == hArchive || NULL == destPath) {
         unrar_dbgmsg("unrar_extract_file: Invalid arguments.\n");
         goto done;
     }
 
-    if (NULL != outputBuffer) {
-        LPARAM UserData = (LPARAM)outputBuffer;
-        RARSetCallback(hArchive, CallbackProc, UserData);
-    }
+    callback_data.output_buffer   = outputBuffer;
+    callback_data.progress        = progress;
+    callback_data.progress_context = progress_context;
+    callback_data.output_bytes    = 0;
+    callback_data.output_limit    = output_limit;
+    callback_data.output_limit_exceeded = false;
+    RARSetCallback(hArchive, CallbackProc, (LPARAM)&callback_data);
 
     process_file_ret = RARProcessFile(hArchive, RAR_EXTRACT, NULL, (char*)destPath);
-    if (ERAR_BAD_DATA == process_file_ret) {
-        unrar_dbgmsg("unrar_extract_file: Warning: Bad data/Invalid CRC. Attempting to scan anyways...\n");
+    if (callback_data.output_limit_exceeded) {
+        unrar_dbgmsg("unrar_extract_file: Decoder output exceeded the declared member size.\n");
+        status = UNRAR_EOUTPUT;
+        goto done;
+    } else if (ERAR_BAD_DATA == process_file_ret) {
+        unrar_dbgmsg("unrar_extract_file: Bad data/Invalid CRC; refusing to scan a partial member.\n");
+        status = UNRAR_ERR;
+        goto done;
     } else if (ERAR_SUCCESS != process_file_ret) {
         status = unrar_retcode(process_file_ret);
         goto done;
@@ -407,15 +449,30 @@ done:
     return status;
 }
 
-cl_unrar_error_t unrar_skip_file(void* hArchive)
+cl_unrar_error_t unrar_extract_file(void* hArchive, const char* destPath, char* outputBuffer)
+{
+    return unrar_extract_file_ex(hArchive, destPath, outputBuffer, NULL, NULL, UINT64_MAX);
+}
+
+cl_unrar_error_t unrar_skip_file_ex(void* hArchive, cl_unrar_progress_callback_t progress,
+                                    void* progress_context)
 {
     cl_unrar_error_t status = UNRAR_ERR;
     int process_file_ret    = 0;
+    struct unrar_callback_data callback_data;
 
     if (NULL == hArchive) {
         unrar_dbgmsg("unrar_skip_file: Invalid arguments.\n");
         goto done;
     }
+
+    callback_data.output_buffer    = NULL;
+    callback_data.progress         = progress;
+    callback_data.progress_context = progress_context;
+    callback_data.output_bytes     = 0;
+    callback_data.output_limit     = UINT64_MAX;
+    callback_data.output_limit_exceeded = false;
+    RARSetCallback(hArchive, CallbackProc, (LPARAM)&callback_data);
 
     process_file_ret = RARProcessFile(hArchive, RAR_SKIP, NULL, NULL);
     if (ERAR_SUCCESS != process_file_ret) {
@@ -432,14 +489,25 @@ done:
     return status;
 }
 
+cl_unrar_error_t unrar_skip_file(void* hArchive)
+{
+    return unrar_skip_file_ex(hArchive, NULL, NULL);
+}
+
+cl_unrar_error_t unrar_close_ex(void* hArchive)
+{
+    return unrar_retcode(RARCloseArchive(hArchive));
+}
+
 void unrar_close(void* hArchive)
 {
-    RARCloseArchive(hArchive);
+    (void)unrar_close_ex(hArchive);
 }
 
 int CALLBACK CallbackProc(UINT msg, LPARAM UserData, LPARAM P1, LPARAM P2)
 {
     int status = 1; /* -1 to cancel, 1 to continue */
+    struct unrar_callback_data* callback_data = (struct unrar_callback_data*)UserData;
 
     switch (msg) {
         case UCM_CHANGEVOLUMEW: {
@@ -450,7 +518,25 @@ int CALLBACK CallbackProc(UINT msg, LPARAM UserData, LPARAM P1, LPARAM P2)
             break;
         }
         case UCM_PROCESSDATA: {
-            char* UserBuffer = (char*)UserData;
+            char* UserBuffer = callback_data ? callback_data->output_buffer : NULL;
+
+            if (callback_data != NULL) {
+                if (P2 < 0 || callback_data->output_bytes > callback_data->output_limit ||
+                    (uint64_t)P2 > callback_data->output_limit - callback_data->output_bytes) {
+                    callback_data->output_limit_exceeded = true;
+                    status = -1;
+                    unrar_dbgmsg("CallbackProc: Decoder output exceeded the declared member size.\n");
+                    break;
+                }
+                callback_data->output_bytes += (uint64_t)P2;
+            }
+
+            if (callback_data != NULL && callback_data->progress != NULL &&
+                callback_data->progress(callback_data->progress_context) != 0) {
+                status = -1;
+                unrar_dbgmsg("CallbackProc: Progress callback requested extraction cancellation.\n");
+                break;
+            }
 
             if (UserBuffer == NULL) {
                 /* No buffer provided, continue with extraction to a temp file. */

@@ -71,6 +71,10 @@ static cl_error_t gpt_crc32_fmap(cli_ctx *ctx, size_t offset, size_t length, uin
 
     while (done < length) {
         size_t chunk = MIN(sizeof(buffer), length - done);
+        cl_error_t time_status = cli_checktimelimit(ctx);
+
+        if (time_status != CL_SUCCESS)
+            return time_status;
 
         if (fmap_readn(ctx->fmap, buffer, offset + done, chunk) != chunk) {
             cli_mark_scan_incomplete(ctx, "GPT partition table could not be read completely");
@@ -106,38 +110,77 @@ enum GPT_SCANSTATE {
 };
 
 static cl_error_t gpt_scan_partitions(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize);
-static cl_error_t gpt_validate_header(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize);
+static cl_error_t gpt_validate_header(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize,
+                                      uint64_t expected_current_lba);
 static cl_error_t gpt_check_mbr(cli_ctx *ctx, size_t sectorsize);
 static void gpt_printSectors(cli_ctx *ctx, size_t sectorsize);
 static void gpt_printGUID(uint8_t GUID[], const char *msg);
 static cl_error_t gpt_partition_intersection(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize);
 
+static bool gpt_partition_entry_is_unused(const struct gpt_partition_entry *entry)
+{
+    size_t i;
+
+    if (entry == NULL)
+        return false;
+
+    for (i = 0; i < sizeof(entry->typeGUID); ++i) {
+        if (entry->typeGUID[i] != 0)
+            return false;
+    }
+
+    return true;
+}
+
 /* returns 0 on failing to detect sectorsize */
+static cl_error_t gpt_detect_size_read(fmap_t *map, size_t *detected_size, cli_ctx *ctx)
+{
+    static const size_t candidates[] = {512, 1024, 2048, 4096};
+    unsigned char signature[sizeof(GPT_SIGNATURE_STR) - 1];
+    size_t i;
+
+    if (map == NULL || detected_size == NULL)
+        return CL_EARG;
+
+    *detected_size = 0;
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        size_t offset = candidates[i];
+        size_t bytes_read;
+
+        /* An unavailable candidate is ordinary non-GPT input. Once the
+         * complete candidate range is inside the map, however, a failed
+         * backing read is an operational error and must remain visible. */
+        if (offset > map->len || sizeof(signature) > map->len - offset)
+            continue;
+
+        bytes_read = fmap_readn(map, signature, offset, sizeof(signature));
+        if (bytes_read == (size_t)-1) {
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "GPT sector-size probe could not be read completely");
+            return CL_EREAD;
+        }
+        if (bytes_read != sizeof(signature)) {
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "GPT sector-size probe was truncated");
+            return CL_EFORMAT;
+        }
+        if (memcmp(signature, GPT_SIGNATURE_STR, sizeof(signature)) == 0) {
+            *detected_size = offset;
+            return CL_SUCCESS;
+        }
+    }
+
+    return CL_EFORMAT;
+}
+
 size_t gpt_detect_size(fmap_t *map)
 {
-    unsigned char *buff;
+    size_t detected_size = 0;
 
-    buff = (unsigned char *)fmap_need_off_once(map, 512, 8);
-    if (!buff) return 0;
-    if (0 == strncmp((const char *)buff, GPT_SIGNATURE_STR, 8))
-        return 512;
+    if (gpt_detect_size_read(map, &detected_size, NULL) != CL_SUCCESS)
+        return 0;
 
-    buff = (unsigned char *)fmap_need_off_once(map, 1024, 8);
-    if (!buff) return 0;
-    if (0 == strncmp((const char *)buff, GPT_SIGNATURE_STR, 8))
-        return 1024;
-
-    buff = (unsigned char *)fmap_need_off_once(map, 2048, 8);
-    if (!buff) return 0;
-    if (0 == strncmp((const char *)buff, GPT_SIGNATURE_STR, 8))
-        return 2048;
-
-    buff = (unsigned char *)fmap_need_off_once(map, 4096, 8);
-    if (!buff) return 0;
-    if (0 == strncmp((const char *)buff, GPT_SIGNATURE_STR, 8))
-        return 4096;
-
-    return 0;
+    return detected_size;
 }
 
 /* attempts to detect sector size is input as 0 */
@@ -147,20 +190,37 @@ cl_error_t cli_scangpt(cli_ctx *ctx, size_t sectorsize)
     struct gpt_header phdr, shdr;
     enum GPT_SCANSTATE state = INVALID;
     cl_error_t secondary_status;
+    cl_error_t header_status;
+    bool secondary_header_incomplete = false;
     size_t maplen;
-    off_t pos = 0;
+    size_t pos = 0;
 
     gpt_parsemsg("The beginning of something big: GPT parsing\n");
 
-    if (!ctx || !ctx->fmap) {
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
         cli_errmsg("cli_scangpt: Invalid context\n");
-        status = CL_ENULLARG;
+        cli_mark_scan_incomplete(ctx, "GPT input map is unavailable");
+        status = CL_EPARSE;
         goto done;
     }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+    if (SCAN_HEURISTIC_PARTITION_INTXN && ctx->dconf == NULL)
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        goto done;
 
     /* sector size calculation */
     if (sectorsize == 0) {
-        sectorsize = gpt_detect_size(ctx->fmap);
+        status = gpt_detect_size_read(ctx->fmap, &sectorsize, ctx);
+        if (status != CL_SUCCESS)
+            goto done;
         cli_dbgmsg("cli_scangpt: detected %lu sector size\n", (unsigned long)sectorsize);
     }
     if (sectorsize == 0) {
@@ -202,7 +262,17 @@ cl_error_t cli_scangpt(cli_ctx *ctx, size_t sectorsize)
 
     pos = maplen - sectorsize; /* last sector is the secondary gpt header */
 
-    if (gpt_validate_header(ctx, phdr, sectorsize)) {
+    header_status = gpt_validate_header(ctx, phdr, sectorsize, GPT_PRIMARY_HDR_LBA);
+    if (header_status != CL_SUCCESS) {
+        /* A malformed primary header can legitimately fall back to the
+         * secondary copy. An operational failure while validating its
+         * partition table cannot: treating that failure as mere corruption
+         * would allow a successful secondary scan to hide an incomplete
+         * primary inspection. */
+        if (header_status != CL_EFORMAT) {
+            status = header_status;
+            goto done;
+        }
         cli_dbgmsg("cli_scangpt: Primary GPT header is invalid\n");
         cli_dbgmsg("cli_scangpt: Using secondary GPT header\n");
 
@@ -215,10 +285,11 @@ cl_error_t cli_scangpt(cli_ctx *ctx, size_t sectorsize)
             goto done;
         }
 
-        if (gpt_validate_header(ctx, shdr, sectorsize)) {
+        header_status = gpt_validate_header(ctx, shdr, sectorsize, maplen / sectorsize - 1);
+        if (header_status != CL_SUCCESS) {
             cli_dbgmsg("cli_scangpt: Secondary GPT header is invalid\n");
             cli_dbgmsg("cli_scangpt: Disk is unusable\n");
-            status = CL_EFORMAT;
+            status = header_status;
             goto done;
         }
     } else {
@@ -234,17 +305,27 @@ cl_error_t cli_scangpt(cli_ctx *ctx, size_t sectorsize)
                 status = secondary_status;
                 goto done;
             }
-        } else if (gpt_validate_header(ctx, shdr, sectorsize)) {
-            cli_dbgmsg("cli_scangpt: Secondary GPT header is invalid\n");
+        } else {
+            header_status = gpt_validate_header(ctx, shdr, sectorsize, maplen / sectorsize - 1);
+            if (header_status != CL_SUCCESS) {
+                cli_dbgmsg("cli_scangpt: Secondary GPT header is invalid\n");
+                if (header_status != CL_EFORMAT) {
+                    status = header_status;
+                    goto done;
+                }
+                cli_mark_scan_incomplete(ctx, "GPT secondary header was invalid");
+                secondary_header_incomplete = true;
+            }
         }
         /* check that the two partition table crc32 checksum match,
          * may want a different hashing function */
-        else if (phdr.tableCRC32 != shdr.tableCRC32) {
+        if (secondary_status == CL_SUCCESS && header_status == CL_SUCCESS &&
+            phdr.tableCRC32 != shdr.tableCRC32) {
             cli_dbgmsg("cli_scangpt: Primary and secondary GPT header table CRC32 differ\n");
             cli_dbgmsg("cli_scangpt: Set to scan primary and secondary partition tables\n");
 
             state = BOTH;
-        } else {
+        } else if (secondary_status == CL_SUCCESS && header_status == CL_SUCCESS) {
             cli_dbgmsg("cli_scangpt: Secondary GPT header check OK\n");
         }
     }
@@ -295,11 +376,14 @@ cl_error_t cli_scangpt(cli_ctx *ctx, size_t sectorsize)
             cli_dbgmsg("cli_scangpt: State is invalid\n");
     }
 
-    status = CL_SUCCESS;
+    if (secondary_header_incomplete && status == CL_SUCCESS)
+        status = CL_EPARSE;
 
 done:
     if (ctx && status != CL_SUCCESS && status != CL_VIRUS && status != CL_BREAK && !ctx->scan_incomplete)
         cli_mark_scan_incomplete(ctx, "GPT inspection ended before completion");
+    if (ctx && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
 
     return status;
 }
@@ -357,6 +441,10 @@ static cl_error_t gpt_scan_partitions(cli_ctx *ctx, struct gpt_header hdr, size_
         return CL_EFORMAT;
     }
     for (i = 0; i < max_prtns; ++i) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
         /* read in partition entry */
         status = gpt_read(ctx, &gpe, pos, sizeof(gpe), "GPT partition entry could not be read completely");
         if (status != CL_SUCCESS) {
@@ -372,9 +460,19 @@ static cl_error_t gpt_scan_partitions(cli_ctx *ctx, struct gpt_header hdr, size_
             gpe.name[j] = le16_to_host(gpe.name[j]);
         }
 
-        /* check that partition is not empty and within a valid location */
-        if (gpe.firstLBA == 0) {
-            /* empty partition, invalid */
+        /* An unused GPT entry has an all-zero type GUID and an all-zero LBA
+         * range. A typed entry with a zero start, or an unused entry carrying
+         * stale coordinates, is malformed rather than an empty partition. */
+        if (gpt_partition_entry_is_unused(&gpe)) {
+            if (gpe.firstLBA != 0 || gpe.lastLBA != 0) {
+                cli_mark_scan_incomplete(ctx, "GPT unused partition entry has a non-zero range");
+                status = CL_EFORMAT;
+                goto done;
+            }
+        } else if (gpe.firstLBA == 0) {
+            cli_mark_scan_incomplete(ctx, "GPT typed partition entry has a zero start");
+            status = CL_EFORMAT;
+            goto done;
         } else if ((gpe.firstLBA > gpe.lastLBA) ||
                    (gpe.firstLBA < hdr.firstUsableLBA) || (gpe.lastLBA > hdr.lastUsableLBA)) {
             cli_dbgmsg("cli_scangpt: GPT partition exists outside specified bounds\n");
@@ -394,7 +492,7 @@ static cl_error_t gpt_scan_partitions(cli_ctx *ctx, struct gpt_header hdr, size_
 
             /* print partition entry data for debug */
             cli_dbgmsg("GPT Partition Entry %u:\n", i);
-            cli_dbgmsg("Name: %s\n", namestr);
+            cli_dbgmsg("Name: %s\n", namestr ? namestr : "");
             gpt_printGUID(gpe.typeGUID, "Type GUID");
             gpt_printGUID(gpe.uniqueGUID, "Unique GUID");
             cli_dbgmsg("Attributes: %llx\n", (long long unsigned)gpe.attributes);
@@ -439,7 +537,8 @@ done:
     return status;
 }
 
-static cl_error_t gpt_validate_header(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize)
+static cl_error_t gpt_validate_header(cli_ctx *ctx, struct gpt_header hdr, size_t sectorsize,
+                                      uint64_t expected_current_lba)
 {
     cl_error_t status = CL_SUCCESS;
     uint32_t crc32_calc, crc32_ref;
@@ -524,9 +623,9 @@ static cl_error_t gpt_validate_header(cli_ctx *ctx, struct gpt_header hdr, size_
     }
 
     /* check that sectors are in a valid configuration */
-    if (!((hdr.currentLBA == GPT_PRIMARY_HDR_LBA && hdr.backupLBA == lastLBA) ||
-          (hdr.currentLBA == lastLBA && hdr.backupLBA == GPT_PRIMARY_HDR_LBA))) {
-        cli_dbgmsg("cli_scangpt: GPT secondary header is not last LBA\n");
+    if (hdr.currentLBA != expected_current_lba ||
+        hdr.backupLBA != (expected_current_lba == GPT_PRIMARY_HDR_LBA ? lastLBA : GPT_PRIMARY_HDR_LBA)) {
+        cli_dbgmsg("cli_scangpt: GPT header location does not match its physical copy\n");
         status = CL_EFORMAT;
         goto done;
     }
@@ -720,6 +819,10 @@ static cl_error_t gpt_partition_intersection(cli_ctx *ctx, struct gpt_header hdr
         goto done;
     }
     for (i = 0; i < max_prtns; ++i) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
         /* read in partition entry */
         status = gpt_read(ctx, &gpe, pos, sizeof(gpe), "GPT intersection entry could not be read completely");
         if (status != CL_SUCCESS) {
@@ -731,8 +834,16 @@ static cl_error_t gpt_partition_intersection(cli_ctx *ctx, struct gpt_header hdr
         gpe.firstLBA = le64_to_host(gpe.firstLBA);
         gpe.lastLBA  = le64_to_host(gpe.lastLBA);
 
-        if (gpe.firstLBA == 0) {
-            /* empty partition, invalid */
+        if (gpt_partition_entry_is_unused(&gpe)) {
+            if (gpe.firstLBA != 0 || gpe.lastLBA != 0) {
+                cli_mark_scan_incomplete(ctx, "GPT unused partition entry has a non-zero range");
+                status = CL_EFORMAT;
+                goto done;
+            }
+        } else if (gpe.firstLBA == 0) {
+            cli_mark_scan_incomplete(ctx, "GPT typed partition entry has a zero start");
+            status = CL_EFORMAT;
+            goto done;
         } else if ((gpe.firstLBA > gpe.lastLBA) ||
                    (gpe.firstLBA < hdr.firstUsableLBA) || (gpe.lastLBA > hdr.lastUsableLBA)) {
             /* partition exists outside bounds specified by header or invalid */
@@ -751,6 +862,8 @@ static cl_error_t gpt_partition_intersection(cli_ctx *ctx, struct gpt_header hdr
                         goto done;
                     }
                 } else {
+                    if (ret == CL_EMEM)
+                        cli_mark_scan_incomplete(ctx, "GPT partition intersection tracking could not be allocated");
                     status = ret;
                     goto done;
                 }

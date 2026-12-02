@@ -230,6 +230,15 @@ set(LIBCLAMAV_SOURCES
     default.h
     filetypes_int.h     filetypes.c     filetypes.h
     fmap.c              fmap.h
+    ram_owned_input.c   ram_owned_input.h
+    ram_cache_observer.c ram_cache_observer.h
+    ram_observer_context.c ram_observer_context.h
+    ram_proof_custody.c ram_proof_custody.h
+    ram_residency_proof.c ram_residency_proof.h
+    ram_owned_residency.c
+    ram_residency_bridge.c ram_residency_bridge.h
+    ram_residency_observer.c ram_residency_observer.h
+    ram_swap_check.c    ram_swap_check.h
     mpool.c             mpool.h
     others.c
     perflogging.c       perflogging.h
@@ -319,7 +328,7 @@ set(LIBCLAMAV_SOURCES
     vba_extract.c       vba_extract.h
     # executables
     asn1.c              asn1.h
-    elf.c               elf.h
+    elf.c               clamav_elf.h
     execs.c             execs.h
     macho.c             macho.h
     pe_icons.c          pe_icons.h
@@ -391,6 +400,10 @@ set(LIBCLAMAV_SOURCES
     openioc.c           openioc.h
     # JPEG image format checker
     jpeg.c              jpeg.h
+    # BMP image format structural admission
+    bmp.c               bmp.h
+    # JPEG 2000 image format structural admission
+    jp2.c               jp2.h
     # PNG image format checker
     png.c               png.h
     # TIFF image format checker
@@ -400,6 +413,17 @@ set(LIBCLAMAV_SOURCES
     # UDF partition
     udf.c               udf.h
 )
+
+# LLVM's sanitizer runtime reports an ODR violation when GCC emits the two
+# identical switch tables for the UDF allocation-descriptor paths.
+# This only matters when the Rust tests are address-instrumented and link the
+# C archive directly; keep the production and ordinary C sanitizer builds
+# unchanged while making the mixed C/Rust sanitizer test deterministic.
+if(CMAKE_C_FLAGS MATCHES "-fsanitize=address" AND
+   RUSTFLAGS MATCHES "(^| )-Zsanitizer=address($| )")
+    set_source_files_properties(udf.c PROPERTIES
+        COMPILE_OPTIONS "-fno-jump-tables;-fno-tree-switch-conversion")
+endif()
 
 if(ENABLE_SHARED_LIB)
     # The clamav shared library.
@@ -413,6 +437,12 @@ if(ENABLE_SHARED_LIB)
             ${LIBCLAMAV_SOURCES}
         PUBLIC
             clamav.h )
+    if(ENABLE_LARGE_FILE_QUALIFICATION_TEST)
+        # Qualification builds may lower the consumed-RAM PCRE subject budget
+        # to exercise the real pager path on bounded fixtures. This hook is
+        # absent from ordinary production builds and can only lower the limit.
+        target_compile_definitions(clamav PRIVATE CLAMAV_TEST_RAM_PCRE_BUDGET_OVERRIDE=1)
+    endif()
     if(WIN32)
         target_sources( clamav PRIVATE libclamav_main.c )
     endif()
@@ -551,6 +581,10 @@ if(ENABLE_STATIC_LIB)
             ${LIBCLAMAV_SOURCES}
         PUBLIC
             clamav.h )
+    if(ENABLE_LARGE_FILE_QUALIFICATION_TEST)
+        # Keep the test-only low-budget seam consistent for static test builds.
+        target_compile_definitions(clamav_static PRIVATE CLAMAV_TEST_RAM_PCRE_BUDGET_OVERRIDE=1)
+    endif()
     if(WIN32)
         target_sources( clamav_static PRIVATE libclamav_main.c )
     endif()
@@ -579,8 +613,16 @@ if(ENABLE_STATIC_LIB)
             LibXml2::LibXml2
             JSONC::jsonc )
         if (ENABLE_UNRAR)
+            target_compile_definitions(clamav_static PRIVATE UNRAR_LINKED)
             target_link_libraries( clamav_static PUBLIC ClamAV::libunrar_iface_static)
         endif()
+
+    if(LLVM_FOUND)
+        # Static consumers contain bytecode_runtime's objects too, so they
+        # need the same JIT link interface as the shared libclamav target.
+        target_link_directories( clamav_static PUBLIC ${LLVM_LIBRARY_DIRS} )
+        target_link_libraries( clamav_static PUBLIC ${LLVM_LIBRARIES} )
+    endif()
 
     if (WIN32)
         target_link_libraries( clamav_static

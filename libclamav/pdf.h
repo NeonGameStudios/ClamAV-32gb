@@ -21,6 +21,8 @@
 #ifndef __PDF_H
 #define __PDF_H
 
+#include <limits.h>
+
 #include "others.h"
 #define PDF_FILTERLIST_MAX 64
 
@@ -30,7 +32,54 @@
 #define PDF_DEEP_PARSE_MAX_SIZE ((size_t)64 * 1024 * 1024)
 #define PDF_INPUT_WINDOW_SIZE (64 * 1024)
 
+#if defined(HAVE_MMAP) && defined(HAVE_SYS_MMAN_H)
+#define PDF_HAVE_FILE_BACKED_OBJECT_STREAMS 1
+#else
+#define PDF_HAVE_FILE_BACKED_OBJECT_STREAMS 0
+#endif
+
+static inline cl_error_t cli_pdf_legacy_dict_length(size_t length, int *legacy_length)
+{
+    if (legacy_length == NULL)
+        return CL_ENULLARG;
+    if (length > (size_t)INT_MAX)
+        return CL_ERESOURCE;
+
+    *legacy_length = (int)length;
+    return CL_SUCCESS;
+}
+
+/* Compute the bounded workspace used by legacy PDF password checks. The
+ * file-ID length is derived from PDF input and the callers must not form the
+ * native-size additions until both overflow and the shared allocation ceiling
+ * have been checked. */
+static inline cl_error_t cli_pdf_encryption_buffer_size(size_t file_id_length,
+                                                         size_t prefix_length,
+                                                         size_t suffix_length,
+                                                         size_t *buffer_size)
+{
+    size_t total;
+
+    if (buffer_size == NULL)
+        return CL_ENULLARG;
+    if (prefix_length > SIZE_MAX - file_id_length)
+        return CL_ERESOURCE;
+    total = prefix_length + file_id_length;
+    if (suffix_length > SIZE_MAX - total)
+        return CL_ERESOURCE;
+    total += suffix_length;
+    if (total > CLI_MAX_ALLOCATION)
+        return CL_ERESOURCE;
+
+    *buffer_size = total;
+    return CL_SUCCESS;
+}
+
 #define PDF_OBJECT_RECURSION_LIMIT 25
+/* Internal object IDs pack the format's object number and generation into
+ * one 32-bit lookup key; reject values that cannot be represented losslessly. */
+#define PDF_PACKED_OBJECT_NUMBER_MAX 0x00ffffffU
+#define PDF_PACKED_GENERATION_NUMBER_MAX 0x000000ffU
 
 struct objstm_struct {
     size_t first;         // offset of first obj
@@ -41,6 +90,9 @@ struct objstm_struct {
     size_t nobjs_found;   // number of objects actually found in the object stream
     char *streambuf;      // address of stream buffer, beginning with first obj pair
     size_t streambuf_len; // length of stream buffer, includes pairs followed by actual objects
+    uint64_t temporary_reserved; // retained file-backed bytes charged to the scan
+    cl_error_t parse_status;     // retained because parsed objects reference this backing
+    bool streambuf_is_mapped;    // streambuf is a read-only file-backed mapping, not heap memory
 };
 
 struct pdf_obj {
@@ -170,6 +222,8 @@ struct pdf_struct {
     off_t startoff;
     cli_ctx *ctx;
     const char *dir;
+    /* Set by pdf_extract_obj while its temporary output remains live. */
+    uint64_t *temporary_reserved;
     unsigned files;
     uint32_t enc_objid;
     char *fileID;
@@ -177,6 +231,7 @@ struct pdf_struct {
     char *key;
     unsigned keylen;
     struct pdf_stats stats;
+    cl_error_t metadata_status;
     struct objstm_struct **objstms;
     uint32_t nobjstms;
     uint32_t parse_recursion_depth;
@@ -190,15 +245,27 @@ struct pdf_struct {
 
 cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset);
 cl_error_t cli_pdf_header_check(fmap_t *map, off_t offset);
+
+/**
+ * @brief Validate an embedded PDF header against scan context state.
+ *
+ * This internal admission probe preserves the map-only header semantics while
+ * making missing input and pre-existing incomplete state fail-visible.
+ */
+cl_error_t cli_pdf_embedded_header_check(cli_ctx *ctx, off_t offset);
 void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj);
 cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t flags);
 cl_error_t pdf_findobj(struct pdf_struct *pdf);
 struct pdf_obj *find_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t objid);
 
 void pdf_handle_enc(struct pdf_struct *pdf);
+cl_error_t pdf_derive_object_key(struct pdf_struct *pdf, uint32_t id,
+                                 enum enc_method enc_method,
+                                 unsigned char key[16], size_t *key_length);
 char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *length, enum enc_method enc_method);
 enum enc_method get_enc_method(struct pdf_struct *pdf, struct pdf_obj *obj);
 enum enc_method parse_enc_method(const char *dict, unsigned len, const char *key, enum enc_method def);
+bool pdf_name_equals(const char *left, const char *right);
 
 void pdfobj_flag(struct pdf_struct *pdf, struct pdf_obj *obj, enum pdf_flag flag);
 char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *in, size_t len);
@@ -206,12 +273,21 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
 struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, size_t objsize, char *begin, char **endchar);
 struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, size_t objsize, char *begin, char **endchar);
 
-int is_object_reference(char *begin, char **endchar, uint32_t *id);
+/* Returns 1 for a valid reference, 0 for a non-reference, -1 when the packed
+ * object-number or generation width cannot represent the reference, and -2
+ * when the parser deadline expires. */
+int is_object_reference(struct pdf_struct *pdf, char *begin, char **endchar, uint32_t *id);
 void pdf_free_dict(struct pdf_dict *dict);
 void pdf_free_array(struct pdf_array *array);
 void pdf_print_dict(struct pdf_dict *dict, unsigned long depth);
 void pdf_print_array(struct pdf_array *array, unsigned long depth);
 
 cl_error_t pdf_find_and_parse_objs_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm);
+cl_error_t pdf_objstm_attach_file(struct pdf_struct *pdf, struct objstm_struct *objstm,
+                                  int fd, size_t length);
+cl_error_t pdf_objstm_cleanup(struct pdf_struct *pdf, struct objstm_struct *objstm,
+                              cl_error_t status);
+void pdf_objstm_release_range(struct objstm_struct *objstm, size_t offset,
+                              size_t length);
 
 #endif

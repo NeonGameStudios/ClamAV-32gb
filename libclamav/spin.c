@@ -182,16 +182,62 @@ int cli_pespin_check_limits(cli_ctx *ctx, const struct cli_exe_section *sections
     return 0;
 }
 
+cl_error_t cli_pespin_output_size_check(uint64_t output_size)
+{
+    if (output_size > (uint64_t)CLI_MAX_ALLOCATION)
+        return CL_ERESOURCE;
+
+    return CL_SUCCESS;
+}
+
+int cli_pespin_window_offset(size_t base, size_t available, size_t relative,
+                             size_t needed, size_t *offset)
+{
+    size_t absolute;
+
+    if (offset == NULL || base > available || relative > available - base)
+        return -1;
+
+    absolute = base + relative;
+    if (needed > available - absolute)
+        return -1;
+
+    *offset = absolute;
+    return 0;
+}
+
+int cli_pespin_entry_offset(uint32_t section_rva, uint32_t entry_rva, size_t section_size, size_t *offset)
+{
+    size_t relative;
+
+    if (entry_rva < section_rva)
+        return -1;
+
+    relative = (size_t)(entry_rva - section_rva);
+    return cli_pespin_window_offset(0, section_size, relative, 0xe5, offset);
+}
+
 int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, uint32_t nep, int desc, cli_ctx *ctx)
 {
     char *curr, *emu, *ep, *spinned;
     char **sects;
-    int blobsz = 0, j;
+    uint64_t blobsz = 0;
+    int j;
+    size_t ep_offset, ep_src_offset, key_offset;
     uint32_t key32, bitmap, bitman;
     uint32_t len;
+    uint32_t sub_size;
     uint8_t key8;
 
     cli_dbgmsg("in unspin\n");
+
+    if (src == NULL || sections == NULL || ssize <= 0 || sectcnt < 0 || sectcnt > 32 ||
+        (size_t)sections[sectcnt].raw > (size_t)ssize ||
+        (size_t)sections[sectcnt].rsz > (size_t)ssize - sections[sectcnt].raw ||
+        cli_pespin_entry_offset(sections[sectcnt].rva, nep, sections[sectcnt].rsz, &ep_offset) < 0) {
+        cli_mark_scan_incomplete(ctx, "PEspin entry-point window is outside the packed section");
+        return 1;
+    }
 
     if ((spinned = (char *)cli_max_malloc(sections[sectcnt].rsz)) == NULL) {
         cli_dbgmsg("spin: Unable to allocate memory for spinned\n");
@@ -199,7 +245,7 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
     }
 
     memcpy(spinned, src + sections[sectcnt].raw, sections[sectcnt].rsz);
-    ep = spinned + nep - sections[sectcnt].rva;
+    ep       = spinned + ep_offset;
 
     curr = ep + 0xdb;
     if (*curr != '\xbb') {
@@ -242,7 +288,8 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
         curr--;
     }
 
-    if (!CLI_ISCONTAINED(spinned, sections[sectcnt].rsz, ep + 0x3217, 4)) {
+    if (cli_pespin_window_offset(ep_offset, sections[sectcnt].rsz, 0x3217, 4,
+                                 &key_offset) < 0) {
         free(spinned);
         cli_dbgmsg("spin: key out of bounds, giving up\n");
         return 1;
@@ -270,23 +317,26 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
         curr++;
     }
 
-    len = ssize - cli_readint32(ep + 0x429); /* sub size, value */
-    if (len >= (uint32_t)ssize) {
+    sub_size = cli_readint32(ep + 0x429); /* sub size, value */
+    if (sub_size > (uint32_t)ssize) {
         free(spinned);
         cli_dbgmsg("spin: crc out of bounds, giving up\n");
         return 1;
     }
+    len = (uint32_t)ssize - sub_size;
     key32 = cli_readint32(ep + 0x3217) - summit(src, len);
 
     memcpy(src + sections[sectcnt].raw, spinned, sections[sectcnt].rsz);
     free(spinned);                                                  /* done CRC'ing - can have a dirty buffer now */
-    ep = src + nep + sections[sectcnt].raw - sections[sectcnt].rva; /* Fix the helper */
+    ep_src_offset = (size_t)sections[sectcnt].raw + ep_offset;
+    ep            = src + ep_src_offset;
 
-    if (!CLI_ISCONTAINED(src, ssize, ep + 0x3207, 4)) { /* this one holds all ep based checks */
+    if (cli_pespin_window_offset(ep_src_offset, (size_t)ssize, 0x3207, 4,
+                                 &key_offset) < 0) { /* this one holds all ep based checks */
         cli_dbgmsg("spin: key out of bounds, giving up\n");
         return 1;
     }
-    bitmap = cli_readint32(ep + 0x3207);
+    bitmap = cli_readint32(src + key_offset);
     cli_dbgmsg("spin: Key32 is %x - XORbitmap is %x\n", key32, bitmap);
 
     cli_dbgmsg("spin: Decrypting sects (xor)\n");
@@ -294,13 +344,14 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
 
         if (bitmap & 1) {
             uint32_t size   = sections[j].rsz;
-            char *ptr       = src + sections[j].raw;
+            char *ptr;
             uint32_t keydup = key32;
 
-            if (!CLI_ISCONTAINED(src, ssize, ptr, size)) {
+            if (!CLI_ISCONTAINED_0_TO((size_t)ssize, sections[j].raw, size)) {
                 cli_dbgmsg("spin: sect %d out of file, giving up\n", j);
                 return 1; /* FIXME: Already checked in pe.c? */
             }
+            ptr = src + sections[j].raw;
 
             while (size--) {
                 if (!(keydup & 1)) {
@@ -374,12 +425,12 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
         if (bitmap & 1) {
             uint32_t notthesamelen = sections[j].rsz;
 
-            emu = src + sections[j].raw;
-
-            if (!CLI_ISCONTAINED(src, ssize, curr, 0x24)) { /* section bounds already checked twice now */
+            if (!CLI_ISCONTAINED_0_TO((size_t)ssize, sections[j].raw, notthesamelen) ||
+                !CLI_ISCONTAINED(src, ssize, curr, 0x24)) { /* section bounds already checked twice now */
                 cli_dbgmsg("spin: poly1 emucode is out of file?\n");
                 return 1;
             }
+            emu = src + sections[j].raw;
 
             while (notthesamelen) {
                 int xcfailure = 0;
@@ -415,6 +466,12 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
     len = 0;
     for (j = 0; j < sectcnt; j++) {
         if (bitmap & 1) {
+            if (!CLI_ISCONTAINED_0_TO((size_t)ssize, sections[j].raw, sections[j].rsz)) {
+                cli_mark_scan_incomplete(ctx, "PEspin compressed section is outside the packed input");
+                cli_dbgmsg("spin: compressed section is out of file\n");
+                len = 1;
+                break;
+            }
             if ((sects[j] = (char *)cli_max_malloc(sections[j].vsz)) == NULL) {
                 cli_dbgmsg("spin: malloc(%u) failed\n", sections[j].vsz);
                 len = 1;
@@ -423,11 +480,17 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
             blobsz += sections[j].vsz;
             memset(sects[j], 0, sections[j].vsz);
             cli_dbgmsg("spin: Growing sect%d: was %x will be %x\n", j, sections[j].rsz, sections[j].vsz);
-            if (cli_unfsg(src + sections[j].raw, sects[j], sections[j].rsz, sections[j].vsz, NULL, NULL) == -1) {
+            if (cli_unfsg_ctx(src + sections[j].raw, sects[j], sections[j].rsz, sections[j].vsz, NULL, NULL, ctx) == -1) {
                 len++;
                 cli_dbgmsg("spin: Unpack failure\n");
             }
         } else {
+            if (!CLI_ISCONTAINED_0_TO((size_t)ssize, sections[j].raw, sections[j].rsz)) {
+                cli_mark_scan_incomplete(ctx, "PEspin uncompressed section is outside the packed input");
+                cli_dbgmsg("spin: uncompressed section is out of file\n");
+                len = 1;
+                break;
+            }
             blobsz += sections[j].rsz;
             sects[j] = src + sections[j].raw;
             cli_dbgmsg("spin: Not growing sect%d\n", j);
@@ -453,30 +516,34 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
         /*    len = cli_readint32(ep+0x2fc8); -- Using vsizes instead */
 
         for (j = 0; j < sectcnt; j++) {
-            if (sections[j].rva <= key32 && key32 - sections[j].rva < sections[j].vsz && CLI_ISCONTAINED(src + sections[j].raw, sections[j].rsz, src + sections[j].raw, key32 - sections[j].rva))
+            if (sections[j].rva <= key32 && key32 - sections[j].rva < sections[j].vsz &&
+                CLI_ISCONTAINED_0_TO((size_t)ssize, sections[j].raw, sections[j].rsz) &&
+                sections[j].rsz > 0 &&
+                (uint64_t)(key32 - sections[j].rva) <= (uint64_t)sections[j].rsz)
                 break;
         }
 
-        if (j != sectcnt && ((bitman & (1 << j)) == 0)) { /* FIXME: not really sure either the res sect is lamed or just compressed, but this'll save some major headaches */
+        if (j != sectcnt && j < 32 && ((bitman & (UINT32_C(1) << (unsigned)j)) == 0)) { /* FIXME: not really sure either the res sect is lamed or just compressed, but this'll save some major headaches */
             cli_dbgmsg("spin: Resources (sect%d) appear to be compressed\n\tuncompressed offset %x, len %x\n\tcompressed offset %x, len %x\n", j, sections[j].rva, key32 - sections[j].rva, key32, sections[j].vsz - (key32 - sections[j].rva));
 
             if ((curr = (char *)cli_max_malloc(sections[j].vsz)) != NULL) {
                 memcpy(curr, src + sections[j].raw, key32 - sections[j].rva);                           /* Uncompressed part */
                 memset(curr + key32 - sections[j].rva, 0, sections[j].vsz - (key32 - sections[j].rva)); /* bzero */
-                if (cli_unfsg(src + sections[j].raw + key32 - sections[j].rva, curr + key32 - sections[j].rva, sections[j].rsz - (key32 - sections[j].rva), sections[j].vsz - (key32 - sections[j].rva), NULL, NULL)) {
+                if (cli_unfsg_ctx(src + sections[j].raw + key32 - sections[j].rva, curr + key32 - sections[j].rva, sections[j].rsz - (key32 - sections[j].rva), sections[j].vsz - (key32 - sections[j].rva), NULL, NULL, ctx)) {
 
                     free(curr);
-                    cli_dbgmsg("spin: Failed to grow resources, continuing anyway\n");
+                    cli_mark_scan_incomplete(ctx, "PEspin resource section could not be rebuilt");
+                    cli_dbgmsg("spin: Failed to grow resources, continuing with incomplete output\n");
                     blobsz += sections[j].rsz;
                 } else {
                     sects[j] = curr;
-                    bitman |= 1 << j;
+                    bitman |= UINT32_C(1) << (unsigned)j;
                     cli_dbgmsg("spin: Resources grown\n");
                     blobsz += sections[j].vsz;
                 }
             } else {
-                /* malloc failed but i'm too deep into this crap to quit without leaking more :( */
-                cli_dbgmsg("spin: memory allocation failed, continuing anyway\n");
+                cli_mark_scan_incomplete(ctx, "PEspin resource section could not be allocated");
+                cli_dbgmsg("spin: memory allocation failed, continuing with incomplete output\n");
                 blobsz += sections[j].rsz;
             }
         } else {
@@ -485,6 +552,11 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
     }
 
     bitmap = bitman; /* save as a free() bitmap */
+
+    if (cli_pespin_output_size_check(blobsz) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "PEspin rebuilt output exceeds allocation limits");
+        goto cleanup;
+    }
 
     if ((ep = (char *)cli_max_malloc(blobsz)) != NULL) {
         struct cli_exe_section *rebhlp;
@@ -505,7 +577,7 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
                 bitmap = bitmap >> 1;
             }
 
-            if (!cli_rebuildpe(ep, rebhlp, sectcnt, 0x400000, 0x1000, 0, 0, desc)) { /* can't be bothered fixing those values: the rebuilt exe is completely broken anyway. */
+            if (!cli_rebuildpe_ctx(ctx, ep, rebhlp, sectcnt, 0x400000, 0x1000, 0, 0, desc)) { /* can't be bothered fixing those values: the rebuilt exe is completely broken anyway. */
                 cli_dbgmsg("spin: Cannot write unpacked file\n");
                 retval = 1;
             }
@@ -517,6 +589,7 @@ int unspin(char *src, int ssize, struct cli_exe_section *sections, int sectcnt, 
         free(ep);
     }
 
+cleanup:
     cli_dbgmsg("spin: free bitmap is %x\n", bitman);
     for (j = 0; j < sectcnt; j++) {
         if (bitmap & 1)

@@ -1,0 +1,29 @@
+Start testing: Oct 08 16:11 UTC
+----------------------------------------------------------
+9/34 Testing: largefile_pcre_pager_unit
+9/34 Test: largefile_pcre_pager_unit
+Command: "/work/release/unit_tests/check_clamav"
+Directory: /source/unit_tests
+"largefile_pcre_pager_unit" start time: Oct 08 16:11 UTC
+Output:
+----------------------------------------------------------
+Using default test timeout of 60 seconds for standard cases and 900 seconds for large-file qualification; alter by setting 'T' env var (in seconds)
+Running suite(s): cl_suite
+60%: Checks: 5, Failures: 2, Errors: 0
+/source/unit_tests/check_clamav.c:7903:F:fmap_pcre_pager:test_fmap_pcre_pager_marks_mutated_source_incomplete:0: Assertion 'fmap_pcre_subject_pager_end(map) == CL_EREAD' failed: fmap_pcre_subject_pager_end(map) == 0, CL_EREAD == 12
+/source/unit_tests/check_clamav.c:7924:F:fmap_pcre_pager:test_fmap_pcre_pager_rejects_source_changed_before_begin:0: Assertion 'fmap_pcre_subject_pager_begin(map, map->pgsz, &subject) == CL_EREAD' failed: fmap_pcre_subject_pager_begin(map, map->pgsz, &subject) == 0, CL_EREAD == 12
+NOTICE: Use the 'T' environment variable to adjust testcase timeout
+<end of output>
+Test time =   0.51 sec
+----------------------------------------------------------
+Test Failed.
+"largefile_pcre_pager_unit" end time: Oct 08 16:11 UTC
+"largefile_pcre_pager_unit" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Oct 08 16:11 UTC
+
+largefile =   0.51 sec*proc
+
+qualification =   0.51 sec*proc
+

@@ -24,10 +24,12 @@
 #endif
 
 #include <errno.h>
+#include <stdio.h>
 #include "xar.h"
 #include "fmap.h"
 
 #include <libxml/xmlreader.h>
+#include <libxml/xmlwriter.h>
 #include "clamav.h"
 #include "str.h"
 #include "scanners.h"
@@ -36,10 +38,66 @@
 
 #define XAR_COPY_CHUNK_SIZE (64U * 1024U)
 
+static size_t xar_readn(fmap_t *map, void *dst, size_t at, size_t len)
+{
+    /* fmap_readn() truncates requests that extend beyond the map, which can
+     * otherwise make a short XAR header look like a backing-read failure.
+     * Preflight the complete fixed range so only an in-range callback failure
+     * is reported as CL_EREAD. */
+    if (map == NULL || at > map->len || len > map->len - at)
+        return 0;
+    return fmap_readn(map, dst, at, len);
+}
+
+static const void *xar_need_range(fmap_t *map, size_t at, size_t len, cl_error_t *status)
+{
+    const void *data;
+
+    if (status != NULL)
+        *status = CL_EPARSE;
+    if (map == NULL || len == 0 || at > map->len || len > map->len - at)
+        return NULL;
+
+    data = fmap_need_off_once(map, at, len);
+    if (data == NULL) {
+        if (status != NULL)
+            *status = CL_EREAD;
+        return NULL;
+    }
+
+    if (status != NULL)
+        *status = CL_SUCCESS;
+    return data;
+}
+
 static cl_error_t xar_incomplete(cli_ctx *ctx, const char *reason)
 {
     cli_mark_scan_incomplete(ctx, reason);
     return CL_EPARSE;
+}
+
+static cl_error_t xar_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t xar_finalize_inflate(cli_ctx *ctx, z_stream *stream,
+                                       bool *initialized, cl_error_t status,
+                                       const char *reason)
+{
+    if (initialized != NULL && *initialized) {
+        *initialized = false;
+        if (inflateEnd(stream) != Z_OK) {
+            cli_mark_scan_incomplete(ctx, reason);
+            status = cli_merge_cleanup_status(status, CL_EUNPACK);
+        }
+    }
+    return status;
 }
 
 /*
@@ -87,6 +145,10 @@ static cl_error_t xar_reserve_output(cli_ctx *ctx, uint64_t *reserved, uint64_t 
         return CL_ERESOURCE;
     }
 
+    status = xar_checktimelimit(ctx, "XAR temporary output reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
     status = cli_scan_reserve_temporary(ctx, bytes);
     if (status != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, reason);
@@ -97,46 +159,274 @@ static cl_error_t xar_reserve_output(cli_ctx *ctx, uint64_t *reserved, uint64_t 
     return CL_SUCCESS;
 }
 
-static cl_error_t xar_bounded_xml_length(const xmlChar *data, size_t limit, size_t *length)
+static cl_error_t xar_write_output(cli_ctx *ctx, int fd, const void *data, size_t len,
+                                   uint64_t *reserved, const char *reserve_reason,
+                                   const char *deadline_reason, const char *failure_reason)
 {
-    size_t i;
+    cl_error_t status;
 
-    if (NULL == data || NULL == length)
-        return CL_ENULLARG;
+    status = xar_reserve_output(ctx, reserved, (uint64_t)len, reserve_reason);
+    if (status != CL_SUCCESS)
+        return status;
 
-    for (i = 0; i < limit; i++) {
-        if (data[i] == 0) {
-            *length = i;
-            return CL_SUCCESS;
+    status = xar_checktimelimit(ctx, deadline_reason);
+    if (status != CL_SUCCESS) {
+        if (reserved != NULL && *reserved >= (uint64_t)len) {
+            cli_scan_release_temporary(ctx, (uint64_t)len);
+            *reserved -= (uint64_t)len;
         }
+        return status;
     }
 
-    if (data[limit] == 0) {
-        *length = limit;
+    if (cli_writen(fd, data, len) != len) {
+        if (reserved != NULL && *reserved >= (uint64_t)len) {
+            cli_scan_release_temporary(ctx, (uint64_t)len);
+            *reserved -= (uint64_t)len;
+        }
+        cli_mark_scan_incomplete(ctx, failure_reason);
+        return CL_EWRITE;
+    }
+
+    return CL_SUCCESS;
+}
+
+typedef struct {
+    cli_ctx* ctx;
+    int fd;
+    uint64_t* reserved;
+    cl_error_t status;
+    bool wrote_data;
+} xar_xml_spool;
+
+static int xar_xml_spool_write(void* opaque, const char* buffer, int len)
+{
+    xar_xml_spool* spool = (xar_xml_spool*)opaque;
+
+    if (NULL == spool || NULL == buffer || len < 0)
+        return -1;
+    if (0 == len)
+        return 0;
+    if (CL_SUCCESS != spool->status)
+        return -1;
+
+    spool->status = xar_write_output(spool->ctx, spool->fd, buffer, (size_t)len, spool->reserved,
+                                     "XAR subdocument temporary output exceeds storage limits",
+                                     "XAR subdocument temporary output write reached the configured time limit",
+                                     "XAR subdocument temporary output could not be written completely");
+    if (CL_SUCCESS != spool->status)
+        return -1;
+
+    spool->wrote_data = true;
+    return len;
+}
+
+static int xar_xml_spool_close(void* opaque)
+{
+    UNUSEDPARAM(opaque);
+    return 0;
+}
+
+static cl_error_t xar_write_xml_reader_node(xmlTextWriterPtr writer, xmlTextReaderPtr reader)
+{
+    const xmlChar* local_name;
+    const xmlChar* prefix;
+    const xmlChar* namespace_uri;
+    const xmlChar* value;
+    int node_type;
+    int ret;
+
+    if (NULL == writer || NULL == reader)
+        return CL_ENULLARG;
+
+    node_type = xmlTextReaderNodeType(reader);
+    switch (node_type) {
+        case XML_READER_TYPE_ELEMENT:
+            local_name   = xmlTextReaderConstLocalName(reader);
+            prefix       = xmlTextReaderConstPrefix(reader);
+            namespace_uri = xmlTextReaderConstNamespaceUri(reader);
+            if (NULL == local_name)
+                return CL_EFORMAT;
+
+            ret = xmlTextWriterStartElementNS(writer, prefix, local_name, namespace_uri);
+            if (ret < 0)
+                return CL_EWRITE;
+
+            if (xmlTextReaderMoveToFirstAttribute(reader) == 1) {
+                do {
+                    const xmlChar* attribute_name;
+                    const xmlChar* attribute_prefix;
+                    const xmlChar* attribute_namespace;
+                    const xmlChar* attribute_value;
+
+                    attribute_name      = xmlTextReaderConstLocalName(reader);
+                    attribute_prefix    = xmlTextReaderConstPrefix(reader);
+                    attribute_namespace = xmlTextReaderConstNamespaceUri(reader);
+                    attribute_value     = xmlTextReaderConstValue(reader);
+                    if (NULL == attribute_name || NULL == attribute_value)
+                        return CL_EFORMAT;
+
+                    /* xmlTextWriterStartElementNS() emits namespace bindings
+                     * as needed. Re-emitting xmlns attributes would duplicate
+                     * bindings and can create an invalid fragment. */
+                    if ((attribute_prefix != NULL &&
+                         xmlStrEqual(attribute_prefix, (const xmlChar*)"xmlns")) ||
+                        (attribute_prefix == NULL &&
+                         xmlStrEqual(attribute_name, (const xmlChar*)"xmlns"))) {
+                        continue;
+                    }
+
+                    if (attribute_prefix != NULL || attribute_namespace != NULL)
+                        ret = xmlTextWriterWriteAttributeNS(writer, attribute_prefix, attribute_name,
+                                                            attribute_namespace, attribute_value);
+                    else
+                        ret = xmlTextWriterWriteAttribute(writer, attribute_name, attribute_value);
+                    if (ret < 0)
+                        return CL_EWRITE;
+                } while (xmlTextReaderMoveToNextAttribute(reader) == 1);
+
+                if (xmlTextReaderMoveToElement(reader) != 1)
+                    return CL_EFORMAT;
+            }
+
+            if (xmlTextReaderIsEmptyElement(reader) == 1 && xmlTextWriterEndElement(writer) < 0)
+                return CL_EWRITE;
+            return CL_SUCCESS;
+
+        case XML_READER_TYPE_END_ELEMENT:
+            return xmlTextWriterEndElement(writer) < 0 ? CL_EWRITE : CL_SUCCESS;
+
+        case XML_READER_TYPE_TEXT:
+        case XML_READER_TYPE_WHITESPACE:
+        case XML_READER_TYPE_SIGNIFICANT_WHITESPACE:
+            value = xmlTextReaderConstValue(reader);
+            if (NULL == value)
+                return CL_EFORMAT;
+            return xmlTextWriterWriteString(writer, value) < 0 ? CL_EWRITE : CL_SUCCESS;
+
+        case XML_READER_TYPE_CDATA:
+            value = xmlTextReaderConstValue(reader);
+            if (NULL == value)
+                return CL_EFORMAT;
+            return xmlTextWriterWriteCDATA(writer, value) < 0 ? CL_EWRITE : CL_SUCCESS;
+
+        case XML_READER_TYPE_COMMENT:
+            value = xmlTextReaderConstValue(reader);
+            if (NULL == value)
+                return CL_EFORMAT;
+            return xmlTextWriterWriteComment(writer, value) < 0 ? CL_EWRITE : CL_SUCCESS;
+
+        case XML_READER_TYPE_PROCESSING_INSTRUCTION:
+            local_name = xmlTextReaderConstName(reader);
+            value      = xmlTextReaderConstValue(reader);
+            if (NULL == local_name)
+                return CL_EFORMAT;
+            return xmlTextWriterWritePI(writer, local_name, value) < 0 ? CL_EWRITE : CL_SUCCESS;
+
+        case XML_READER_TYPE_ENTITY_REFERENCE: {
+            char entity[256];
+            local_name = xmlTextReaderConstName(reader);
+            if (NULL == local_name ||
+                (size_t)snprintf(entity, sizeof(entity), "&%s;", (const char*)local_name) >= sizeof(entity))
+                return CL_EFORMAT;
+            return xmlTextWriterWriteRaw(writer, (const xmlChar*)entity) < 0 ? CL_EWRITE : CL_SUCCESS;
+        }
+
+        case XML_READER_TYPE_END_ENTITY:
+            return CL_SUCCESS;
+
+        default:
+            /* DTDs, declarations, and entity nodes are not valid content for
+             * a nested XAR document under the bounded reader contract. */
+            return CL_EUNPACK;
+    }
+}
+
+static cl_error_t xar_stream_subdocument(xmlTextReaderPtr reader, cli_ctx* ctx, int fd,
+                                         uint64_t* reserved, bool* wrote_data)
+{
+    xmlOutputBufferPtr output = NULL;
+    xmlTextWriterPtr writer   = NULL;
+    xar_xml_spool spool       = {ctx, fd, reserved, CL_SUCCESS, false};
+    cl_error_t status         = CL_SUCCESS;
+    int reader_status;
+    int subdoc_depth;
+    bool closed = false;
+
+    if (NULL == reader || NULL == ctx || fd < 0 || NULL == reserved || NULL == wrote_data)
+        return CL_EARG;
+
+    *wrote_data  = false;
+    subdoc_depth = xmlTextReaderDepth(reader);
+    if (xmlTextReaderIsEmptyElement(reader) == 1) {
+        *wrote_data = false;
         return CL_SUCCESS;
     }
 
-    return CL_ERESOURCE;
+    output = xmlOutputBufferCreateIO(xar_xml_spool_write, xar_xml_spool_close, &spool, NULL);
+    if (NULL == output) {
+        cli_mark_scan_incomplete(ctx, "XAR subdocument XML output could not be initialized");
+        return CL_EMEM;
+    }
+
+    writer = xmlNewTextWriter(output);
+    if (NULL == writer) {
+        xmlOutputBufferClose(output);
+        cli_mark_scan_incomplete(ctx, "XAR subdocument XML writer could not be initialized");
+        return CL_EMEM;
+    }
+
+    while ((reader_status = xmlTextReaderRead(reader)) == 1) {
+        status = xar_checktimelimit(ctx, "XAR subdocument traversal reached the configured time limit");
+        if (status != CL_SUCCESS)
+            break;
+
+        if (xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT &&
+            xmlTextReaderDepth(reader) == subdoc_depth) {
+            closed = true;
+            break;
+        }
+
+        status = xar_write_xml_reader_node(writer, reader);
+        if (status != CL_SUCCESS)
+            break;
+    }
+
+    if (CL_SUCCESS == status && !closed) {
+        if (reader_status < 0)
+            status = xar_incomplete(ctx, "XAR subdocument XML reader failed before the element closed");
+        else
+            status = xar_incomplete(ctx, "XAR subdocument XML ended before the element closed");
+    }
+
+    if (CL_SUCCESS == status && xmlTextWriterFlush(writer) < 0)
+        status = (spool.status == CL_SUCCESS) ? CL_EWRITE : spool.status;
+    if (status == CL_EWRITE && spool.status != CL_SUCCESS)
+        status = spool.status;
+    if (CL_SUCCESS == status && spool.status != CL_SUCCESS)
+        status = spool.status;
+    if (CL_SUCCESS == status && !spool.wrote_data)
+        *wrote_data = false;
+    else if (CL_SUCCESS == status)
+        *wrote_data = true;
+
+    if (status == CL_EWRITE)
+        cli_mark_scan_incomplete(ctx, "XAR subdocument XML could not be written completely");
+    else if (status == CL_EUNPACK)
+        cli_mark_scan_incomplete(ctx, "XAR subdocument contains an unsupported XML node");
+    else if (status == CL_EFORMAT)
+        cli_mark_scan_incomplete(ctx, "XAR subdocument XML contains malformed node data");
+
+    xmlFreeTextWriter(writer);
+    return status;
 }
 
 static cl_error_t xar_spool_toc(cli_ctx *ctx, int fd, const unsigned char *data, size_t len,
                                 uint64_t *reserved)
 {
-    cl_error_t status;
-
-    if (len == 0)
-        return CL_SUCCESS;
-
-    status = xar_reserve_output(ctx, reserved, (uint64_t)len,
-                                "XAR TOC temporary spool could not be reserved");
-    if (status != CL_SUCCESS)
-        return status;
-    if (cli_writen(fd, data, len) != len) {
-        cli_mark_scan_incomplete(ctx, "XAR TOC temporary spool could not be written completely");
-        return CL_EWRITE;
-    }
-
-    return CL_SUCCESS;
+    return xar_write_output(ctx, fd, data, len, reserved,
+                            "XAR TOC temporary spool could not be reserved",
+                            "XAR TOC temporary spool write reached the configured time limit",
+                            "XAR TOC temporary spool could not be written completely");
 }
 
 static int xar_toc_read(void *opaque, char *buffer, int len)
@@ -170,16 +460,28 @@ static int xar_toc_close(void *opaque)
 static int xar_get_numeric_from_xml_element(xmlTextReaderPtr reader, size_t *value)
 {
     const xmlChar *numstr;
+    const char *start;
+    char *endptr;
+    unsigned long long numval;
+
+    if (reader == NULL || value == NULL)
+        return CL_EFORMAT;
 
     if (xmlTextReaderRead(reader) == 1 && xmlTextReaderNodeType(reader) == XML_READER_TYPE_TEXT) {
         numstr = xmlTextReaderConstValue(reader);
         if (numstr) {
-            unsigned long long numval;
-            char *endptr = NULL;
+            start = (const char *)numstr;
+            while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')
+                start++;
+            if (*start == '-') {
+                cli_dbgmsg("cli_scanxar: XML element value invalid\n");
+                return CL_EFORMAT;
+            }
             errno        = 0;
-            numval       = strtoull((const char *)numstr, &endptr, 10);
-            if (numstr[0] == '-' || errno == ERANGE || numval > SIZE_MAX ||
-                ((const xmlChar *)endptr == numstr)) {
+            numval       = strtoull(start, &endptr, 10);
+            while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r' || *endptr == '\n')
+                endptr++;
+            if (errno == ERANGE || numval > SIZE_MAX || endptr == start || *endptr != '\0') {
 
                 cli_dbgmsg("cli_scanxar: XML element value invalid\n");
                 return CL_EFORMAT;
@@ -198,17 +500,23 @@ static int xar_get_numeric_from_xml_element(xmlTextReaderPtr reader, size_t *val
     reader - xmlTextReaderPtr
     cksum - pointer to char* for returning checksum value.
     hash - pointer to int for returning checksum algorithm.
-  returns - void
+  returns - CL_SUCCESS, CL_EFORMAT, or CL_EMEM
  */
-static void xar_get_checksum_values(xmlTextReaderPtr reader, unsigned char **cksum, int *hash)
+static int xar_get_checksum_values(xmlTextReaderPtr reader, unsigned char **cksum, int *hash)
 {
-    xmlChar *style = xmlTextReaderGetAttribute(reader, (const xmlChar *)"style");
+    xmlChar *style;
     const xmlChar *xmlval;
 
-    *hash = XAR_CKSUM_NONE;
+    if (reader == NULL || cksum == NULL || hash == NULL)
+        return CL_EFORMAT;
+
+    style = xmlTextReaderGetAttribute(reader, (const xmlChar *)"style");
+    *cksum = NULL;
+    *hash  = XAR_CKSUM_NONE;
     if (style == NULL) {
         cli_dbgmsg("cli_scaxar: xmlTextReaderGetAttribute no style attribute "
                    "for checksum element\n");
+        return CL_EFORMAT;
     } else {
         cli_dbgmsg("cli_scanxar: checksum algorithm is %s.\n", style);
         if (0 == xmlStrcasecmp(style, (const xmlChar *)"sha1")) {
@@ -218,6 +526,8 @@ static void xar_get_checksum_values(xmlTextReaderPtr reader, unsigned char **cks
         } else {
             cli_dbgmsg("cli_scanxar: checksum algorithm %s is unsupported.\n", style);
             *hash = XAR_CKSUM_OTHER;
+            xmlFree(style);
+            return CL_EUNPACK;
         }
     }
     if (style != NULL)
@@ -227,20 +537,28 @@ static void xar_get_checksum_values(xmlTextReaderPtr reader, unsigned char **cks
         xmlval = xmlTextReaderConstValue(reader);
         if (xmlval) {
             cli_dbgmsg("cli_scanxar: checksum value is %s.\n", xmlval);
-            if (((*hash == XAR_CKSUM_SHA1) && (xmlStrlen(xmlval) == 2 * SHA1_HASH_SIZE)) ||
-                ((*hash == XAR_CKSUM_MD5) && (xmlStrlen(xmlval) == 2 * MD5_HASH_SIZE))) {
+            if (((((*hash == XAR_CKSUM_SHA1) && (xmlStrlen(xmlval) == 2 * SHA1_HASH_SIZE)) ||
+                  ((*hash == XAR_CKSUM_MD5) && (xmlStrlen(xmlval) == 2 * MD5_HASH_SIZE))) && cli_hex2str_to((const char *)xmlval, (char[SHA1_HASH_SIZE]){0}, (size_t)xmlStrlen(xmlval)) == 0)) {
                 *cksum = xmlStrdup(xmlval);
+                if (*cksum == NULL) {
+                    cli_dbgmsg("cli_scanxar: checksum value allocation failed.\n");
+                    return CL_EMEM;
+                }
             } else {
-                cli_dbgmsg("cli_scanxar: checksum type is unknown or length is invalid.\n");
+                cli_dbgmsg("cli_scanxar: checksum type, length, or hexadecimal value is invalid.\n");
                 *hash  = XAR_CKSUM_OTHER;
-                *cksum = NULL;
+                return CL_EFORMAT;
             }
         } else {
-            *cksum = NULL;
             cli_dbgmsg("cli_scanxar: xmlTextReaderConstValue() returns NULL for checksum value.\n");
+            return CL_EFORMAT;
         }
-    } else
+    } else {
         cli_dbgmsg("cli_scanxar: No text for XML checksum element.\n");
+        return CL_EFORMAT;
+    }
+
+    return CL_SUCCESS;
 }
 
 /*
@@ -258,12 +576,14 @@ static void xar_get_checksum_values(xmlTextReaderPtr reader, unsigned char **cks
      e_hash - pointer to int for returning extracted checksum algorithm.
    returns - CL_FORMAT, CL_SUCCESS, CL_BREAK. CL_BREAK indicates no more <data>/<ea> element.
  */
-static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size_t *offset, size_t *size, int *encoding,
+static int xar_get_toc_data_values(xmlTextReaderPtr reader, cli_ctx *ctx, size_t *length, size_t *offset, size_t *size, int *encoding,
                                    unsigned char **a_cksum, int *a_hash, unsigned char **e_cksum, int *e_hash)
 {
     const xmlChar *name;
     int indata = 0, inea = 0;
     int rc, gotoffset = 0, gotlength = 0, gotsize = 0;
+    bool member_closed = false;
+    bool toc_closed = false;
 
     *a_cksum  = NULL;
     *a_hash   = XAR_CKSUM_NONE;
@@ -271,8 +591,16 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
     *e_hash   = XAR_CKSUM_NONE;
     *encoding = CL_TYPE_ANY;
 
+    rc = xar_checktimelimit(ctx, "XAR TOC data traversal reached the configured time limit");
+    if (rc != CL_SUCCESS)
+        return rc;
+
     rc = xmlTextReaderRead(reader);
     while (rc == 1) {
+        rc = xar_checktimelimit(ctx, "XAR TOC data traversal reached the configured time limit");
+        if (rc != CL_SUCCESS)
+            return rc;
+
         name = xmlTextReaderConstLocalName(reader);
         if (indata || inea) {
             /*  cli_dbgmsg("cli_scanxar: xmlTextReaderRead read %s\n", name); */
@@ -294,13 +622,29 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
             } else if (xmlStrEqual(name, (const xmlChar *)"archived-checksum") &&
                        xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
                 cli_dbgmsg("cli_scanxar: <archived-checksum>:\n");
-                xar_get_checksum_values(reader, a_cksum, a_hash);
+                rc = xar_get_checksum_values(reader, a_cksum, a_hash);
+                if (rc != CL_SUCCESS) {
+                    cli_mark_scan_incomplete(ctx, rc == CL_EMEM
+                                                       ? "XAR archived checksum value could not be allocated"
+                                                       : rc == CL_EUNPACK
+                                                           ? "XAR archived checksum algorithm is unsupported"
+                                                           : "XAR archived checksum declaration is malformed");
+                    return rc;
+                }
 
             } else if ((xmlStrEqual(name, (const xmlChar *)"extracted-checksum") ||
                         xmlStrEqual(name, (const xmlChar *)"unarchived-checksum")) &&
                        xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
                 cli_dbgmsg("cli_scanxar: <extracted-checksum>:\n");
-                xar_get_checksum_values(reader, e_cksum, e_hash);
+                rc = xar_get_checksum_values(reader, e_cksum, e_hash);
+                if (rc != CL_SUCCESS) {
+                    cli_mark_scan_incomplete(ctx, rc == CL_EMEM
+                                                       ? "XAR extracted checksum value could not be allocated"
+                                                       : rc == CL_EUNPACK
+                                                           ? "XAR extracted checksum algorithm is unsupported"
+                                                           : "XAR extracted checksum declaration is malformed");
+                    return rc;
+                }
 
             } else if (xmlStrEqual(name, (const xmlChar *)"encoding") &&
                        xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
@@ -308,7 +652,8 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
                 if (style == NULL) {
                     cli_dbgmsg("cli_scaxar: xmlTextReaderGetAttribute no style attribute "
                                "for encoding element\n");
-                    *encoding = CL_TYPE_ANY;
+                    cli_mark_scan_incomplete(ctx, "XAR member encoding declaration is missing its media type");
+                    return CL_EUNPACK;
                 } else if (xmlStrEqual(style, (const xmlChar *)"application/x-gzip")) {
                     cli_dbgmsg("cli_scanxar: encoding = application/x-gzip.\n");
                     *encoding = CL_TYPE_GZ;
@@ -326,17 +671,21 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
                     *encoding = CL_TYPE_XZ;
                 } else {
                     cli_dbgmsg("cli_scaxar: unknown style value=%s for encoding element\n", style);
-                    *encoding = CL_TYPE_ANY;
+                    xmlFree(style);
+                    cli_mark_scan_incomplete(ctx, "XAR member encoding style is unsupported");
+                    return CL_EUNPACK;
                 }
                 if (style != NULL)
                     xmlFree(style);
 
             } else if (indata && xmlStrEqual(name, (const xmlChar *)"data") &&
                        xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT) {
+                member_closed = true;
                 break;
 
             } else if (inea && xmlStrEqual(name, (const xmlChar *)"ea") &&
                        xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT) {
+                member_closed = true;
                 break;
             }
 
@@ -352,6 +701,7 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
             } else if ((xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT) &&
                        xmlStrEqual(name, (const xmlChar *)"xar")) {
                 cli_dbgmsg("cli_scanxar: finished parsing xar TOC.\n");
+                toc_closed = true;
                 break;
             }
         }
@@ -360,28 +710,31 @@ static int xar_get_toc_data_values(xmlTextReaderPtr reader, size_t *length, size
 
     if (rc < 0) {
         cli_dbgmsg("cli_scanxar: XML reader failed while reading TOC data values.\n");
-        return CL_EFORMAT;
+        return xar_incomplete(ctx, "XAR TOC XML reader failed while reading data entries");
     }
 
-    if (gotoffset && gotlength && gotsize) {
+    if (gotoffset && gotlength && gotsize && member_closed) {
         rc = CL_SUCCESS;
-    } else if (!indata && !inea && 0 == gotoffset + gotlength + gotsize)
-        rc = CL_BREAK;
-    else
-        rc = CL_EFORMAT;
+    } else if (!indata && !inea && 0 == gotoffset + gotlength + gotsize) {
+        if (toc_closed)
+            rc = CL_BREAK;
+        else
+            rc = xar_incomplete(ctx, "XAR TOC XML ended before the root element closed");
+    } else
+        rc = xar_incomplete(ctx, "XAR TOC data entry is incomplete");
 
     return rc;
 }
 
 /*
-  xar_process_subdocument - check TOC for xml subdocument. If found, extract and
-                            scan in memory.
+  xar_process_subdocument - check TOC for xml subdocument. If found, stream it
+                            to a quota-accounted temporary file and scan it.
   Parameters:
      reader - xmlTextReaderPtr
      ctx - pointer to cli_ctx
   Returns:
      CL_SUCCESS - subdoc found and clean scan (or virus found and SCAN_ALLMATCHES), or no subdocument
-     other - error return code from cli_magic_scan_buff()
+     other - error return code from cli_magic_scan_desc_type_reserved()
 */
 static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
 {
@@ -389,13 +742,22 @@ static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
     int cleanup_rc;
     int temp_rc;
     int reader_status;
-    size_t subdoc_len;
+    cl_error_t time_status;
     uint64_t subdoc_reserved;
-    xmlChar *subdoc;
     const xmlChar *name;
     char *tmpname;
+    bool wrote_data;
 
-    while ((reader_status = xmlTextReaderRead(reader)) == 1) {
+    while (1) {
+        time_status = xar_checktimelimit(ctx, "XAR subdocument traversal reached the configured time limit");
+        if (time_status != CL_SUCCESS) {
+            rc = time_status;
+            break;
+        }
+        reader_status = xmlTextReaderRead(reader);
+        if (reader_status != 1)
+            break;
+
         name = xmlTextReaderConstLocalName(reader);
         if (name == NULL) {
             cli_dbgmsg("cli_scanxar: xmlTextReaderConstLocalName() no name.\n");
@@ -407,33 +769,7 @@ static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
             return CL_SUCCESS;
         if (xmlStrEqual(name, (const xmlChar *)"subdoc") &&
             xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
-            subdoc = xmlTextReaderReadInnerXml(reader);
-            if (subdoc == NULL) {
-                cli_dbgmsg("cli_scanxar: no content in subdoc element.\n");
-                xmlTextReaderNext(reader);
-                continue;
-            }
-
-            /* xmlTextReaderReadInnerXml() necessarily materializes this one
-             * XML fragment, but the old path then scanned that allocation
-             * directly and used an int length. Bound the legacy API, account
-             * the handoff against temporary storage, and keep the nested scan
-             * on the reservation-aware descriptor path. */
-            if (xar_bounded_xml_length(subdoc, CLI_MAX_ALLOCATION, &subdoc_len) != CL_SUCCESS) {
-                cli_mark_scan_incomplete(ctx, "XAR subdocument exceeds the bounded allocation limit");
-                xmlFree(subdoc);
-                return CL_ERESOURCE;
-            }
-            cli_dbgmsg("cli_scanxar: staged XML subdocument, len %zu.\n", subdoc_len);
-
             subdoc_reserved = 0;
-            rc             = xar_reserve_output(ctx, &subdoc_reserved, (uint64_t)subdoc_len,
-                                                "XAR subdocument temporary output exceeds storage limits");
-            if (rc != CL_SUCCESS) {
-                xmlFree(subdoc);
-                return rc;
-            }
-
             fd      = -1;
             tmpname = NULL;
             temp_rc = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd);
@@ -444,12 +780,14 @@ static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
                 goto subdocument_cleanup;
             }
 
-            if (cli_writen(fd, subdoc, subdoc_len) != subdoc_len) {
-                cli_dbgmsg("cli_scanxar: cli_writen error writing subdoc temporary file.\n");
-                cli_mark_scan_incomplete(ctx, "XAR subdocument temporary output could not be written completely");
-                rc = CL_EWRITE;
+            rc = xar_stream_subdocument(reader, ctx, fd, &subdoc_reserved, &wrote_data);
+            if (rc != CL_SUCCESS) {
+                cli_dbgmsg("cli_scanxar: streaming subdocument failed with status %d.\n", rc);
                 goto subdocument_cleanup;
             }
+
+            if (!wrote_data)
+                cli_dbgmsg("cli_scanxar: subdoc element has no serialized content; admitting empty logical child.\n");
 
             if (lseek(fd, 0, SEEK_SET) == (off_t)-1) {
                 cli_mark_scan_incomplete(ctx, "XAR subdocument temporary output could not be rewound");
@@ -464,16 +802,19 @@ static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
             cleanup_rc = xar_cleanup_temp_file(ctx, fd, tmpname, &subdoc_reserved);
             fd          = -1;
             tmpname     = NULL;
-            if (CL_SUCCESS == rc && CL_SUCCESS != cleanup_rc)
-                rc = cleanup_rc;
+            rc = cli_merge_cleanup_status(rc, cleanup_rc);
 
-            xmlFree(subdoc);
             if (rc != CL_SUCCESS)
                 return rc;
-            xmlTextReaderNext(reader);
+            if (xmlTextReaderNext(reader) < 0) {
+                rc = xar_incomplete(ctx, "XAR subdocument XML reader could not advance after the element");
+                return rc;
+            }
         }
     }
 
+    if (rc == CL_ETIMEOUT)
+        return rc;
     if (reader_status < 0)
         return xar_incomplete(ctx, "XAR TOC XML reader failed before file entries were inspected");
 
@@ -506,32 +847,48 @@ static void *xar_hash_init(int hash, void **sc, void **mc)
     }
 }
 
-static void xar_hash_update(void *hash_ctx, void *data, unsigned long size, int hash)
+static bool xar_hash_is_requested(int hash)
 {
-    if (!hash_ctx || !data || !size)
-        return;
-
-    switch (hash) {
-        case XAR_CKSUM_NONE:
-        case XAR_CKSUM_OTHER:
-            return;
-    }
-
-    cl_update_hash(hash_ctx, data, size);
+    return hash == XAR_CKSUM_SHA1 || hash == XAR_CKSUM_MD5;
 }
 
-static void xar_hash_final(void *hash_ctx, void *result, int hash)
+static cl_error_t xar_hash_update(void *hash_ctx, const void *data, size_t size, int hash,
+                                  cli_ctx *ctx, const char *reason)
+{
+    if (!hash_ctx || !data || !size)
+        return CL_SUCCESS;
+
+    switch (hash) {
+        case XAR_CKSUM_NONE:
+        case XAR_CKSUM_OTHER:
+            return CL_SUCCESS;
+    }
+
+    if (cl_update_hash(hash_ctx, data, size) != 0) {
+        cli_mark_scan_incomplete(ctx, reason);
+        return CL_EREAD;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t xar_hash_final(void *hash_ctx, void *result, int hash, cli_ctx *ctx, const char *reason)
 {
     if (!hash_ctx || !result)
-        return;
+        return CL_SUCCESS;
 
     switch (hash) {
         case XAR_CKSUM_OTHER:
         case XAR_CKSUM_NONE:
-            return;
+            return CL_SUCCESS;
     }
 
-    cl_finish_hash(hash_ctx, result);
+    if (cl_finish_hash(hash_ctx, result) != 0) {
+        cli_mark_scan_incomplete(ctx, reason);
+        return CL_EREAD;
+    }
+
+    return CL_SUCCESS;
 }
 
 static int xar_hash_check(int hash, const void *result, const void *expected)
@@ -570,7 +927,7 @@ int cli_scanxar(cli_ctx *ctx)
 
     int fd = -1;
     struct xar_header hdr;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
     size_t length, offset, size, at, heap_start, data_end;
     int encoding;
     z_stream strm;
@@ -586,12 +943,38 @@ int cli_scanxar(cli_ctx *ctx)
     char e_hash_result[SHA1_HASH_SIZE];
     char a_hash_result[SHA1_HASH_SIZE];
 
+    if (ctx == NULL) {
+        cli_dbgmsg("XAR: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "XAR input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
     memset(&strm, 0x00, sizeof(z_stream));
 
+    rc = xar_checktimelimit(ctx, "XAR inspection reached the configured time limit");
+    if (rc != CL_SUCCESS)
+        return rc;
+
     /* retrieve xar header */
-    if (fmap_readn(ctx->fmap, &hdr, 0, sizeof(hdr)) != sizeof(hdr)) {
-        cli_dbgmsg("cli_scanxar: Invalid header, too short.\n");
-        return xar_incomplete(ctx, "XAR header is incomplete");
+    {
+        size_t header_read = xar_readn(ctx->fmap, &hdr, 0, sizeof(hdr));
+
+        if (header_read != sizeof(hdr)) {
+            cli_dbgmsg("cli_scanxar: Invalid header, too short.\n");
+            if (header_read == (size_t)-1) {
+                cli_mark_scan_incomplete(ctx, "XAR header could not be read completely");
+                return CL_EREAD;
+            }
+            return xar_incomplete(ctx, "XAR header is incomplete");
+        }
     }
     hdr.magic = be32_to_host(hdr.magic);
 
@@ -607,6 +990,10 @@ int cli_scanxar(cli_ctx *ctx)
     hdr.toc_length_decompressed = be64_to_host(hdr.toc_length_decompressed);
     hdr.chksum_alg              = be32_to_host(hdr.chksum_alg);
 
+    if (hdr.size < sizeof(hdr)) {
+        cli_dbgmsg("cli_scanxar: XAR header size is smaller than its fixed header\n");
+        return xar_incomplete(ctx, "XAR header size is smaller than its fixed header");
+    }
     if (hdr.toc_length_compressed > SIZE_MAX || hdr.toc_length_decompressed > SIZE_MAX ||
         hdr.size > map->len || hdr.toc_length_compressed > map->len - hdr.size) {
         cli_dbgmsg("cli_scanxar: TOC dimensions exceed the native/parser range or the input map\n");
@@ -640,6 +1027,7 @@ int cli_scanxar(cli_ctx *ctx)
         uint64_t compressed_read      = 0;
         uint64_t decompressed_written = 0;
         bool stream_complete          = false;
+        bool stream_initialized       = false;
 
         rc = inflateInit(&strm);
         if (rc != Z_OK) {
@@ -648,16 +1036,25 @@ int cli_scanxar(cli_ctx *ctx)
             rc = CL_EFORMAT;
             goto exit_toc;
         }
+        stream_initialized = true;
 
         while (compressed_read < hdr.toc_length_compressed && !stream_complete) {
             size_t chunk         = MIN(sizeof(inbuf), (size_t)(hdr.toc_length_compressed - compressed_read));
             size_t source_offset = hdr.size + (size_t)compressed_read;
 
+            rc = xar_checktimelimit(ctx, "XAR TOC decoder traversal reached the configured time limit");
+            if (rc != CL_SUCCESS) {
+                rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                          "XAR TOC decoder could not be finalized");
+                goto exit_toc;
+            }
+
             if (fmap_readn(ctx->fmap, inbuf, source_offset, chunk) != chunk) {
                 cli_dbgmsg("cli_scanxar: could not read the complete compressed TOC chunk\n");
                 cli_mark_scan_incomplete(ctx, "XAR TOC could not be read completely");
                 rc = CL_EREAD;
-                inflateEnd(&strm);
+                rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                          "XAR TOC decoder could not be finalized");
                 goto exit_toc;
             }
 
@@ -669,6 +1066,13 @@ int cli_scanxar(cli_ctx *ctx)
                 int inflate_rc;
                 size_t produced;
 
+                rc = xar_checktimelimit(ctx, "XAR TOC decoder traversal reached the configured time limit");
+                if (rc != CL_SUCCESS) {
+                    rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                              "XAR TOC decoder could not be finalized");
+                    goto exit_toc;
+                }
+
                 strm.next_out  = outbuf;
                 strm.avail_out = sizeof(outbuf);
                 inflate_rc     = inflate(&strm, compressed_read == hdr.toc_length_compressed ? Z_FINISH : Z_NO_FLUSH);
@@ -677,13 +1081,15 @@ int cli_scanxar(cli_ctx *ctx)
                 if (produced > hdr.toc_length_decompressed - decompressed_written) {
                     cli_mark_scan_incomplete(ctx, "XAR TOC decompressed output exceeded its declared length");
                     rc = CL_EFORMAT;
-                    inflateEnd(&strm);
+                    rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                              "XAR TOC decoder could not be finalized");
                     goto exit_toc;
                 }
 
                 rc = xar_spool_toc(ctx, toc_fd, outbuf, produced, &toc_reserved);
                 if (rc != CL_SUCCESS) {
-                    inflateEnd(&strm);
+                    rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                              "XAR TOC decoder could not be finalized");
                     goto exit_toc;
                 }
                 decompressed_written += produced;
@@ -693,7 +1099,8 @@ int cli_scanxar(cli_ctx *ctx)
                     if (strm.avail_in != 0 || compressed_read != hdr.toc_length_compressed) {
                         cli_mark_scan_incomplete(ctx, "XAR TOC compressed range contains trailing data");
                         rc = CL_EFORMAT;
-                        inflateEnd(&strm);
+                        rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                                  "XAR TOC decoder could not be finalized");
                         goto exit_toc;
                     }
                     break;
@@ -702,13 +1109,15 @@ int cli_scanxar(cli_ctx *ctx)
                     cli_dbgmsg("cli_scanxar: TOC decoder did not reach stream end: %i\n", inflate_rc);
                     cli_mark_scan_incomplete(ctx, "XAR TOC decompression was incomplete");
                     rc = CL_EFORMAT;
-                    inflateEnd(&strm);
+                    rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                              "XAR TOC decoder could not be finalized");
                     goto exit_toc;
                 }
                 if (inflate_rc == Z_BUF_ERROR && strm.avail_in == 0 && produced == 0) {
                     cli_mark_scan_incomplete(ctx, "XAR TOC decoder made no progress");
                     rc = CL_EFORMAT;
-                    inflateEnd(&strm);
+                    rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                              "XAR TOC decoder could not be finalized");
                     goto exit_toc;
                 }
             } while (strm.avail_in != 0 || strm.avail_out == 0);
@@ -717,15 +1126,15 @@ int cli_scanxar(cli_ctx *ctx)
         if (!stream_complete || decompressed_written != hdr.toc_length_decompressed) {
             cli_mark_scan_incomplete(ctx, "XAR TOC decompressed length disagrees with its header");
             rc = CL_EFORMAT;
-            inflateEnd(&strm);
+            rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                      "XAR TOC decoder could not be finalized");
             goto exit_toc;
         }
 
-        if (inflateEnd(&strm) != Z_OK) {
-            cli_mark_scan_incomplete(ctx, "XAR TOC decoder could not be finalized");
-            rc = CL_EFORMAT;
+        rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                  "XAR TOC decoder could not be finalized");
+        if (rc != CL_SUCCESS)
             goto exit_toc;
-        }
     }
 
     /* Scan the completed TOC as a child, then parse it through libxml2's
@@ -761,13 +1170,14 @@ int cli_scanxar(cli_ctx *ctx)
     /* Walk the TOC XML and extract files */
     fd      = -1;
     tmpname = NULL;
-    while (CL_SUCCESS == (rc = xar_get_toc_data_values(reader, &length, &offset, &size, &encoding,
+    while (CL_SUCCESS == (rc = xar_get_toc_data_values(reader, ctx, &length, &offset, &size, &encoding,
                                                        &a_cksum, &a_hash, &e_cksum, &e_hash))) {
         int do_extract_cksum = 1;
         unsigned char *blockp;
         void *a_sc, *e_sc;
         void *a_mc, *e_mc;
         char *expected;
+        bool checksum_mismatch = false;
 
         /* clean up temp file from previous loop iteration */
         if (fd > -1 && tmpname) {
@@ -781,7 +1191,7 @@ int cli_scanxar(cli_ctx *ctx)
             heap_start = hdr.size + (size_t)hdr.toc_length_compressed;
             if (offset > map->len - heap_start || length > map->len - heap_start - offset) {
                 cli_dbgmsg("cli_scanxar: heap extent exceeds the input map\n");
-                rc = CL_EFORMAT;
+                rc = xar_incomplete(ctx, "XAR heap extent is outside the input map");
                 goto exit_reader;
             }
 
@@ -807,39 +1217,70 @@ int cli_scanxar(cli_ctx *ctx)
 
         a_hash_ctx = xar_hash_init(a_hash, &a_sc, &a_mc);
         e_hash_ctx = xar_hash_init(e_hash, &e_sc, &e_mc);
+        if ((xar_hash_is_requested(a_hash) && a_hash_ctx == NULL) ||
+            (xar_hash_is_requested(e_hash) && e_hash_ctx == NULL)) {
+            cli_mark_scan_incomplete(ctx, a_hash_ctx == NULL && xar_hash_is_requested(a_hash)
+                                              ? "XAR archived checksum context could not be allocated"
+                                              : "XAR extracted checksum context could not be allocated");
+            rc = CL_EMEM;
+            goto exit_tmpfile;
+        }
 
         switch (encoding) {
             case CL_TYPE_GZ: {
                 uint64_t total_out   = 0;
                 bool stream_complete = false;
+                bool stream_initialized = false;
+                cl_error_t read_status;
                 /* inflate gzip directly because file segments do not contain magic */
                 memset(&strm, 0, sizeof(strm));
-                if ((rc = inflateInit(&strm)) != Z_OK) {
+                if ((rc = inflateInit2(&strm, 15 + 16)) != Z_OK) {
                     cli_dbgmsg("cli_scanxar: InflateInit failed: %d\n", rc);
+                    cli_mark_scan_incomplete(ctx, "XAR gzip member decoder could not be initialized");
                     rc = CL_EFORMAT;
                     extract_errors++;
-                    break;
+                    goto exit_tmpfile;
                 }
+                stream_initialized = true;
 
                 while (at < map->len && at < data_end) {
                     unsigned long avail_in;
                     void *next_in;
                     unsigned int bytes = MIN(data_end - at, map->pgsz);
-                    if (!(strm.next_in = next_in = (void *)fmap_need_off_once(map, at, bytes))) {
+
+                    rc = xar_checktimelimit(ctx, "XAR gzip decoder traversal reached the configured time limit");
+                    if (rc != CL_SUCCESS) {
+                        rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                                  "XAR gzip member decoder could not be finalized");
+                        goto exit_tmpfile;
+                    }
+
+                    if (!(strm.next_in = next_in = (void *)xar_need_range(map, at, bytes, &read_status))) {
                         cli_dbgmsg("cli_scanxar: Can't read %u bytes @ %lu.\n", bytes, (long unsigned)at);
-                        inflateEnd(&strm);
-                        rc = CL_EREAD;
+                        cli_mark_scan_incomplete(ctx, read_status == CL_EREAD
+                                                       ? "XAR compressed member input could not be read completely"
+                                                       : "XAR compressed member input is truncated");
+                        rc = read_status;
+                        rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                                  "XAR gzip member decoder could not be finalized");
                         goto exit_tmpfile;
                     }
                     at += bytes;
                     strm.avail_in = avail_in = bytes;
                     do {
                         int inf;
+                        unsigned int input_before;
                         size_t produced;
                         cl_error_t limit_status;
                         unsigned char buff[FILEBUFF];
+
+                        rc = xar_checktimelimit(ctx, "XAR gzip decoder traversal reached the configured time limit");
+                        if (rc != CL_SUCCESS)
+                            break;
+
                         strm.avail_out = sizeof(buff);
                         strm.next_out  = buff;
+                        input_before   = strm.avail_in;
                         inf            = inflate(&strm, Z_SYNC_FLUSH);
                         if (inf != Z_OK && inf != Z_STREAM_END && inf != Z_BUF_ERROR) {
                             cli_dbgmsg("cli_scanxar: inflate error %i %s.\n", inf, strm.msg ? strm.msg : "");
@@ -849,6 +1290,13 @@ int cli_scanxar(cli_ctx *ctx)
                         }
 
                         produced = sizeof(buff) - strm.avail_out;
+
+                        if (strm.avail_in == input_before && produced == 0) {
+                            cli_mark_scan_incomplete(ctx, "XAR gzip decoder made no progress");
+                            rc = CL_EFORMAT;
+                            extract_errors++;
+                            break;
+                        }
 
                         if (produced > UINT64_MAX - total_out) {
                             cli_mark_scan_incomplete(ctx, "XAR gzip output size overflowed");
@@ -863,28 +1311,32 @@ int cli_scanxar(cli_ctx *ctx)
                             break;
                         }
 
-                        if ((rc = xar_reserve_output(ctx, &member_reserved, (uint64_t)produced,
-                                                     "XAR gzip member exceeds temporary storage limits")) != CL_SUCCESS)
-                            break;
+                        if (e_hash_ctx != NULL) {
+                            rc = xar_hash_update(e_hash_ctx, buff, produced, e_hash, ctx,
+                                                 "XAR extracted checksum could not be updated completely");
+                            if (rc != CL_SUCCESS)
+                                break;
+                        }
 
-                        if (e_hash_ctx != NULL)
-                            xar_hash_update(e_hash_ctx, buff, produced, e_hash);
-
-                        if (cli_writen(fd, buff, produced) != produced) {
+                        if ((rc = xar_write_output(ctx, fd, buff, produced, &member_reserved,
+                                                   "XAR gzip member exceeds temporary storage limits",
+                                                   "XAR gzip member output reached the configured time limit",
+                                                   "XAR gzip member could not be written completely")) != CL_SUCCESS) {
                             cli_dbgmsg("cli_scanxar: cli_writen error file %s.\n", tmpname);
-                            inflateEnd(&strm);
-                            rc = CL_EWRITE;
+                            rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                                      "XAR gzip member decoder could not be finalized");
                             goto exit_tmpfile;
                         }
                         if (inf == Z_STREAM_END) {
                             stream_complete = true;
                             break;
                         }
-                    } while (strm.avail_out == 0);
+                    } while (strm.avail_in != 0 || strm.avail_out == 0);
 
                     avail_in -= strm.avail_in;
-                    if (a_hash_ctx != NULL)
-                        xar_hash_update(a_hash_ctx, next_in, avail_in, a_hash);
+                    if (rc == CL_SUCCESS && a_hash_ctx != NULL)
+                        rc = xar_hash_update(a_hash_ctx, next_in, avail_in, a_hash, ctx,
+                                             "XAR archived checksum could not be updated completely");
 
                     if (rc != CL_SUCCESS)
                         break;
@@ -902,9 +1354,15 @@ int cli_scanxar(cli_ctx *ctx)
                     }
                 }
 
-                inflateEnd(&strm);
+                rc = xar_finalize_inflate(ctx, &strm, &stream_initialized, rc,
+                                          "XAR gzip member decoder could not be finalized");
+                if (rc != CL_SUCCESS)
+                    goto exit_tmpfile;
                 if (rc == CL_SUCCESS && !stream_complete) {
                     cli_mark_scan_incomplete(ctx, "XAR gzip member ended before the decoder reached stream end");
+                    rc = CL_EFORMAT;
+                } else if (rc == CL_SUCCESS && total_out != (uint64_t)size) {
+                    cli_mark_scan_incomplete(ctx, "XAR gzip output size does not match its declared member size");
                     rc = CL_EFORMAT;
                 }
                 if (rc != CL_SUCCESS)
@@ -922,6 +1380,7 @@ int cli_scanxar(cli_ctx *ctx)
                 unsigned char *buff = __lzma_wrap_alloc(NULL, CLI_LZMA_OBUF_SIZE);
                 int lret;
                 bool stream_complete = false;
+                cl_error_t read_status;
 
                 if (length > in_remaining)
                     length = in_remaining;
@@ -940,13 +1399,16 @@ int cli_scanxar(cli_ctx *ctx)
                     goto exit_tmpfile;
                 }
 
-                blockp = (void *)fmap_need_off_once(map, at, CLI_LZMA_HDR_SIZE);
+                blockp = (void *)xar_need_range(map, at, CLI_LZMA_HDR_SIZE, &read_status);
                 if (blockp == NULL) {
                     char errbuff[128];
                     cli_strerror(errno, errbuff, sizeof(errbuff));
                     cli_dbgmsg("cli_scanxar: Can't read %i bytes @ %zu, errno:%s.\n",
                                CLI_LZMA_HDR_SIZE, at, errbuff);
-                    rc = CL_EREAD;
+                    cli_mark_scan_incomplete(ctx, read_status == CL_EREAD
+                                                   ? "XAR compressed member input could not be read completely"
+                                                   : "XAR compressed member input is truncated");
+                    rc = read_status;
                     __lzma_wrap_free(NULL, buff);
                     goto exit_tmpfile;
                 }
@@ -954,16 +1416,23 @@ int cli_scanxar(cli_ctx *ctx)
                 lz.next_in  = blockp;
                 lz.avail_in = CLI_LZMA_HDR_SIZE;
 
-                if (a_hash_ctx != NULL)
-                    xar_hash_update(a_hash_ctx, blockp, CLI_LZMA_HDR_SIZE, a_hash);
+                if (a_hash_ctx != NULL) {
+                    rc = xar_hash_update(a_hash_ctx, blockp, CLI_LZMA_HDR_SIZE, a_hash, ctx,
+                                         "XAR archived checksum could not be updated completely");
+                    if (rc != CL_SUCCESS) {
+                        __lzma_wrap_free(NULL, buff);
+                        goto exit_tmpfile;
+                    }
+                }
 
                 lret = cli_LzmaInit(&lz, 0);
                 if (lret != LZMA_RESULT_OK) {
                     cli_dbgmsg("cli_scanxar: cli_LzmaInit() fails: %i.\n", lret);
+                    cli_mark_scan_incomplete(ctx, "XAR LZMA member decoder could not be initialized");
                     rc = CL_EFORMAT;
                     __lzma_wrap_free(NULL, buff);
                     extract_errors++;
-                    break;
+                    goto exit_tmpfile;
                 }
 
                 at += CLI_LZMA_HDR_SIZE;
@@ -974,16 +1443,26 @@ int cli_scanxar(cli_ctx *ctx)
                     void *next_in;
                     unsigned long in_consumed;
 
+                    rc = xar_checktimelimit(ctx, "XAR LZMA decoder traversal reached the configured time limit");
+                    if (rc != CL_SUCCESS) {
+                        cli_LzmaShutdown(&lz);
+                        __lzma_wrap_free(NULL, buff);
+                        goto exit_tmpfile;
+                    }
+
                     lz.next_out  = buff;
                     lz.avail_out = CLI_LZMA_OBUF_SIZE;
                     lz.avail_in = avail_in = MIN(CLI_LZMA_IBUF_SIZE, in_remaining);
-                    lz.next_in = next_in = (void *)fmap_need_off_once(map, at, lz.avail_in);
+                    lz.next_in = next_in = (void *)xar_need_range(map, at, lz.avail_in, &read_status);
                     if (lz.next_in == NULL) {
                         char errbuff[128];
                         cli_strerror(errno, errbuff, sizeof(errbuff));
                         cli_dbgmsg("cli_scanxar: Can't read %zu bytes @ %zu, errno: %s.\n",
                                    lz.avail_in, at, errbuff);
-                        rc = CL_EREAD;
+                        cli_mark_scan_incomplete(ctx, read_status == CL_EREAD
+                                                       ? "XAR compressed member input could not be read completely"
+                                                       : "XAR compressed member input is truncated");
+                        rc = read_status;
                         __lzma_wrap_free(NULL, buff);
                         cli_LzmaShutdown(&lz);
                         goto exit_tmpfile;
@@ -1007,10 +1486,18 @@ int cli_scanxar(cli_ctx *ctx)
                                    "avail_in %llu, avail_out %llu.\n",
                                    (long long unsigned)avail_in, (long long unsigned)avail_out);
 
-                    if (a_hash_ctx != NULL)
-                        xar_hash_update(a_hash_ctx, next_in, in_consumed, a_hash);
-                    if (e_hash_ctx != NULL)
-                        xar_hash_update(e_hash_ctx, buff, avail_out, e_hash);
+                    if (a_hash_ctx != NULL) {
+                        rc = xar_hash_update(a_hash_ctx, next_in, in_consumed, a_hash, ctx,
+                                             "XAR archived checksum could not be updated completely");
+                        if (rc != CL_SUCCESS)
+                            break;
+                    }
+                    if (e_hash_ctx != NULL) {
+                        rc = xar_hash_update(e_hash_ctx, buff, avail_out, e_hash, ctx,
+                                             "XAR extracted checksum could not be updated completely");
+                        if (rc != CL_SUCCESS)
+                            break;
+                    }
 
                     if (in_consumed == 0 && avail_out == 0 && lret != LZMA_STREAM_END) {
                         cli_mark_scan_incomplete(ctx, "XAR LZMA decoder made no progress");
@@ -1030,25 +1517,19 @@ int cli_scanxar(cli_ctx *ctx)
                         break;
                     }
 
-                    if ((rc = xar_reserve_output(ctx, &member_reserved, (uint64_t)avail_out,
-                                                 "XAR LZMA member exceeds temporary storage limits")) != CL_SUCCESS) {
-                        cli_LzmaShutdown(&lz);
-                        __lzma_wrap_free(NULL, buff);
-                        goto exit_tmpfile;
-                    }
-
                     /* Write a decompressed block. */
                     /* cli_dbgmsg("Writing %li bytes to LZMA decompress temp file, " */
                     /*            "consumed %li of %li available compressed bytes.\n", */
                     /*            avail_out, in_consumed, avail_in); */
 
-                    if (cli_writen(fd, buff, avail_out) != avail_out) {
+                    if ((rc = xar_write_output(ctx, fd, buff, avail_out, &member_reserved,
+                                               "XAR LZMA member exceeds temporary storage limits",
+                                               "XAR LZMA member output reached the configured time limit",
+                                               "XAR LZMA member could not be written completely")) != CL_SUCCESS) {
                         cli_dbgmsg("cli_scanxar: cli_writen error writing lzma temp file for %llu bytes.\n",
                                    (long long unsigned)avail_out);
-                        cli_mark_scan_incomplete(ctx, "XAR LZMA member could not be written completely");
                         __lzma_wrap_free(NULL, buff);
                         cli_LzmaShutdown(&lz);
-                        rc = CL_EWRITE;
                         goto exit_tmpfile;
                     }
 
@@ -1056,6 +1537,14 @@ int cli_scanxar(cli_ctx *ctx)
                         stream_complete = true;
                         break;
                     }
+                }
+
+                if (stream_complete && (lz.avail_in != 0 || at < data_end)) {
+                    cli_mark_scan_incomplete(ctx, "XAR LZMA stream ended before its declared compressed range");
+                    rc = CL_EFORMAT;
+                } else if (stream_complete && out_size != (uint64_t)size) {
+                    cli_mark_scan_incomplete(ctx, "XAR LZMA output size does not match its declared member size");
+                    rc = CL_EFORMAT;
                 }
 
                 cli_LzmaShutdown(&lz);
@@ -1080,19 +1569,26 @@ int cli_scanxar(cli_ctx *ctx)
                     while (copied < length) {
                         size_t writelen = MIN(sizeof(copy_buffer), length - copied);
 
+                        rc = xar_checktimelimit(ctx, "XAR member traversal reached the configured time limit");
+                        if (rc != CL_SUCCESS)
+                            goto exit_tmpfile;
+
                         if (fmap_readn(map, copy_buffer, at + copied, writelen) != writelen) {
                             cli_mark_scan_incomplete(ctx, "XAR member could not be read completely");
                             rc = CL_EREAD;
                             goto exit_tmpfile;
                         }
-                        if (a_hash_ctx != NULL)
-                            xar_hash_update(a_hash_ctx, copy_buffer, writelen, a_hash);
-                        if ((rc = xar_reserve_output(ctx, &member_reserved, (uint64_t)writelen,
-                                                     "XAR member exceeds temporary storage limits")) != CL_SUCCESS)
-                            goto exit_tmpfile;
-                        if (cli_writen(fd, copy_buffer, writelen) != writelen) {
+                        if (a_hash_ctx != NULL) {
+                            rc = xar_hash_update(a_hash_ctx, copy_buffer, writelen, a_hash, ctx,
+                                                 "XAR archived checksum could not be updated completely");
+                            if (rc != CL_SUCCESS)
+                                goto exit_tmpfile;
+                        }
+                        if ((rc = xar_write_output(ctx, fd, copy_buffer, writelen, &member_reserved,
+                                                   "XAR member exceeds temporary storage limits",
+                                                   "XAR member output reached the configured time limit",
+                                                   "XAR member could not be written completely")) != CL_SUCCESS) {
                             cli_dbgmsg("cli_scanxar: cli_writen error %zu bytes @ %zu.\n", writelen, at + copied);
-                            rc = CL_EWRITE;
                             goto exit_tmpfile;
                         }
                         copied += writelen;
@@ -1102,49 +1598,60 @@ int cli_scanxar(cli_ctx *ctx)
         } /* end of switch */
 
         if (a_hash_ctx != NULL) {
-            xar_hash_final(a_hash_ctx, a_hash_result, a_hash);
+            cl_error_t hash_status = xar_hash_final(a_hash_ctx, a_hash_result, a_hash, ctx,
+                                                    "XAR archived checksum could not be finalized completely");
             a_hash_ctx = NULL;
+            rc          = cli_merge_scan_status(rc, hash_status);
         } else if (rc == CL_SUCCESS) {
             cli_dbgmsg("cli_scanxar: archived-checksum missing.\n");
             cksum_fails++;
         }
         if (e_hash_ctx != NULL) {
-            xar_hash_final(e_hash_ctx, e_hash_result, e_hash);
+            cl_error_t hash_status = xar_hash_final(e_hash_ctx, e_hash_result, e_hash, ctx,
+                                                    "XAR extracted checksum could not be finalized completely");
             e_hash_ctx = NULL;
+            rc          = cli_merge_scan_status(rc, hash_status);
         } else if (rc == CL_SUCCESS) {
             cli_dbgmsg("cli_scanxar: extracted-checksum(unarchived-checksum) missing.\n");
             cksum_fails++;
         }
 
-        if (rc == CL_SUCCESS) {
-            if (a_cksum != NULL) {
-                expected = cli_hex2str((char *)a_cksum);
-                if (xar_hash_check(a_hash, a_hash_result, expected) != 0) {
-                    cli_dbgmsg("cli_scanxar: archived-checksum mismatch.\n");
+        if (rc != CL_SUCCESS)
+            goto exit_tmpfile;
+
+        if (a_cksum != NULL) {
+            expected = cli_hex2str((char *)a_cksum);
+            if (xar_hash_check(a_hash, a_hash_result, expected) != 0) {
+                cli_dbgmsg("cli_scanxar: archived-checksum mismatch.\n");
+                cksum_fails++;
+                checksum_mismatch = true;
+            } else {
+                cli_dbgmsg("cli_scanxar: archived-checksum matched.\n");
+            }
+            free(expected);
+        }
+
+        if (e_cksum != NULL) {
+            if (do_extract_cksum) {
+                expected = cli_hex2str((char *)e_cksum);
+                if (xar_hash_check(e_hash, e_hash_result, expected) != 0) {
+                    cli_dbgmsg("cli_scanxar: extracted-checksum mismatch.\n");
                     cksum_fails++;
+                    checksum_mismatch = true;
                 } else {
-                    cli_dbgmsg("cli_scanxar: archived-checksum matched.\n");
+                    cli_dbgmsg("cli_scanxar: extracted-checksum matched.\n");
                 }
                 free(expected);
             }
+        }
 
-            if (e_cksum != NULL) {
-                if (do_extract_cksum) {
-                    expected = cli_hex2str((char *)e_cksum);
-                    if (xar_hash_check(e_hash, e_hash_result, expected) != 0) {
-                        cli_dbgmsg("cli_scanxar: extracted-checksum mismatch.\n");
-                        cksum_fails++;
-                    } else {
-                        cli_dbgmsg("cli_scanxar: extracted-checksum matched.\n");
-                    }
-                    free(expected);
-                }
-            }
-
-            rc = cli_magic_scan_desc_type_reserved(fd, tmpname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: collect file names in xar_get_toc_data_values()
-            if (rc != CL_SUCCESS) {
-                goto exit_tmpfile;
-            }
+        rc = cli_magic_scan_desc_type_reserved(fd, tmpname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: collect file names in xar_get_toc_data_values()
+        if (checksum_mismatch) {
+            cli_mark_scan_incomplete(ctx, "XAR member checksum did not match its declared value");
+            rc = cli_merge_scan_status(rc, CL_EFORMAT);
+        }
+        if (rc != CL_SUCCESS) {
+            goto exit_tmpfile;
         }
 
         if (a_cksum != NULL) {
@@ -1159,12 +1666,19 @@ int cli_scanxar(cli_ctx *ctx)
 
 exit_tmpfile:
     cleanup_rc = xar_cleanup_temp_file(ctx, fd, tmpname, &member_reserved);
-    if ((CL_SUCCESS == rc || CL_VERIFIED == rc) && CL_SUCCESS != cleanup_rc)
-        rc = cleanup_rc;
-    if (a_hash_ctx != NULL)
-        xar_hash_final(a_hash_ctx, a_hash_result, a_hash);
-    if (e_hash_ctx != NULL)
-        xar_hash_final(e_hash_ctx, e_hash_result, e_hash);
+    rc = cli_merge_cleanup_status(rc, cleanup_rc);
+    if (a_hash_ctx != NULL) {
+        cleanup_rc = xar_hash_final(a_hash_ctx, a_hash_result, a_hash, ctx,
+                                    "XAR archived checksum could not be finalized completely");
+        a_hash_ctx = NULL;
+        rc          = cli_merge_cleanup_status(rc, cleanup_rc);
+    }
+    if (e_hash_ctx != NULL) {
+        cleanup_rc = xar_hash_final(e_hash_ctx, e_hash_result, e_hash, ctx,
+                                    "XAR extracted checksum could not be finalized completely");
+        e_hash_ctx = NULL;
+        rc          = cli_merge_cleanup_status(rc, cleanup_rc);
+    }
 
 exit_reader:
     if (a_cksum != NULL)
@@ -1176,12 +1690,13 @@ exit_reader:
 
 exit_toc:
     cleanup_rc = xar_cleanup_temp_file(ctx, toc_fd, tocname, &toc_reserved);
-    if ((CL_SUCCESS == rc || CL_VERIFIED == rc) && CL_SUCCESS != cleanup_rc)
-        rc = cleanup_rc;
+    rc = cli_merge_cleanup_status(rc, cleanup_rc);
     if (rc != CL_SUCCESS && rc != CL_VIRUS && rc != CL_BREAK && !ctx->scan_incomplete)
         cli_mark_scan_incomplete(ctx, "XAR inspection ended before completion");
     if (rc == CL_BREAK)
         rc = CL_SUCCESS;
+    if ((rc == CL_SUCCESS || rc == CL_CLEAN) && ctx->scan_incomplete)
+        rc = CL_EPARSE;
 
     if (cksum_fails + extract_errors != 0) {
         cli_dbgmsg("cli_scanxar: %u checksum errors and %u extraction errors.\n",

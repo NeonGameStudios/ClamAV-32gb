@@ -1,0 +1,33 @@
+{
+  "case_id": "matcher:pcre:full-subject-tail",
+  "source_manifest_sha256": "c9268d0b58fbc2c1f073ae7a37862aa3a8e9737813a87ed7497066807e5e03ff",
+  "build_identity_sha256": "d003532d6c45c295fe9c8f3672afae3d55b056f94fec1b1f3292fed3f8e503a8",
+  "scanner": "/qualification/clamav32gb-v4-fmapabi-repair-20261006/build-fmapabi-release/clamscan/clamscan",
+  "scanner_sha256": "015ffe7c264b8af79fa6142d06e43638967f81327adebf64b1c606de9fac53aa",
+  "database": "/qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-database.ldb",
+  "database_sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a",
+  "fixture": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+  "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+  "args": [
+    "/qualification/clamav32gb-v4-fmapabi-repair-20261006/build-fmapabi-release/clamscan/clamscan",
+    "--cvdcertsdir=/qualification/clamav32gb-v4-fmapabi-repair-20261006/certs",
+    "--debug",
+    "--allmatch",
+    "--max-filesize=32G",
+    "--max-scansize=64G",
+    "--max-matcher-work=256G",
+    "--max-temporary-size=64G",
+    "--max-contiguous-size=32G",
+    "--pcre-max-filesize=32G",
+    "--max-scantime=14400000",
+    "--max-files=10000",
+    "--max-recursion=17",
+    "--log-hash",
+    "--hash-alg=sha2-256",
+    "--database=/qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-database.ldb",
+    "--scan-archive=no",
+    "--tempdir=/qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/temporary/detection",
+    "--report-json=/qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-scan-report.json",
+    "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip"
+  ]
+}

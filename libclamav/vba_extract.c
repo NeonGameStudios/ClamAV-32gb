@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <ctype.h>
+#if defined(HAVE_MMAP) && defined(HAVE_SYS_MMAN_H)
+#include <sys/mman.h>
+#endif
 
 #include <zlib.h>
 #include <json.h>
@@ -51,8 +54,17 @@
 
 #define PPT_LZW_BUFFSIZE 8192
 #define VBA_COMPRESSION_WINDOW 4096
+#define VBA_METADATA_INPUT_WINDOW 8192
+#define VBA_DIRECTORY_RELEASE_WINDOW (1024U * 1024U)
+#define VBA_OLE_STREAM_NAME_LIMIT 126U
 #define MIDDLE_SIZE 20
 #define MAX_VBA_COUNT 1000 /* If there's more than 1000 macros something's up! */
+
+#if defined(HAVE_MMAP) && defined(HAVE_SYS_MMAN_H) && SIZE_MAX > UINT32_MAX
+#define VBA_HAVE_FILE_BACKED_DIRECTORY 1
+#else
+#define VBA_HAVE_FILE_BACKED_DIRECTORY 0
+#endif
 
 #ifndef HAVE_ATTRIB_PACKED
 #define __attribute__(x)
@@ -73,11 +85,57 @@ typedef struct {
     int big_endian; /* e.g. MAC Office */
 } vba_version_t;
 
-static int skip_past_nul(int fd);
+static cl_error_t skip_past_nul(int fd);
 static int read_uint16(int fd, uint16_t *u, int big_endian);
 static int read_uint32(int fd, uint32_t *u, int big_endian);
+static cl_error_t read_uint32_full(int fd, uint32_t *u, int big_endian);
 static int seekandread(int fd, off_t offset, int whence, void *data, size_t len);
 static vba_project_t *create_vba_project(int record_count, const char *dir, struct uniq *U);
+
+static cl_error_t
+vba_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret = cli_checktimelimit(ctx);
+
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
+static void
+vba_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, cl_error_t cleanup_status,
+                         const char *reason)
+{
+    if (ctx)
+        cli_mark_scan_incomplete(ctx, reason);
+    if (status)
+        *status = cli_merge_cleanup_status(*status, cleanup_status);
+}
+
+static cl_error_t
+vba_readn_full(int fd, void *buffer, size_t length)
+{
+    size_t read_length = cli_readn(fd, buffer, length);
+
+    if (read_length == length)
+        return CL_SUCCESS;
+
+    return read_length == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+}
+
+/* The project-directory stream is fully decompressed and size-verified
+ * before this parser starts. A failed field-size, record-id, or end-range
+ * check below therefore describes malformed materialized content, not a
+ * backing-file read failure. Keep that distinction visible to the OLE
+ * caller, which may otherwise retry a bad candidate as if it were merely
+ * unavailable. */
+static cl_error_t
+vba_directory_parse_error(cli_ctx *ctx)
+{
+    cli_mark_scan_incomplete(ctx, "VBA project directory is malformed");
+    return CL_EPARSE;
+}
 
 static uint16_t
 vba_endian_convert_16(uint16_t value, int big_endian)
@@ -122,17 +180,19 @@ get_unicode_name(const char *name, int size, int big_endian)
     ret       = newname;
 
     for (i = 0; i < size; i += increment) {
-        if ((!(name[i] & 0x80)) && isprint(name[i])) {
-            *ret++ = tolower(name[i]);
+        const unsigned char byte = (unsigned char)name[i];
+
+        if ((!(byte & 0x80)) && isprint(byte)) {
+            *ret++ = (char)tolower(byte);
         } else {
-            if ((name[i] < 10) && (name[i] >= 0)) {
+            if (byte < 10) {
                 *ret++ = '_';
-                *ret++ = (char)(name[i] + '0');
+                *ret++ = (char)(byte + '0');
             } else {
                 uint16_t x;
                 if ((i + 1) >= size)
                     break;
-                x = (uint16_t)((name[i] < 0 ? 0 : name[i] << 8) | name[i + 1]);
+                x = (uint16_t)(((uint16_t)byte << 8) | (unsigned char)name[i + 1]);
 
                 *ret++ = '_';
                 *ret++ = (char)('a' + ((x & 0xF)));
@@ -352,6 +412,467 @@ static size_t vba_normalize(unsigned char *buffer, size_t size)
     return o;
 }
 
+#define VBA_NORMALIZE_OUTPUT_WINDOW 16384
+
+struct vba_project_output {
+    cli_ctx *ctx;
+    int fd;
+    uint64_t *temporary_reserved;
+};
+
+struct vba_stream_normalizer {
+    struct vba_project_output *output;
+    unsigned int state;
+    unsigned char tail[2];
+    size_t tail_size;
+    unsigned char buffer[VBA_NORMALIZE_OUTPUT_WINDOW];
+    size_t buffer_size;
+    uint64_t output_size;
+};
+
+struct vba_module_pipeline {
+    cli_ctx *ctx;
+    cli_codepage_utf8_stream_t *converter;
+    cl_error_t conversion_status;
+    uint64_t inflated_size;
+};
+
+#if VBA_HAVE_FILE_BACKED_DIRECTORY
+struct vba_directory_spool {
+    struct vba_project_output output;
+    uint64_t produced;
+};
+#endif
+
+struct vba_metadata_digest {
+    uint64_t hash;
+    uint64_t size;
+};
+
+struct vba_metadata_writer {
+    struct vba_project_output *output;
+    struct vba_metadata_digest digest;
+};
+
+static void vba_directory_release_consumed(unsigned char *data, size_t data_len,
+                                           size_t consumed, size_t *released);
+
+static cl_error_t vba_project_output_write(struct vba_project_output *output,
+                                           const unsigned char *data, size_t data_size)
+{
+    uint64_t write_size = (uint64_t)data_size;
+
+    if (data_size == 0)
+        return CL_SUCCESS;
+    if (write_size > UINT64_MAX - *output->temporary_reserved ||
+        cli_scan_reserve_temporary(output->ctx, write_size) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(output->ctx, "VBA project temporary output exceeds temporary storage limits");
+        return CL_ERESOURCE;
+    }
+    *output->temporary_reserved += write_size;
+
+    if (vba_checktimelimit(output->ctx, "VBA project temporary output reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+    if (cli_writen(output->fd, data, data_size) != data_size) {
+        cli_warnmsg("vba_readdir_new: Failed to write to output file\n");
+        cli_mark_scan_incomplete(output->ctx, "VBA project temporary output could not be written completely");
+        return CL_EWRITE;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_metadata_output_write(const unsigned char *data, size_t data_size, void *context)
+{
+    struct vba_metadata_writer *writer = context;
+    cl_error_t status;
+    size_t i;
+
+    if ((uint64_t)data_size > UINT64_MAX - writer->digest.size)
+        return CL_EFORMAT;
+
+    status = vba_project_output_write(writer->output, data, data_size);
+    if (status != CL_SUCCESS)
+        return status;
+
+    for (i = 0; i < data_size; i++) {
+        writer->digest.hash ^= data[i];
+        writer->digest.hash *= UINT64_C(1099511628211);
+    }
+    writer->digest.size += (uint64_t)data_size;
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_project_write_converted(struct vba_project_output *output,
+                                              const unsigned char *data, size_t data_size,
+                                              uint16_t codepage, struct vba_metadata_digest *digest,
+                                              unsigned char *directory_data, size_t directory_size,
+                                              size_t directory_offset, size_t *directory_released)
+{
+    struct vba_metadata_writer writer;
+    cli_codepage_utf8_stream_t *converter = NULL;
+    uint64_t converted_size = 0;
+    size_t offset = 0;
+    cl_error_t status;
+
+    memset(&writer, 0, sizeof(writer));
+    writer.output      = output;
+    writer.digest.hash = UINT64_C(14695981039346656037);
+    if (data_size == 0) {
+        if (digest != NULL)
+            *digest = writer.digest;
+        return CL_SUCCESS;
+    }
+
+    status = cli_codepage_utf8_stream_open(codepage, vba_metadata_output_write,
+                                           &writer, &converter);
+    while (status == CL_SUCCESS && offset < data_size) {
+        size_t take = MIN((size_t)VBA_METADATA_INPUT_WINDOW, data_size - offset);
+
+        status = cli_codepage_utf8_stream_process(converter, data + offset, take);
+        offset += take;
+        vba_directory_release_consumed(directory_data, directory_size,
+                                       directory_offset + offset, directory_released);
+    }
+    if (status == CL_SUCCESS)
+        status = cli_codepage_utf8_stream_finish(converter, &converted_size);
+    cli_codepage_utf8_stream_free(converter);
+
+    if (status == CL_SUCCESS && converted_size != writer.digest.size)
+        status = CL_EFORMAT;
+    if (status == CL_SUCCESS && digest != NULL)
+        *digest = writer.digest;
+    return status;
+}
+
+static bool vba_metadata_digest_equal(const struct vba_metadata_digest *left,
+                                      const struct vba_metadata_digest *right)
+{
+    return left->size == right->size && left->hash == right->hash;
+}
+
+#if VBA_HAVE_FILE_BACKED_DIRECTORY
+static cl_error_t vba_directory_spool_write(const unsigned char *data, size_t data_size, void *context)
+{
+    struct vba_directory_spool *spool = context;
+    uint64_t projected;
+    cl_error_t status;
+
+    if ((uint64_t)data_size > UINT64_MAX - spool->produced) {
+        cli_mark_scan_incomplete(spool->output.ctx, "VBA project directory decompressed-size accounting overflowed");
+        return CL_EFORMAT;
+    }
+    projected = spool->produced + (uint64_t)data_size;
+    status    = cli_checklimits("VBA project directory", spool->output.ctx,
+                                projected, 0, 0);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(spool->output.ctx, "VBA project directory exceeds configured scan limits");
+        return status;
+    }
+
+    status = vba_project_output_write(&spool->output, data, data_size);
+    if (status == CL_SUCCESS)
+        spool->produced = projected;
+    return status;
+}
+#endif
+
+static void vba_directory_release_consumed(unsigned char *data, size_t data_len,
+                                           size_t consumed, size_t *released)
+{
+#if VBA_HAVE_FILE_BACKED_DIRECTORY && defined(MADV_DONTNEED)
+    long system_page_size;
+    size_t page_size;
+    size_t release_end;
+
+    if (data == NULL || released == NULL || consumed <= VBA_DIRECTORY_RELEASE_WINDOW ||
+        *released >= data_len)
+        return;
+
+    system_page_size = sysconf(_SC_PAGESIZE);
+    if (system_page_size <= 0)
+        return;
+    page_size  = (size_t)system_page_size;
+    release_end = consumed - VBA_DIRECTORY_RELEASE_WINDOW;
+    release_end = (release_end / page_size) * page_size;
+    release_end = MIN(release_end, data_len);
+    if (release_end > *released) {
+        (void)madvise(data + *released, release_end - *released, MADV_DONTNEED);
+        *released = release_end;
+    }
+#else
+    UNUSEDPARAM(data);
+    UNUSEDPARAM(data_len);
+    UNUSEDPARAM(consumed);
+    UNUSEDPARAM(released);
+#endif
+}
+
+static cl_error_t vba_project_output_rollback(struct vba_project_output *output, off_t output_offset,
+                                              uint64_t reservation_before)
+{
+    uint64_t released;
+
+    if (*output->temporary_reserved < reservation_before)
+        return CL_EFORMAT;
+    released = *output->temporary_reserved - reservation_before;
+
+    if (ftruncate(output->fd, output_offset) != 0 || lseek(output->fd, output_offset, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(output->ctx, "VBA module output could not be rolled back completely");
+        return CL_EWRITE;
+    }
+
+    cli_scan_release_temporary(output->ctx, released);
+    *output->temporary_reserved = reservation_before;
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_stream_normalizer_flush(struct vba_stream_normalizer *normalizer)
+{
+    cl_error_t status;
+
+    if (normalizer->buffer_size == 0)
+        return CL_SUCCESS;
+    if ((uint64_t)normalizer->buffer_size > UINT64_MAX - normalizer->output_size)
+        return CL_EFORMAT;
+
+    status = vba_project_output_write(normalizer->output, normalizer->buffer,
+                                      normalizer->buffer_size);
+    if (status != CL_SUCCESS)
+        return status;
+
+    normalizer->output_size += (uint64_t)normalizer->buffer_size;
+    normalizer->buffer_size = 0;
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_stream_normalizer_commit(struct vba_stream_normalizer *normalizer,
+                                               unsigned char byte)
+{
+    if (normalizer->buffer_size == sizeof(normalizer->buffer)) {
+        cl_error_t status = vba_stream_normalizer_flush(normalizer);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    normalizer->buffer[normalizer->buffer_size++] = byte;
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_stream_normalizer_append(struct vba_stream_normalizer *normalizer,
+                                               unsigned char byte)
+{
+    cl_error_t status;
+
+    if (normalizer->tail_size == sizeof(normalizer->tail)) {
+        status = vba_stream_normalizer_commit(normalizer, normalizer->tail[0]);
+        if (status != CL_SUCCESS)
+            return status;
+        normalizer->tail[0] = normalizer->tail[1];
+        normalizer->tail_size--;
+    }
+    normalizer->tail[normalizer->tail_size++] = byte;
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_stream_normalizer_process(const unsigned char *data, size_t data_size, void *context)
+{
+    enum {
+        NORMAL        = 0,
+        IN_STRING     = 1,
+        UNDERSCORE    = 2,
+        UNDERSCORE_CR = 3,
+        SPACE         = 4
+    };
+    struct vba_stream_normalizer *normalizer = context;
+    size_t i;
+
+    for (i = 0; i < data_size; i++) {
+        unsigned char byte = data[i];
+        cl_error_t status  = CL_SUCCESS;
+
+        switch (byte) {
+            case '"':
+                if (normalizer->state == IN_STRING) {
+                    normalizer->state = NORMAL;
+                } else if (normalizer->state == NORMAL || normalizer->state == UNDERSCORE || normalizer->state == SPACE) {
+                    normalizer->state = IN_STRING;
+                }
+                status = vba_stream_normalizer_append(normalizer, byte);
+                break;
+            case '_':
+                if (normalizer->state == SPACE)
+                    normalizer->state = UNDERSCORE;
+                status = vba_stream_normalizer_append(normalizer, byte);
+                break;
+            case '\r':
+                if (normalizer->state == UNDERSCORE)
+                    normalizer->state = UNDERSCORE_CR;
+                status = vba_stream_normalizer_append(normalizer, byte);
+                break;
+            case '\n':
+                if (normalizer->state == UNDERSCORE) {
+                    if (normalizer->tail_size < 1)
+                        return CL_EFORMAT;
+                    normalizer->tail_size--;
+                    normalizer->state = SPACE;
+                } else if (normalizer->state == UNDERSCORE_CR) {
+                    if (normalizer->tail_size < 2)
+                        return CL_EFORMAT;
+                    normalizer->tail_size -= 2;
+                    normalizer->state = SPACE;
+                } else {
+                    status = vba_stream_normalizer_append(normalizer, byte);
+                }
+                break;
+            case '\t':
+            case ' ':
+                if (normalizer->state != SPACE)
+                    status = vba_stream_normalizer_append(normalizer, ' ');
+                if (normalizer->state == NORMAL || normalizer->state == UNDERSCORE)
+                    normalizer->state = SPACE;
+                break;
+            default:
+                if (normalizer->state == NORMAL || normalizer->state == UNDERSCORE || normalizer->state == SPACE) {
+                    if (byte >= 'A' && byte <= 'Z')
+                        byte = (unsigned char)tolower((int)byte);
+                    normalizer->state = NORMAL;
+                }
+                status = vba_stream_normalizer_append(normalizer, byte);
+                break;
+        }
+
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t vba_stream_normalizer_finish(struct vba_stream_normalizer *normalizer)
+{
+    size_t i;
+
+    for (i = 0; i < normalizer->tail_size; i++) {
+        cl_error_t status = vba_stream_normalizer_commit(normalizer, normalizer->tail[i]);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    normalizer->tail_size = 0;
+    return vba_stream_normalizer_flush(normalizer);
+}
+
+static cl_error_t vba_module_convert_write(const unsigned char *data, size_t data_size, void *context)
+{
+    struct vba_module_pipeline *pipeline = context;
+    uint64_t projected_size;
+
+    if ((uint64_t)data_size > UINT64_MAX - pipeline->inflated_size) {
+        cli_mark_scan_incomplete(pipeline->ctx, "VBA module decompressed-size accounting overflowed");
+        return CL_EFORMAT;
+    }
+    projected_size = pipeline->inflated_size + (uint64_t)data_size;
+    pipeline->conversion_status = cli_checklimits("VBA module", pipeline->ctx,
+                                                  projected_size, 0, 0);
+    if (pipeline->conversion_status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(pipeline->ctx, "VBA module decompressed subject exceeds configured scan limits");
+        return pipeline->conversion_status;
+    }
+    pipeline->conversion_status = vba_checktimelimit(
+        pipeline->ctx, "VBA module decompression reached the configured time limit");
+    if (pipeline->conversion_status != CL_SUCCESS)
+        return pipeline->conversion_status;
+
+    pipeline->conversion_status = cli_codepage_utf8_stream_process(pipeline->converter, data, data_size);
+    if (pipeline->conversion_status == CL_SUCCESS)
+        pipeline->inflated_size = projected_size;
+    return pipeline->conversion_status;
+}
+
+static cl_error_t vba_extract_module_stream(int module_fd, off_t module_offset, uint16_t codepage,
+                                            struct vba_project_output *output, uint64_t *module_output_size)
+{
+    struct vba_stream_normalizer normalizer;
+    struct vba_module_pipeline pipeline;
+    uint64_t converted_size = 0;
+    uint64_t inflated_size  = 0;
+    cl_error_t status;
+
+    memset(&normalizer, 0, sizeof(normalizer));
+    memset(&pipeline, 0, sizeof(pipeline));
+    normalizer.output            = output;
+    pipeline.ctx                 = output->ctx;
+    pipeline.conversion_status   = CL_SUCCESS;
+
+    status = cli_codepage_utf8_stream_open(codepage, vba_stream_normalizer_process,
+                                           &normalizer, &pipeline.converter);
+    if (status != CL_SUCCESS)
+        return status;
+
+    status = cli_vba_inflate_stream(module_fd, module_offset, vba_module_convert_write,
+                                    &pipeline, &inflated_size);
+    if (status == CL_SUCCESS && inflated_size != pipeline.inflated_size)
+        status = CL_EFORMAT;
+    if (status == CL_SUCCESS)
+        status = cli_codepage_utf8_stream_finish(pipeline.converter, &converted_size);
+    if (status == CL_SUCCESS)
+        status = vba_stream_normalizer_finish(&normalizer);
+
+    cli_codepage_utf8_stream_free(pipeline.converter);
+
+    if (status == CL_SUCCESS && module_output_size != NULL)
+        *module_output_size = normalizer.output_size;
+    return status;
+}
+
+static cl_error_t vba_invoke_module_callback(cli_ctx *ctx, int output_fd,
+                                             off_t output_offset, uint64_t output_size)
+{
+    unsigned char *module = NULL;
+    off_t saved_offset;
+    cl_error_t read_status;
+    cl_error_t status = CL_SUCCESS;
+
+    if (ctx->engine->cb_vba == NULL)
+        return CL_SUCCESS;
+    if (output_size == 0)
+        return CL_SUCCESS;
+    if (output_size > CLI_MAX_ALLOCATION || output_size > SIZE_MAX) {
+        cli_mark_scan_incomplete(ctx, "VBA callback ABI cannot receive a module above the contiguous allocation boundary");
+        return CL_EMAXSIZE;
+    }
+
+    module = cli_max_malloc((size_t)output_size);
+    if (module == NULL) {
+        cli_mark_scan_incomplete(ctx, "VBA callback module buffer could not be allocated");
+        return CL_EMEM;
+    }
+
+    saved_offset = lseek(output_fd, 0, SEEK_CUR);
+    if (saved_offset == (off_t)-1 || lseek(output_fd, output_offset, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(ctx, "VBA callback module output could not be positioned safely");
+        status = CL_ESEEK;
+        goto done;
+    }
+
+    read_status = vba_readn_full(output_fd, module, (size_t)output_size);
+    if (lseek(output_fd, saved_offset, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(ctx, "VBA callback read could not restore the project output position");
+        status = CL_ESEEK;
+        goto done;
+    }
+    if (read_status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "VBA callback module could not be read from bounded output");
+        status = read_status;
+        goto done;
+    }
+
+    ctx->engine->cb_vba(module, (size_t)output_size, ctx->cb_ctx);
+
+done:
+    free(module);
+    return status;
+}
+
 /**
  * Read a VBA project in an OLE directory.
  * Contrary to cli_vba_readdir, this function uses the dir file to locate VBA modules.
@@ -363,17 +884,24 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
     cl_error_t deferred_failure = CL_SUCCESS;
     char fullname[1024];
     int fd              = -1;
+    int datafd          = -1;
     unsigned char *data = NULL;
+    char *datafile      = NULL;
+    bool data_is_mapped = false;
     size_t data_len;
     size_t data_offset;
+    size_t data_released = 0;
     const char *stream_name = NULL;
     uint16_t codepage       = CODEPAGE_ISO8859_1;
     unsigned i;
-    char *mbcs_name = NULL, *utf16_name = NULL;
-    size_t mbcs_name_size = 0, utf16_name_size = 0;
     unsigned char *module_data = NULL, *module_data_utf8 = NULL;
     size_t module_data_size = 0, module_data_utf8_size = 0;
     uint64_t temporary_reserved = 0;
+    uint64_t directory_reserved = 0;
+    struct vba_project_output project_output;
+
+    if (ctx == NULL || ctx->engine == NULL)
+        return CL_ENULLARG;
 
     if (dir == NULL || hash == NULL || tempfd == NULL || has_macros == NULL || tempfile == NULL || temporary_reserved_out == NULL) {
         return CL_EARG;
@@ -392,38 +920,100 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
         goto done;
     }
 
+#if VBA_HAVE_FILE_BACKED_DIRECTORY
+    {
+        struct vba_directory_spool directory_spool;
+        struct stat data_stat;
+        uint64_t data_len_u64 = 0;
+        void *mapping;
+
+        ret = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "vba_directory", &datafile, &datafd);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "VBA project directory backing file could not be created");
+            goto done;
+        }
+
+        memset(&directory_spool, 0, sizeof(directory_spool));
+        directory_spool.output.ctx                = ctx;
+        directory_spool.output.fd                 = datafd;
+        directory_spool.output.temporary_reserved = &directory_reserved;
+        ret = cli_vba_inflate_stream(fd, 0, vba_directory_spool_write,
+                                     &directory_spool, &data_len_u64);
+        if (ret != CL_SUCCESS || data_len_u64 != directory_spool.produced) {
+            cli_mark_scan_incomplete(ctx, "VBA project directory could not be decompressed completely");
+            if (ret == CL_SUCCESS)
+                ret = CL_EFORMAT;
+            goto done;
+        }
+        if (data_len_u64 == 0 || data_len_u64 > SIZE_MAX) {
+            cli_mark_scan_incomplete(ctx, "VBA project directory has an unsupported decompressed size");
+            ret = CL_EMAXSIZE;
+            goto done;
+        }
+        if (FSTAT(datafd, &data_stat) != 0 || data_stat.st_size < 0 ||
+            !S_ISREG(data_stat.st_mode) ||
+            (uint64_t)data_stat.st_size != data_len_u64) {
+            cli_mark_scan_incomplete(ctx, "VBA project directory backing size could not be verified");
+            ret = CL_EWRITE;
+            goto done;
+        }
+
+        data_len = (size_t)data_len_u64;
+        mapping  = mmap(NULL, data_len, PROT_READ, MAP_PRIVATE, datafd, 0);
+        if (mapping == MAP_FAILED) {
+            cli_mark_scan_incomplete(ctx, "VBA project directory backing could not be mapped");
+            ret = CL_EMEM;
+            goto done;
+        }
+        data           = mapping;
+        data_is_mapped = true;
+#ifdef MADV_SEQUENTIAL
+        (void)madvise(mapping, data_len, MADV_SEQUENTIAL);
+#endif
+
+        if (close(datafd) != 0) {
+            datafd = -1;
+            vba_note_cleanup_failure(ctx, &deferred_failure, CL_EREAD,
+                                     "VBA project directory backing could not be closed");
+        }
+        datafd = -1;
+        if (!ctx->engine->keeptmp && cli_unlink(datafile) != 0) {
+            vba_note_cleanup_failure(ctx, &deferred_failure, CL_EUNLINK,
+                                     "VBA project directory backing could not be removed");
+        } else if (!ctx->engine->keeptmp) {
+            free(datafile);
+            datafile = NULL;
+        }
+    }
+#else
     if ((data = cli_vba_inflate(fd, 0, &data_len)) == NULL) {
         cli_dbgmsg("vba_readdir_new: Failed to decompress 'dir'\n");
         cli_mark_scan_incomplete(ctx, "VBA project directory could not be decompressed completely");
         ret = CL_EPARSE;
         goto done;
     }
+#endif
 
     *has_macros = *has_macros + 1;
 
     if ((ret = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "vba_project", tempfile, tempfd)) != CL_SUCCESS) {
         cli_warnmsg("vba_readdir_new: VBA project cannot be dumped to file\n");
+        cli_mark_scan_incomplete(ctx, "VBA project temporary output could not be created");
         goto done;
     }
 
+    project_output.ctx                = ctx;
+    project_output.fd                 = *tempfd;
+    project_output.temporary_reserved = &temporary_reserved;
+
     cli_dbgmsg("Dumping VBA project from dir %s to file %s\n", fullname, *tempfile);
 
-#define CLI_WRITEN(msg, size)                                                 \
-    do {                                                                      \
-        uint64_t write_size = (uint64_t)(size);                               \
-        if (write_size > UINT64_MAX - temporary_reserved ||                  \
-            cli_scan_reserve_temporary(ctx, write_size) != CL_SUCCESS) {     \
-            cli_mark_scan_incomplete(ctx, "VBA project temporary output exceeds temporary storage limits"); \
-            ret = CL_ERESOURCE;                                               \
-            goto done;                                                        \
-        }                                                                     \
-        temporary_reserved += write_size;                                     \
-        if (cli_writen(*tempfd, msg, size) != size) {                         \
-            cli_warnmsg("vba_readdir_new: Failed to write to output file\n"); \
-            cli_mark_scan_incomplete(ctx, "VBA project temporary output could not be written completely"); \
-            ret = CL_EWRITE;                                                  \
-            goto done;                                                        \
-        }                                                                     \
+#define CLI_WRITEN(msg, size)                                                       \
+    do {                                                                            \
+        ret = vba_project_output_write(&project_output,                             \
+                                       (const unsigned char *)(msg), (size_t)(size)); \
+        if (ret != CL_SUCCESS)                                                      \
+            goto done;                                                              \
     } while (0)
 
 #define CLI_WRITENHEX(msg, size)                                                           \
@@ -440,36 +1030,16 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
         }                                                                                  \
     } while (0)
 
-#define CLI_WRITEN_MBCS(msg, size)                                                                                   \
-    do {                                                                                                             \
-        char *utf8 = NULL;                                                                                           \
-        size_t utf8_size;                                                                                            \
-        if (size > 0) {                                                                                              \
-            if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, codepage, &utf8, &utf8_size)) { \
-                CLI_WRITEN(utf8, utf8_size);                                                                         \
-                free(utf8);                                                                                          \
-                utf8 = NULL;                                                                                         \
-            } else {                                                                                                 \
-                cli_dbgmsg("cli_vba_readdir_new: failed to convert codepage %" PRIu16 " to UTF-8\n", codepage);      \
-                CLI_WRITEN("<error decoding string>", 23);                                                           \
-            }                                                                                                        \
-        }                                                                                                            \
-    } while (0)
-
-#define CLI_WRITEN_UTF16LE(msg, size)                                                                                         \
-    do {                                                                                                                      \
-        char *utf8 = NULL;                                                                                                    \
-        size_t utf8_size;                                                                                                     \
-        if (size > 0) {                                                                                                       \
-            if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, CODEPAGE_UTF16_LE, &utf8, &utf8_size)) { \
-                CLI_WRITEN(utf8, utf8_size);                                                                                  \
-                free(utf8);                                                                                                   \
-                utf8 = NULL;                                                                                                  \
-            } else {                                                                                                          \
-                cli_dbgmsg("cli_vba_readdir_new: failed to convert UTF16LE to UTF-8\n");                                      \
-                CLI_WRITEN("<error decoding string>", 23);                                                                    \
-            }                                                                                                                 \
-        }                                                                                                                     \
+#define CLI_WRITEN_CODEPAGE(msg, size, selected_codepage, digest)                                  \
+    do {                                                                                            \
+        ret = vba_project_write_converted(&project_output, (const unsigned char *)(msg),            \
+                                          (size_t)(size), (selected_codepage), (digest),            \
+                                          data_is_mapped ? data : NULL, data_len, data_offset,      \
+                                          &data_released);                                          \
+        if (ret != CL_SUCCESS) {                                                                    \
+            cli_mark_scan_incomplete(ctx, "VBA project metadata could not be converted completely"); \
+            goto done;                                                                              \
+        }                                                                                            \
     } while (0)
 
     CLI_WRITEN("REM VBA project extracted from Microsoft Office document\n\n", 58);
@@ -480,7 +1050,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
         if (sizeof(uint16_t) > data_len - data_offset) {
             cli_warnmsg("vba_readdir_new: Failed to read record type from dir\n");
-            ret = CL_EREAD;
+            ret = vba_directory_parse_error(ctx);
             goto done;
         }
         memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -489,7 +1059,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
         if (sizeof(uint32_t) > data_len - data_offset) {
             cli_warnmsg("vba_readdir_new: Failed to read record size from dir\n");
-            ret = CL_EREAD;
+            ret = vba_directory_parse_error(ctx);
             goto done;
         }
         memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -498,7 +1068,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
         if (size > data_len - data_offset) {
             cli_warnmsg("vba_readdir_new: Record stretches past the end of the file\n");
-            ret = CL_EREAD;
+            ret = vba_directory_parse_error(ctx);
             goto done;
         }
 
@@ -507,7 +1077,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0001: {
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTSYSKIND record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -544,7 +1114,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0002: {
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTLCID record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -562,7 +1132,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0014: {
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTLCIDINVOKE record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -580,7 +1150,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0003: {
                 if (size != sizeof(uint16_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTCODEPAGE record size (%" PRIu32 " != 2)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -598,26 +1168,20 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0004: {
                 if (size < 1 || size > 128) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTNAME record size (1 <= %" PRIu32 " <= 128)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 CLI_WRITEN("REM PROJECTNAME: ", 17);
-                CLI_WRITEN_MBCS(&data[data_offset], size);
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, NULL);
                 data_offset += size;
                 CLI_WRITEN("\n", 1);
                 break;
             }
             // MS-OVBA 2.3.4.2.1.6 PROJECTDOCSTRING
             case 0x0005: {
-                if (size > 2000) {
-                    cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTDOCSTRING record size (%" PRIu32 " <= 2000)\n", size);
-                    ret = CL_EREAD;
-                    goto done;
-                }
-
                 CLI_WRITEN("REM PROJECTDOCSTRING: ", 22);
-                CLI_WRITEN_MBCS(&data[data_offset], size);
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, NULL);
                 data_offset += size;
                 CLI_WRITEN("\n", 1);
                 break;
@@ -626,11 +1190,11 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0040: {
                 if (size % 2 != 0) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTDOCSTRINGUNICODE record size (%" PRIu32 " but should be even)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 CLI_WRITEN("REM PROJECTDOCSTRINGUNICODE: ", 29);
-                CLI_WRITEN_UTF16LE(&data[data_offset], size);
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, CODEPAGE_UTF16_LE, NULL);
                 data_offset += size;
                 CLI_WRITEN("\n", 1);
                 break;
@@ -639,18 +1203,18 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0006: {
                 if (size > 260) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTHELPFILEPATH record size (%" PRIu32 " <= 260)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 const size_t projecthelpfilepath_offset = data_offset;
                 CLI_WRITEN("REM PROJECTHELPFILEPATH: ", 25);
-                CLI_WRITEN_MBCS(&data[data_offset], size);
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, NULL);
                 data_offset += size;
                 CLI_WRITEN("\n", 1);
 
                 if (sizeof(uint16_t) > data_len - data_offset) {
                     cli_warnmsg("vba_readdir_new: Failed to read record type from dir\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -664,7 +1228,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (sizeof(uint32_t) > data_len - data_offset) {
                     cli_warnmsg("vba_readdir_new: Failed to read record size of PROJECTHELPFILEPATH2 record from dir\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 uint32_t size2;
@@ -674,13 +1238,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (size2 > data_len - data_offset) {
                     cli_warnmsg("vba_readdir_new: PROJECTHELPFILEPATH2 record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 if (size2 > 260) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTHELPFILEPATH2 record size (%" PRIu32 " <= 260)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -693,7 +1257,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 }
 
                 CLI_WRITEN("REM PROJECTHELPFILEPATH2: ", 26);
-                CLI_WRITEN_UTF16LE(&data[data_offset], size2);
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size2, CODEPAGE_UTF16_LE, NULL);
                 data_offset += size2;
                 CLI_WRITEN("\n", 1);
                 break;
@@ -702,7 +1266,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0007: {
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTHELPCONTEXT record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -720,7 +1284,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0008: {
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTLIBFLAGS record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -739,7 +1303,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 // The PROJECTVERSION record size is expected to be 4, even though the record size is 6.
                 if (size != 4) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTVERSION record size (%" PRIu32 " != 4)\n", size);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val32, &data[data_offset], sizeof(uint32_t));
@@ -748,7 +1312,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (sizeof(uint16_t) > data_len - data_offset) {
                     cli_warnmsg("vba_readdir_new: PROJECTVERSION record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -766,7 +1330,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x000f: {
                 if (size != sizeof(uint16_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTMODULES record size\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -784,7 +1348,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             case 0x0013: {
                 if (size != sizeof(uint16_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected PROJECTCOOKIE record size\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
@@ -800,31 +1364,26 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
             }
             // MS-OVBA 2.3.4.2.3.2 MODULE record
             case 0x0019: {
+                struct vba_metadata_digest mbcs_digest;
+                struct vba_metadata_digest utf16_digest;
 
                 // MS-OVBA 2.3.4.2.3.2.1 MODULENAME
                 CLI_WRITEN("\n\nREM MODULENAME: ", 18);
-                if (size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, codepage, &mbcs_name, &mbcs_name_size)) {
-                        CLI_WRITEN(mbcs_name, mbcs_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert codepage %" PRIu16 " to UTF-8\n", codepage);
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, &mbcs_digest);
                 data_offset += size;
 
                 // MS-OVBA 2.3.4.2.3.2.2 MODULENAMEUNICODE
                 cli_dbgmsg("Reading MODULENAMEUNICODE record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULENAMEUNICODE record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x0047) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULENAMEUNICODE (0x47) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -835,47 +1394,34 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULENAMEUNICODE stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
+                    goto done;
+                }
+                if (size % 2 != 0) {
+                    cli_mark_scan_incomplete(ctx, "VBA Unicode module name has an odd byte length");
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
-                if (size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, CODEPAGE_UTF16_LE, &utf16_name, &utf16_name_size)) {
-                        CLI_WRITEN(utf16_name, utf16_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert UTF16LE to UTF-8\n");
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, CODEPAGE_UTF16_LE, &utf16_digest);
                 data_offset += size;
 
-                if (mbcs_name && utf16_name &&
-                    (mbcs_name_size != utf16_name_size ||
-                     memcmp(mbcs_name, utf16_name, mbcs_name_size) != 0)) {
+                if (!vba_metadata_digest_equal(&mbcs_digest, &utf16_digest)) {
                     CLI_WRITEN("\nREM WARNING: MODULENAME and MODULENAMEUNICODE differ", 53);
-                }
-
-                if (mbcs_name) {
-                    free(mbcs_name);
-                    mbcs_name = NULL;
-                }
-                if (utf16_name) {
-                    free(utf16_name);
-                    utf16_name = NULL;
                 }
 
                 // MS-OVBA 2.3.4.2.3.2.3 MODULESTREAMNAME
                 cli_dbgmsg("Reading MODULESTREAMNAME record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULESTREAMNAME record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x001a) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULESTREAMNAME (0x1a) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -886,31 +1432,23 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULESTREAMNAME stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
-
-                if (size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, codepage, &mbcs_name, &mbcs_name_size)) {
-                        CLI_WRITEN(mbcs_name, mbcs_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert codepage %" PRIu16 " to UTF-8\n", codepage);
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, &mbcs_digest);
                 data_offset += size;
 
                 cli_dbgmsg("Reading MODULESTREAMNAMEUNICODE record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULESTREAMNAMEUNICODE record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x0032) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULESTREAMNAMEUNICODE (0x32) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -921,48 +1459,41 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (module_stream_name_size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULESTREAMNAMEUNICODE stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
+                    goto done;
+                }
+                if (module_stream_name_size == 0) {
+                    cli_mark_scan_incomplete(ctx, "VBA Unicode module stream name is empty");
+                    ret = CL_EFORMAT;
+                    goto done;
+                }
+                if (module_stream_name_size > VBA_OLE_STREAM_NAME_LIMIT || module_stream_name_size % 2 != 0) {
+                    cli_mark_scan_incomplete(ctx, "VBA Unicode module stream name exceeds the bounded OLE metadata limit");
+                    ret = CL_EFORMAT;
                     goto done;
                 }
 
                 const unsigned char *module_stream_name = &data[data_offset];
-                if (module_stream_name_size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], module_stream_name_size, CODEPAGE_UTF16_LE, &utf16_name, &utf16_name_size)) {
-                        CLI_WRITEN(utf16_name, utf16_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert UTF16LE to UTF-8\n");
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], module_stream_name_size,
+                                     CODEPAGE_UTF16_LE, &utf16_digest);
                 data_offset += module_stream_name_size;
 
-                if (mbcs_name && utf16_name &&
-                    (mbcs_name_size != utf16_name_size ||
-                     memcmp(mbcs_name, utf16_name, mbcs_name_size) != 0)) {
+                if (!vba_metadata_digest_equal(&mbcs_digest, &utf16_digest)) {
                     CLI_WRITEN("\nREM WARNING: MODULESTREAMNAME and MODULESTREAMNAMEUNICODE differ", 65);
-                }
-
-                if (mbcs_name) {
-                    free(mbcs_name);
-                    mbcs_name = NULL;
-                }
-                if (utf16_name) {
-                    free(utf16_name);
-                    utf16_name = NULL;
                 }
 
                 // MS-OVBA 2.3.4.2.3.2.4 MODULEDOCSTRING
                 cli_dbgmsg("Reading MODULEDOCSTRING record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEDOCSTRING record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x001c) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEDOCSTRING (0x1c) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -973,31 +1504,23 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEDOCSTRING stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
-
-                if (size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, codepage, &mbcs_name, &mbcs_name_size)) {
-                        CLI_WRITEN(mbcs_name, mbcs_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert codepage %" PRIu16 " to UTF-8\n", codepage);
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, codepage, &mbcs_digest);
                 data_offset += size;
 
                 cli_dbgmsg("Reading MODULEDOCSTRINGUNICODE record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEDOCSTRINGUNICODE record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x0048) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEDOCSTRINGUNICODE (0x32) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -1008,47 +1531,34 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEDOCSTRINGUNICODE stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
+                    goto done;
+                }
+                if (size % 2 != 0) {
+                    cli_mark_scan_incomplete(ctx, "VBA Unicode module docstring has an odd byte length");
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
-                if (size > 0) {
-                    if (CL_SUCCESS == cli_codepage_to_utf8((char *)&data[data_offset], size, CODEPAGE_UTF16_LE, &utf16_name, &utf16_name_size)) {
-                        CLI_WRITEN(utf16_name, utf16_name_size);
-                    } else {
-                        cli_dbgmsg("cli_vba_readdir_new: failed to convert UTF16LE to UTF-8\n");
-                        CLI_WRITEN("<error decoding string>", 23);
-                    }
-                }
+                CLI_WRITEN_CODEPAGE(&data[data_offset], size, CODEPAGE_UTF16_LE, &utf16_digest);
                 data_offset += size;
 
-                if (mbcs_name && utf16_name &&
-                    (mbcs_name_size != utf16_name_size ||
-                     memcmp(mbcs_name, utf16_name, mbcs_name_size) != 0)) {
+                if (!vba_metadata_digest_equal(&mbcs_digest, &utf16_digest)) {
                     CLI_WRITEN("\nREM WARNING: MODULEDOCSTRING and MODULEDOCSTRINGUNICODE differ", 63);
-                }
-
-                if (mbcs_name) {
-                    free(mbcs_name);
-                    mbcs_name = NULL;
-                }
-                if (utf16_name) {
-                    free(utf16_name);
-                    utf16_name = NULL;
                 }
 
                 // MS-OVBA 2.3.4.2.3.2.5 MODULEOFFSET
                 cli_dbgmsg("Reading MODULEOFFSET record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEOFFSET record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x0031) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEOFFSET (0x31) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -1057,13 +1567,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += sizeof(uint32_t);
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEOFFSET record size");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEOFFSET stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1080,14 +1590,14 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 cli_dbgmsg("Reading MODULEHELPCONTEXT record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEHELPCONTEXT record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x001e) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEHELPCONTEXT (0x1e) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1097,13 +1607,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += sizeof(uint32_t);
                 if (size != sizeof(uint32_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULEHELPCONTEXT record size");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEHELPCONTEXT stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1119,14 +1629,14 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 cli_dbgmsg("Reading MODULECOOKIE record\n");
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULECOOKIE record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 memcpy(&val16, &data[data_offset], sizeof(uint16_t));
                 if ((id = le16_to_host(val16)) != 0x002c) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULECOOKIE (0x2c) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -1135,13 +1645,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += sizeof(uint32_t);
                 if (size != sizeof(uint16_t)) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULECOOKIE record size");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 if (size > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULECOOKIE record's cookie stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1156,7 +1666,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 // MS-OVBA 2.3.4.2.3.2.8 MODULETYPE
                 if (sizeof(uint16_t) + sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULETYPE record stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1164,7 +1674,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 id = le16_to_host(val16);
                 if (id != 0x0021 && id != 0x0022) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULETYPE (0x21/0x22) record, but got 0x%04x\n", id);
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 data_offset += sizeof(uint16_t);
@@ -1173,7 +1683,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += sizeof(uint32_t);
                 if (size != 0) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULETYPE record size");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
                 if (id == 0x21) {
@@ -1185,7 +1695,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 // MS-OVBA 2.3.4.2.3.2.9 MODULEREADONLY
                 if (sizeof(uint16_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULEREADONLY record id field stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1196,7 +1706,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 if (id == 0x0025) {
                     if (sizeof(uint32_t) > data_len - data_offset) {
                         cli_dbgmsg("vba_readdir_new: MODULEREADONLY record size field stretches past the end of the file\n");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
 
@@ -1205,14 +1715,14 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                     data_offset += sizeof(uint32_t);
                     if (size != 0) {
                         cli_dbgmsg("cli_vba_readdir_new: Expected MODULEREADONLY record size");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
                     CLI_WRITEN("\nREM MODULEREADONLY", 19);
 
                     if (sizeof(uint16_t) > data_len - data_offset) {
                         cli_dbgmsg("vba_readdir_new: record id field after MODULEREADONLY stretches past the end of the file\n");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
 
@@ -1225,7 +1735,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 if (id == 0x0028) {
                     if (sizeof(uint32_t) > data_len - data_offset) {
                         cli_dbgmsg("vba_readdir_new: MODULEPRIVATE record size field stretches past the end of the file\n");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
 
@@ -1234,14 +1744,14 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                     data_offset += sizeof(uint32_t);
                     if (size != 0) {
                         cli_dbgmsg("cli_vba_readdir_new: Expected MODULEPRIVATE record size");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
                     CLI_WRITEN("\nREM MODULEPRIVATE", 18);
 
                     if (sizeof(uint16_t) > data_len - data_offset) {
                         cli_dbgmsg("vba_readdir_new: record id field after MODULEPRIVATE stretches past the end of the file\n");
-                        ret = CL_EREAD;
+                        ret = vba_directory_parse_error(ctx);
                         goto done;
                     }
 
@@ -1253,13 +1763,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 // Terminator
                 if (id != 0x002b) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULETERMINATOR ....");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
                 if (sizeof(uint32_t) > data_len - data_offset) {
                     cli_dbgmsg("vba_readdir_new: MODULETERMINATOR record size field stretches past the end of the file\n");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1268,7 +1778,7 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += sizeof(uint32_t);
                 if (size != 0) {
                     cli_dbgmsg("cli_vba_readdir_new: Expected MODULETERMINATOR record size");
-                    ret = CL_EREAD;
+                    ret = vba_directory_parse_error(ctx);
                     goto done;
                 }
 
@@ -1299,40 +1809,102 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                         continue;
                     }
 
+                    off_t module_output_offset = lseek(*tempfd, 0, SEEK_CUR);
+                    uint64_t reservation_before = temporary_reserved;
+                    uint64_t module_output_size  = 0;
+                    cl_error_t module_status;
+
+                    if (module_output_offset == (off_t)-1) {
+                        cli_mark_scan_incomplete(ctx, "VBA module output position could not be recorded");
+                        ret = CL_ESEEK;
+                        if (close(module_fd) != 0)
+                            vba_note_cleanup_failure(ctx, &ret, CL_EREAD,
+                                                     "VBA module temporary input could not be closed");
+                        goto done;
+                    }
+
+                    module_status = vba_extract_module_stream(module_fd, module_offset, codepage,
+                                                              &project_output, &module_output_size);
+                    if (module_status != CL_BREAK) {
+                        if (module_status != CL_SUCCESS) {
+                            cl_error_t rollback_status = vba_project_output_rollback(
+                                &project_output, module_output_offset, reservation_before);
+
+                            cli_dbgmsg("cli_vba_readdir_new: Bounded module extraction failed: %s\n",
+                                       cl_strerror(module_status));
+                            cli_mark_scan_incomplete(ctx, "VBA module could not be decompressed, decoded, and normalized completely");
+                            if (deferred_failure == CL_SUCCESS)
+                                deferred_failure = module_status;
+                            if (close(module_fd) != 0)
+                                vba_note_cleanup_failure(ctx, &module_status, CL_EREAD,
+                                                         "VBA module temporary input could not be closed");
+                            deferred_failure = cli_merge_cleanup_status(deferred_failure, module_status);
+                            module_stream_found = 1;
+
+                            if (rollback_status != CL_SUCCESS) {
+                                ret = rollback_status;
+                                goto done;
+                            }
+                            CLI_WRITEN("\n<Error decoding module data>\n", 30);
+                            break;
+                        }
+
+                        if (close(module_fd) != 0) {
+                            vba_note_cleanup_failure(ctx, &module_status, CL_EREAD,
+                                                     "VBA module temporary input could not be closed");
+                        }
+                        deferred_failure = cli_merge_cleanup_status(deferred_failure, module_status);
+
+                        module_stream_found = 1;
+                        module_status       = vba_invoke_module_callback(ctx, *tempfd,
+                                                                         module_output_offset,
+                                                                         module_output_size);
+                        if (module_status == CL_ESEEK) {
+                            ret = module_status;
+                            goto done;
+                        }
+                        deferred_failure = cli_merge_cleanup_status(deferred_failure, module_status);
+                        /* Callback delivery is auxiliary. Allocation, read,
+                         * and contiguous-ABI failures are already recorded as
+                         * incomplete, but must not suppress bounded scanning
+                         * of the project spool. Preserve the failure for the
+                         * direct project-directory caller after that scan. */
+                        break;
+                    }
+
+                    /* Platforms without a bounded converter retain the legacy
+                     * contiguous path for ABI compatibility. */
                     module_data = cli_vba_inflate(module_fd, module_offset, &module_data_size);
                     if (!module_data) {
                         cli_dbgmsg("cli_vba_readdir_new: Failed to extract module data\n");
-                        cli_mark_scan_incomplete(ctx, "VBA module could not be decompressed completely");
+                        cli_mark_scan_incomplete(ctx, "VBA module requires an unavailable bounded codepage converter or exceeded the fallback allocation boundary");
                         if (deferred_failure == CL_SUCCESS)
                             deferred_failure = CL_EPARSE;
                         if (close(module_fd) != 0)
-                            cli_mark_scan_incomplete(ctx, "VBA module temporary input could not be closed");
+                            vba_note_cleanup_failure(ctx, &deferred_failure, CL_EREAD,
+                                                     "VBA module temporary input could not be closed");
                         continue;
                     }
 
                     if (close(module_fd) != 0) {
-                        cli_mark_scan_incomplete(ctx, "VBA module temporary input could not be closed");
-                        if (deferred_failure == CL_SUCCESS)
-                            deferred_failure = CL_EREAD;
+                        vba_note_cleanup_failure(ctx, &deferred_failure, CL_EREAD,
+                                                 "VBA module temporary input could not be closed");
                     }
+                    module_stream_found = 1;
 
                     if (CL_SUCCESS == cli_codepage_to_utf8((char *)module_data, module_data_size, codepage, (char **)&module_data_utf8, &module_data_utf8_size)) {
                         module_data_utf8_size = vba_normalize(module_data_utf8, module_data_utf8_size);
 
                         CLI_WRITEN(module_data_utf8, module_data_utf8_size);
 
-                        if (NULL != ctx->engine->cb_vba) {
+                        if (NULL != ctx->engine->cb_vba)
                             ctx->engine->cb_vba(module_data_utf8, module_data_utf8_size, ctx->cb_ctx);
-                        }
 
-                        module_stream_found = 1;
                         free(module_data_utf8);
                         module_data_utf8 = NULL;
                     } else {
-                        /*If normalization didn't work, fall back to the pre-normalized data.*/
-                        if (NULL != ctx->engine->cb_vba) {
+                        if (NULL != ctx->engine->cb_vba)
                             ctx->engine->cb_vba(module_data, module_data_size, ctx->cb_ctx);
-                        }
 
                         CLI_WRITEN("\n<Error decoding module data>\n", 30);
                         cli_dbgmsg("cli_vba_readdir_new: Failed to decode VBA module content from codepage %" PRIu16 " to UTF8\n", codepage);
@@ -1362,12 +1934,13 @@ cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, co
                 data_offset += size;
             }
         }
+        if (data_is_mapped)
+            vba_directory_release_consumed(data, data_len, data_offset, &data_released);
     }
 
 #undef CLI_WRITEN
 #undef CLI_WRITENHEX
-#undef CLI_WRITEN_MBCS
-#undef CLI_WRITEN_UTF16LE
+#undef CLI_WRITEN_CODEPAGE
 
 done:
     if (ret == CL_SUCCESS && deferred_failure != CL_SUCCESS)
@@ -1375,28 +1948,45 @@ done:
 
     if (fd >= 0) {
         if (close(fd) != 0) {
-            cli_mark_scan_incomplete(ctx, "VBA project directory input could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_CLEAN || ret == CL_BREAK)
-                ret = CL_EREAD;
+            vba_note_cleanup_failure(ctx, &ret, CL_EREAD,
+                                     "VBA project directory input could not be closed");
         }
     }
-    if (data) {
+    if (data_is_mapped && data != NULL) {
+#if VBA_HAVE_FILE_BACKED_DIRECTORY
+        if (munmap(data, data_len) != 0) {
+            vba_note_cleanup_failure(ctx, &ret, CL_ERESOURCE,
+                                     "VBA project directory backing could not be unmapped");
+        }
+#endif
+        data = NULL;
+    } else if (data) {
         free((void *)data);
+        data = NULL;
     }
+    if (datafd >= 0) {
+        if (close(datafd) != 0)
+            vba_note_cleanup_failure(ctx, &ret, CL_EREAD,
+                                     "VBA project directory backing could not be closed");
+        datafd = -1;
+    }
+    if (datafile != NULL) {
+        if (!ctx->engine->keeptmp && cli_unlink(datafile) != 0)
+            vba_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                     "VBA project directory backing could not be removed");
+        free(datafile);
+        datafile = NULL;
+    }
+    if (directory_reserved != 0)
+        cli_scan_release_temporary(ctx, directory_reserved);
     if (stream_name) {
         free((void *)stream_name);
     }
     if (ret != CL_SUCCESS && *tempfd >= 0) {
-        close(*tempfd);
+        if (close(*tempfd) != 0)
+            vba_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                     "VBA project temporary output could not be closed");
         *tempfd = -1;
-    }
-    if (utf16_name) {
-        free(utf16_name);
-        utf16_name = NULL;
-    }
-    if (mbcs_name) {
-        free(mbcs_name);
-        mbcs_name = NULL;
     }
     if (module_data) {
         free(module_data);
@@ -1605,26 +2195,44 @@ cli_vba_readdir(const char *dir, struct uniq *U, uint32_t which)
         vba_project->name[i] = hash;
         if (!read_uint16(fd, &length, big_endian))
             break;
-        lseek(fd, length, SEEK_CUR);
+        if (lseek(fd, length, SEEK_CUR) == (off_t)-1) {
+            cli_dbgmsg("vba_readdir: failed to skip project description\n");
+            break;
+        }
 
         if (!read_uint16(fd, &ffff, big_endian))
             break;
         if (ffff == 0xFFFF) {
-            lseek(fd, 2, SEEK_CUR);
+            if (lseek(fd, 2, SEEK_CUR) == (off_t)-1) {
+                cli_dbgmsg("vba_readdir: failed to skip project metadata\n");
+                break;
+            }
             if (!read_uint16(fd, &ffff, big_endian))
                 break;
-            lseek(fd, ffff + 8, SEEK_CUR);
+            if (lseek(fd, ffff + 8, SEEK_CUR) == (off_t)-1) {
+                cli_dbgmsg("vba_readdir: failed to skip extended project metadata\n");
+                break;
+            }
         } else
-            lseek(fd, ffff + 10, SEEK_CUR);
+            if (lseek(fd, ffff + 10, SEEK_CUR) == (off_t)-1) {
+                cli_dbgmsg("vba_readdir: failed to skip project metadata\n");
+                break;
+            }
 
         if (!read_uint16(fd, &byte_count, big_endian))
             break;
-        lseek(fd, (8 * byte_count) + 5, SEEK_CUR);
+        if (lseek(fd, (8 * byte_count) + 5, SEEK_CUR) == (off_t)-1) {
+            cli_dbgmsg("vba_readdir: failed to skip module metadata\n");
+            break;
+        }
         if (!read_uint32(fd, &offset, big_endian))
             break;
         cli_dbgmsg("vba_readdir: offset: %" PRIu32 "\n", offset);
         vba_project->offset[i] = offset;
-        lseek(fd, 2, SEEK_CUR);
+        if (lseek(fd, 2, SEEK_CUR) == (off_t)-1) {
+            cli_dbgmsg("vba_readdir: failed to skip module terminator\n");
+            break;
+        }
     }
 
     if (buf)
@@ -1644,49 +2252,68 @@ cli_vba_readdir(const char *dir, struct uniq *U, uint32_t which)
     return vba_project;
 }
 
-unsigned char *
-cli_vba_inflate(int fd, off_t offset, size_t *size)
+static cl_error_t vba_inflate_emit(cli_vba_inflate_write_cb write_cb, void *write_context,
+                                   const unsigned char *data, size_t data_size, uint64_t *output_size)
 {
-    unsigned int pos, shift, mask, distance, clean;
+    cl_error_t status;
+
+    if (data_size == 0)
+        return CL_SUCCESS;
+    if ((uint64_t)data_size > UINT64_MAX - *output_size)
+        return CL_EFORMAT;
+
+    status = write_cb(data, data_size, write_context);
+    if (status != CL_SUCCESS)
+        return status;
+    *output_size += (uint64_t)data_size;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_vba_inflate_stream(int fd, off_t offset, cli_vba_inflate_write_cb write_cb,
+                                  void *write_context, uint64_t *output_size)
+{
+    uint64_t pos;
+    unsigned int shift, mask, distance, clean;
+    uint64_t produced = 0;
+    size_t read_result;
     uint8_t flag;
     uint16_t token;
-    blob *b;
     unsigned char buffer[VBA_COMPRESSION_WINDOW];
+    cl_error_t status;
 
-    if (fd < 0)
-        return NULL;
-
-    b = blobCreate();
-
-    if (b == NULL)
-        return NULL;
+    if (output_size != NULL)
+        *output_size = 0;
+    if (fd < 0 || offset < 0 || write_cb == NULL)
+        return CL_EARG;
 
     memset(buffer, 0, sizeof(buffer));
-    if (lseek(fd, offset + 3, SEEK_SET) == (off_t)-1) { /* 1byte ?? , 2byte length ?? */
-        blobDestroy(b);
-        if (size)
-            *size = 0;
-        return NULL;
-    }
+    if (lseek(fd, offset, SEEK_SET) == (off_t)-1 ||
+        lseek(fd, 3, SEEK_CUR) == (off_t)-1) /* 1byte ?? , 2byte length ?? */
+        return CL_ESEEK;
+
     clean = TRUE;
     pos   = 0;
 
-    while (cli_readn(fd, &flag, 1) == 1) {
+    while ((read_result = cli_readn(fd, &flag, 1)) == 1) {
         for (mask = 1; mask < 0x100; mask <<= 1) {
-            unsigned int winpos = pos % VBA_COMPRESSION_WINDOW;
+            unsigned int winpos = (unsigned int)(pos % VBA_COMPRESSION_WINDOW);
             if (flag & mask) {
                 uint16_t len;
-                unsigned int srcpos;
+                uint64_t srcpos;
 
-                if (!read_uint16(fd, &token, FALSE)) {
-                    blobDestroy(b);
-                    if (size)
-                        *size = 0;
-                    return NULL;
-                }
+                status = vba_readn_full(fd, &token, sizeof(token));
+                if (status != CL_SUCCESS)
+                    return status;
+                token = vba_endian_convert_16(token, FALSE);
                 shift    = 12 - (winpos > 0x10) - (winpos > 0x20) - (winpos > 0x40) - (winpos > 0x80) - (winpos > 0x100) - (winpos > 0x200) - (winpos > 0x400) - (winpos > 0x800);
                 len      = (uint16_t)((token & ((1 << shift) - 1)) + 3);
                 distance = token >> shift;
+
+                if (pos > UINT64_MAX - len)
+                    return CL_EFORMAT;
+
+                if ((uint64_t)distance >= pos)
+                    return CL_EFORMAT;
 
                 srcpos = pos - distance - 1;
                 if ((((srcpos + len) % VBA_COMPRESSION_WINDOW) < winpos) &&
@@ -1694,63 +2321,109 @@ cli_vba_inflate(int fd, off_t offset, size_t *size)
                     (((srcpos % VBA_COMPRESSION_WINDOW) + len) < VBA_COMPRESSION_WINDOW) &&
                     (len <= VBA_COMPRESSION_WINDOW)) {
                     srcpos %= VBA_COMPRESSION_WINDOW;
-                    memcpy(&buffer[winpos], &buffer[srcpos],
-                           len);
+                    memcpy(&buffer[winpos], &buffer[srcpos], len);
                     pos += len;
-                } else
+                } else {
                     while (len-- > 0) {
                         srcpos                                 = (pos - distance - 1) % VBA_COMPRESSION_WINDOW;
                         buffer[pos++ % VBA_COMPRESSION_WINDOW] = buffer[srcpos];
                     }
+                }
             } else {
                 if ((pos != 0) && (winpos == 0) && clean) {
-                    if (cli_readn(fd, &token, 2) != 2) {
-                        blobDestroy(b);
-                        if (size)
-                            *size = 0;
-                        return NULL;
-                    }
-                    if (blobAddData(b, buffer, VBA_COMPRESSION_WINDOW) < 0) {
-                        blobDestroy(b);
-                        if (size)
-                            *size = 0;
-                        return NULL;
-                    }
+                    if (cli_readn(fd, &token, 2) != 2)
+                        return CL_EREAD;
+                    status = vba_inflate_emit(write_cb, write_context, buffer,
+                                              VBA_COMPRESSION_WINDOW, &produced);
+                    if (status != CL_SUCCESS)
+                        return status;
                     clean = FALSE;
                     break;
                 }
-                if (cli_readn(fd, &buffer[winpos], 1) == 1)
+                status = vba_readn_full(fd, &buffer[winpos], 1);
+                if (status == CL_SUCCESS) {
+                    if (pos == UINT64_MAX)
+                        return CL_EFORMAT;
                     pos++;
+                } else {
+                    /* A flag bit announced a literal, but the compressed
+                     * stream ended before that byte. Do not publish the
+                     * preceding prefix as a complete module. */
+                    return status;
+                }
             }
             clean = TRUE;
         }
     }
 
-    if (blobAddData(b, buffer, pos % VBA_COMPRESSION_WINDOW) < 0) {
-        blobDestroy(b);
-        if (size)
-            *size = 0;
+    if (read_result == (size_t)-1)
+        return CL_EREAD;
+
+    status = vba_inflate_emit(write_cb, write_context, buffer,
+                              (size_t)(pos - produced), &produced);
+    if (status != CL_SUCCESS)
+        return status;
+
+    if (output_size != NULL)
+        *output_size = produced;
+    return CL_SUCCESS;
+}
+
+struct vba_blob_output {
+    blob *data;
+};
+
+static cl_error_t vba_blob_write(const unsigned char *data, size_t data_size, void *context)
+{
+    struct vba_blob_output *output = context;
+
+    return blobAddData(output->data, data, data_size) < 0 ? CL_EMEM : CL_SUCCESS;
+}
+
+unsigned char *
+cli_vba_inflate(int fd, off_t offset, size_t *size)
+{
+    struct vba_blob_output output;
+    uint64_t output_size = 0;
+    cl_error_t status;
+
+    if (size != NULL)
+        *size = 0;
+    if (fd < 0)
+        return NULL;
+
+    output.data = blobCreate();
+    if (output.data == NULL)
+        return NULL;
+
+    status = cli_vba_inflate_stream(fd, offset, vba_blob_write, &output, &output_size);
+    if (status != CL_SUCCESS || output_size > SIZE_MAX) {
+        blobDestroy(output.data);
         return NULL;
     }
 
-    if (size)
-        *size = blobGetDataSize(b);
-    return (unsigned char *)blobToMem(b);
+    if (size != NULL)
+        *size = (size_t)output_size;
+    return (unsigned char *)blobToMem(output.data);
 }
 
 /*
  * See also cli_filecopy()
  */
 static cl_error_t
-ole_copy_file_data(int s, int d, uint32_t len)
+ole_copy_file_data(cli_ctx *ctx, int s, int d, uint32_t len)
 {
     unsigned char data[FILEBUFF];
 
     while (len > 0) {
         size_t todo = MIN(sizeof(data), len);
+        cl_error_t read_status;
 
-        if (cli_readn(s, data, todo) != todo)
-            return CL_EREAD;
+        read_status = vba_readn_full(s, data, todo);
+        if (read_status != CL_SUCCESS)
+            return read_status;
+        if (vba_checktimelimit(ctx, "OLE10 embedded object output reached the configured time limit") != CL_SUCCESS)
+            return CL_ETIMEOUT;
         if (cli_writen(d, data, todo) != todo)
             return CL_EWRITE;
 
@@ -1766,17 +2439,24 @@ ole10_cleanup_output(cli_ctx *ctx, int *ofd, const char *fullname, cl_error_t *s
     if (ofd != NULL && *ofd >= 0) {
         if (close(*ofd) != 0) {
             cli_mark_scan_incomplete(ctx, "OLE10 embedded object temporary output could not be closed");
-            if (*status == CL_SUCCESS || *status == CL_VERIFIED || *status == CL_BREAK)
-                *status = CL_EWRITE;
+            *status = cli_merge_cleanup_status(*status, CL_EWRITE);
         }
         *ofd = -1;
     }
 
     if (ctx && !ctx->engine->keeptmp && fullname && cli_unlink(fullname)) {
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object temporary output could not be removed");
-        if (*status == CL_SUCCESS || *status == CL_VERIFIED || *status == CL_BREAK)
-            *status = CL_EUNLINK;
+        *status = cli_merge_cleanup_status(*status, CL_EUNLINK);
     }
+}
+
+static cl_error_t
+ole10_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
 }
 
 int cli_scan_ole10(int fd, cli_ctx *ctx)
@@ -1789,6 +2469,15 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
     off_t payload_offset;
     uint64_t temporary_reserved = 0;
 
+    if (ctx == NULL)
+        return CL_ENULLARG;
+
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
     if (fd < 0) {
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object descriptor was invalid");
         return CL_EARG;
@@ -1798,9 +2487,13 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object could not be rewound");
         return CL_ESEEK;
     }
-    if (!read_uint32(fd, &object_size, FALSE)) {
-        cli_mark_scan_incomplete(ctx, "OLE10 embedded object header was truncated");
-        return CL_EPARSE;
+    ret = read_uint32_full(fd, &object_size, FALSE);
+    if (ret != CL_SUCCESS) {
+        if (ret == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "OLE10 embedded object header could not be read completely");
+        else
+            cli_mark_scan_incomplete(ctx, "OLE10 embedded object header was truncated");
+        return ret;
     }
 
     if (FSTAT(fd, &statbuf) == -1) {
@@ -1821,15 +2514,27 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
         }
 
         /* Attachment name */
-        if (!skip_past_nul(fd)) {
-            cli_mark_scan_incomplete(ctx, "OLE10 embedded object name was truncated");
-            return CL_EPARSE;
+        ret = skip_past_nul(fd);
+        if (ret != CL_SUCCESS) {
+            if (ret == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object name could not be read completely");
+            else if (ret == CL_ESEEK)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object name could not be positioned");
+            else
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object name was truncated");
+            return ret;
         }
 
         /* Attachment full path */
-        if (!skip_past_nul(fd)) {
-            cli_mark_scan_incomplete(ctx, "OLE10 embedded object path was truncated");
-            return CL_EPARSE;
+        ret = skip_past_nul(fd);
+        if (ret != CL_SUCCESS) {
+            if (ret == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object path could not be read completely");
+            else if (ret == CL_ESEEK)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object path could not be positioned");
+            else
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object path was truncated");
+            return ret;
         }
 
         /* ??? */
@@ -1839,14 +2544,24 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
         }
 
         /* Attachment full path */
-        if (!skip_past_nul(fd)) {
-            cli_mark_scan_incomplete(ctx, "OLE10 embedded object target path was truncated");
-            return CL_EPARSE;
+        ret = skip_past_nul(fd);
+        if (ret != CL_SUCCESS) {
+            if (ret == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object target path could not be read completely");
+            else if (ret == CL_ESEEK)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object target path could not be positioned");
+            else
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object target path was truncated");
+            return ret;
         }
 
-        if (!read_uint32(fd, &object_size, FALSE)) {
-            cli_mark_scan_incomplete(ctx, "OLE10 embedded object payload header was truncated");
-            return CL_EPARSE;
+        ret = read_uint32_full(fd, &object_size, FALSE);
+        if (ret != CL_SUCCESS) {
+            if (ret == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object payload header could not be read completely");
+            else
+                cli_mark_scan_incomplete(ctx, "OLE10 embedded object payload header was truncated");
+            return ret;
         }
         payload_offset = lseek(fd, 0, SEEK_CUR);
         if (payload_offset < 0 || (uint64_t)payload_offset > (uint64_t)statbuf.st_size ||
@@ -1862,6 +2577,12 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
         return ret;
     }
     temporary_reserved = (uint64_t)object_size;
+
+    ret = vba_checktimelimit(ctx, "OLE10 embedded object temporary admission reached the configured time limit");
+    if (ret != CL_SUCCESS) {
+        cli_scan_release_temporary(ctx, temporary_reserved);
+        return ret;
+    }
 
     if (!(fullname = cli_gentemp(ctx ? ctx->this_layer_tmpdir : NULL))) {
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object temporary output could not be allocated");
@@ -1880,7 +2601,7 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
 
     cli_dbgmsg("cli_decode_ole_object: decoding to %s\n", fullname);
 
-    ret = ole_copy_file_data(fd, ofd, object_size);
+    ret = ole_copy_file_data(ctx, fd, ofd, object_size);
     if (ret != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object payload could not be copied completely");
         ole10_cleanup_output(ctx, &ofd, fullname, &ret);
@@ -1897,7 +2618,9 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
         return CL_ESEEK;
     }
 
-    ret = cli_magic_scan_desc_type_reserved(ofd, fullname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+    ret = vba_checktimelimit(ctx, "OLE10 embedded object nested-scan handoff reached the configured time limit");
+    if (ret == CL_SUCCESS)
+        ret = cli_magic_scan_desc_type_reserved(ofd, fullname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
     if (ret != CL_SUCCESS && ret != CL_VIRUS)
         cli_mark_scan_incomplete(ctx, "OLE10 embedded object scan did not complete");
 
@@ -1906,7 +2629,7 @@ int cli_scan_ole10(int fd, cli_ctx *ctx)
     cli_scan_release_temporary(ctx, temporary_reserved);
     free(fullname);
 
-    return ret;
+    return ole10_reconcile_status(ctx, ret);
 }
 
 /*
@@ -1917,9 +2640,10 @@ typedef struct {
     uint32_t length;
 } atom_header_t;
 
-static int
+static cl_error_t
 ppt_read_atom_header(int fd, atom_header_t *atom_header)
 {
+    cl_error_t status;
     uint16_t v;
     struct ppt_header {
         uint16_t ver;
@@ -1928,9 +2652,10 @@ ppt_read_atom_header(int fd, atom_header_t *atom_header)
     } h;
 
     cli_dbgmsg("in ppt_read_atom_header\n");
-    if (cli_readn(fd, &h, sizeof(struct ppt_header)) != sizeof(struct ppt_header)) {
+    status = vba_readn_full(fd, &h, sizeof(struct ppt_header));
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read ppt_header failed\n");
-        return FALSE;
+        return status;
     }
     v = vba_endian_convert_16(h.ver, FALSE);
     cli_dbgmsg("\tversion: 0x%.2x\n", v & 0xF);
@@ -1941,7 +2666,7 @@ ppt_read_atom_header(int fd, atom_header_t *atom_header)
     atom_header->length = vba_endian_convert_32(h.length, FALSE);
     cli_dbgmsg("\tlength: 0x%.8x\n", (int)atom_header->length);
 
-    return TRUE;
+    return CL_SUCCESS;
 }
 
 /*
@@ -1972,6 +2697,9 @@ ppt_write_output(cli_ctx *ctx, uint64_t *temporary_reserved, int ofd, const void
     if (ppt_reserve_output(ctx, temporary_reserved, size) != CL_SUCCESS)
         return FALSE;
 
+    if (vba_checktimelimit(ctx, "PowerPoint temporary output reached the configured time limit") != CL_SUCCESS)
+        return FALSE;
+
     if (cli_writen(ofd, buffer, size) != size) {
         cli_mark_scan_incomplete(ctx, "PowerPoint temporary output could not be written completely");
         return FALSE;
@@ -1991,17 +2719,42 @@ ppt_close_output(cli_ctx *ctx, int ofd)
     return TRUE;
 }
 
+static void
+ppt_remove_output(cli_ctx *ctx, const char *fullname)
+{
+    if (cli_unlink(fullname) != 0)
+        cli_mark_scan_incomplete(ctx, "PowerPoint temporary output could not be removed");
+}
+
+static int
+ppt_finalize_decoder(cli_ctx *ctx, z_stream *stream)
+{
+    if (inflateEnd(stream) != Z_OK) {
+        cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream decoder could not be finalized");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static int
 ppt_unlzw(const char *dir, int fd, uint32_t length, cli_ctx *ctx, uint64_t *temporary_reserved)
 {
     int ofd;
     int zret;
+    off_t input_offset;
     z_stream stream;
     unsigned char inbuff[PPT_LZW_BUFFSIZE], outbuff[PPT_LZW_BUFFSIZE];
     char fullname[PATH_MAX + 1];
 
+    input_offset = lseek(fd, 0L, SEEK_CUR);
+    if (input_offset == (off_t)-1) {
+        cli_dbgmsg("ppt_unlzw: failed to record input offset\n");
+        cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream position could not be recorded");
+        return FALSE;
+    }
     snprintf(fullname, sizeof(fullname) - 1, "%s" PATHSEP "ppt%.8lx.doc",
-             dir, (long)lseek(fd, 0L, SEEK_CUR));
+             dir, (long)input_offset);
 
     ofd = open(fullname, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | O_EXCL,
                S_IWUSR | S_IRUSR);
@@ -2021,17 +2774,25 @@ ppt_unlzw(const char *dir, int fd, uint32_t length, cli_ctx *ctx, uint64_t *temp
     stream.avail_out = sizeof(outbuff);
     stream.avail_in  = MIN(length, PPT_LZW_BUFFSIZE);
 
-    if (cli_readn(fd, inbuff, (size_t)stream.avail_in) != (size_t)stream.avail_in) {
-        ppt_close_output(ctx, ofd);
-        cli_unlink(fullname);
-        cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream could not be read completely");
-        return FALSE;
+    {
+        cl_error_t read_status = vba_readn_full(fd, inbuff, (size_t)stream.avail_in);
+
+        if (read_status != CL_SUCCESS) {
+            const char *reason = read_status == CL_EREAD
+                                     ? "PowerPoint compressed stream could not be read completely"
+                                     : "PowerPoint compressed stream was truncated";
+
+            ppt_close_output(ctx, ofd);
+            ppt_remove_output(ctx, fullname);
+            cli_mark_scan_incomplete(ctx, reason);
+            return FALSE;
+        }
     }
     length -= stream.avail_in;
 
     if (inflateInit(&stream) != Z_OK) {
         ppt_close_output(ctx, ofd);
-        cli_unlink(fullname);
+        ppt_remove_output(ctx, fullname);
         cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream could not be initialized");
         cli_warnmsg("ppt_unlzw: inflateInit failed\n");
         return FALSE;
@@ -2041,8 +2802,8 @@ ppt_unlzw(const char *dir, int fd, uint32_t length, cli_ctx *ctx, uint64_t *temp
         if (stream.avail_out == 0) {
             if (!ppt_write_output(ctx, temporary_reserved, ofd, outbuff, PPT_LZW_BUFFSIZE)) {
                 ppt_close_output(ctx, ofd);
-                inflateEnd(&stream);
-                cli_unlink(fullname);
+                (void)ppt_finalize_decoder(ctx, &stream);
+                ppt_remove_output(ctx, fullname);
                 return FALSE;
             }
             stream.next_out  = outbuff;
@@ -2051,12 +2812,20 @@ ppt_unlzw(const char *dir, int fd, uint32_t length, cli_ctx *ctx, uint64_t *temp
         if (stream.avail_in == 0) {
             stream.next_in  = inbuff;
             stream.avail_in = MIN(length, PPT_LZW_BUFFSIZE);
-            if (cli_readn(fd, inbuff, (size_t)stream.avail_in) != (size_t)stream.avail_in) {
-                ppt_close_output(ctx, ofd);
-                inflateEnd(&stream);
-                cli_unlink(fullname);
-                cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream could not be read completely");
-                return FALSE;
+            {
+                cl_error_t read_status = vba_readn_full(fd, inbuff, (size_t)stream.avail_in);
+
+                if (read_status != CL_SUCCESS) {
+                    const char *reason = read_status == CL_EREAD
+                                             ? "PowerPoint compressed stream could not be read completely"
+                                             : "PowerPoint compressed stream was truncated";
+
+                    ppt_close_output(ctx, ofd);
+                    (void)ppt_finalize_decoder(ctx, &stream);
+                    ppt_remove_output(ctx, fullname);
+                    cli_mark_scan_incomplete(ctx, reason);
+                    return FALSE;
+                }
             }
             length -= stream.avail_in;
         }
@@ -2065,27 +2834,45 @@ ppt_unlzw(const char *dir, int fd, uint32_t length, cli_ctx *ctx, uint64_t *temp
 
     if (zret != Z_STREAM_END) {
         ppt_close_output(ctx, ofd);
-        inflateEnd(&stream);
-        cli_unlink(fullname);
+        (void)ppt_finalize_decoder(ctx, &stream);
+        ppt_remove_output(ctx, fullname);
         cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream was not fully decoded");
         return FALSE;
+    }
+
+    /* inflate() may reach the end of its zlib stream before the declared
+     * compressed atom payload is exhausted. The bytes already buffered in
+     * stream.next_in have advanced fd, but the bytes still in the atom have
+     * not. Advance the descriptor to the atom boundary before the caller
+     * attempts to read the next atom; otherwise a large padded atom can make
+     * the following valid atom look malformed or disappear from inspection. */
+    if (length > 0) {
+        off_t skip = (off_t)length;
+
+        if ((uint64_t)skip != (uint64_t)length || lseek(fd, skip, SEEK_CUR) == (off_t)-1) {
+            ppt_close_output(ctx, ofd);
+            (void)ppt_finalize_decoder(ctx, &stream);
+            ppt_remove_output(ctx, fullname);
+            cli_mark_scan_incomplete(ctx, "PowerPoint compressed atom could not be advanced to its declared boundary");
+            return FALSE;
+        }
+        length = 0;
     }
 
     if (!ppt_write_output(ctx, temporary_reserved, ofd, outbuff,
                           PPT_LZW_BUFFSIZE - stream.avail_out)) {
         ppt_close_output(ctx, ofd);
-        inflateEnd(&stream);
-        cli_unlink(fullname);
+        (void)ppt_finalize_decoder(ctx, &stream);
+        ppt_remove_output(ctx, fullname);
         return FALSE;
     }
     if (!ppt_close_output(ctx, ofd)) {
-        cli_unlink(fullname);
-        inflateEnd(&stream);
+        ppt_remove_output(ctx, fullname);
+        (void)ppt_finalize_decoder(ctx, &stream);
         return FALSE;
     }
-    if (inflateEnd(&stream) != Z_OK) {
-        cli_unlink(fullname);
-        cli_mark_scan_incomplete(ctx, "PowerPoint compressed stream was not fully decoded");
+    if (!ppt_finalize_decoder(ctx, &stream)) {
+        ppt_remove_output(ctx, fullname);
         return FALSE;
     }
 
@@ -2106,6 +2893,9 @@ ppt_stream_iter(int fd, const char *dir, cli_ctx *ctx, uint64_t *temporary_reser
     while (1) {
         off_t header_offset = lseek(fd, 0, SEEK_CUR);
 
+        if (vba_checktimelimit(ctx, "PowerPoint traversal reached the configured time limit") != CL_SUCCESS)
+            return NULL;
+
         if (header_offset < 0 || (uint64_t)header_offset > (uint64_t)statbuf.st_size) {
             cli_mark_scan_incomplete(ctx, "PowerPoint atom header could not be positioned");
             return NULL;
@@ -2116,9 +2906,16 @@ ppt_stream_iter(int fd, const char *dir, cli_ctx *ctx, uint64_t *temporary_reser
             cli_mark_scan_incomplete(ctx, "PowerPoint input ended before an atom header was complete");
             return NULL;
         }
-        if (!ppt_read_atom_header(fd, &atom_header)) {
-            cli_mark_scan_incomplete(ctx, "PowerPoint atom header could not be read completely");
-            return NULL;
+        {
+            cl_error_t status = ppt_read_atom_header(fd, &atom_header);
+
+            if (status != CL_SUCCESS) {
+                if (status == CL_EREAD)
+                    cli_mark_scan_incomplete(ctx, "PowerPoint atom header could not be read completely");
+                else
+                    cli_mark_scan_incomplete(ctx, "PowerPoint atom header was truncated");
+                return NULL;
+            }
         }
 
         if (atom_header.length == 0) {
@@ -2177,8 +2974,17 @@ cli_ppt_vba_read_ex(int ifd, cli_ctx *ctx, uint64_t *temporary_reserved_out)
     if (temporary_reserved_out != NULL)
         *temporary_reserved_out = 0;
 
+    if (ctx == NULL)
+        return NULL;
+
+    if (ctx->engine == NULL)
+        return NULL;
+
+    if (ctx->options == NULL)
+        return NULL;
+
     /* Create a directory to store the extracted OLE2 objects */
-    dir = cli_gentemp_with_prefix(ctx ? ctx->this_layer_tmpdir : NULL, "ppt-ole2-tmp");
+    dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "ppt-ole2-tmp");
     if (dir == NULL) {
         cli_mark_scan_incomplete(ctx, "PowerPoint temporary directory could not be allocated");
         return NULL;
@@ -2233,30 +3039,37 @@ typedef struct macro_info_tag {
     uint16_t count;
 } macro_info_t;
 
-static int
+static cl_error_t
 word_read_fib(int fd, mso_fib_t *fib)
 {
     struct {
         uint32_t offset;
         uint32_t len;
     } macro_details;
+    cl_error_t read_status;
 
-    if (!seekandread(fd, 0x118, SEEK_SET, &macro_details, sizeof(macro_details))) {
+    if (lseek(fd, 0x118, SEEK_SET) != (off_t)0x118) {
         cli_dbgmsg("read word_fib failed\n");
-        return FALSE;
+        return CL_ESEEK;
+    }
+    read_status = vba_readn_full(fd, &macro_details, sizeof(macro_details));
+    if (read_status != CL_SUCCESS) {
+        cli_dbgmsg("read word_fib failed\n");
+        return read_status;
     }
     fib->macro_offset = vba_endian_convert_32(macro_details.offset, FALSE);
     fib->macro_len    = vba_endian_convert_32(macro_details.len, FALSE);
 
-    return TRUE;
+    return CL_SUCCESS;
 }
 
-static int
+static cl_error_t
 word_read_macro_entry(int fd, macro_info_t *macro_info, uint64_t end_offset)
 {
     size_t msize;
     uint16_t count = macro_info->count;
     macro_entry_t *macro_entry;
+    cl_error_t read_status;
 #ifdef HAVE_PRAGMA_PACK
 #pragma pack(1)
 #endif
@@ -2281,29 +3094,35 @@ word_read_macro_entry(int fd, macro_info_t *macro_info, uint64_t end_offset)
 #pragma pack
 #endif
     if (count == 0)
-        return TRUE;
+        return CL_SUCCESS;
 
     msize = count * sizeof(struct macro);
     m     = cli_max_malloc(msize);
     if (m == NULL) {
         cli_errmsg("word_read_macro_entry: Unable to allocate memory for 'm'\n");
-        return FALSE;
+        return CL_EMEM;
     }
 
     {
         off_t current_offset = lseek(fd, 0, SEEK_CUR);
-        if (current_offset < 0 || (uint64_t)current_offset > end_offset ||
+        if (current_offset < 0) {
+            free(m);
+            cli_dbgmsg("word_read_macro_entry: metadata position could not be read\n");
+            return CL_ESEEK;
+        }
+        if ((uint64_t)current_offset > end_offset ||
             (uint64_t)msize > end_offset - (uint64_t)current_offset) {
             free(m);
             cli_dbgmsg("word_read_macro_entry: metadata exceeds declared directory\n");
-            return FALSE;
+            return CL_EPARSE;
         }
     }
 
-    if (cli_readn(fd, m, msize) != msize) {
+    read_status = vba_readn_full(fd, m, msize);
+    if (read_status != CL_SUCCESS) {
         free(m);
         cli_warnmsg("read %u macro_entries failed\n", count);
-        return FALSE;
+        return read_status;
     }
     macro_entry = macro_info->entries;
     n           = m;
@@ -2315,113 +3134,209 @@ word_read_macro_entry(int fd, macro_info_t *macro_info, uint64_t end_offset)
         n++;
     } while (--count > 0);
     free(m);
-    return TRUE;
+    return CL_SUCCESS;
 }
 
-static int
+static cl_error_t
 word_read_macro_info(int fd, macro_info_t *macro_info, uint64_t end_offset)
 {
     off_t current_offset = lseek(fd, 0, SEEK_CUR);
+    cl_error_t read_status;
 
-    if (current_offset < 0 || (uint64_t)current_offset > end_offset ||
+    if (current_offset < 0) {
+        cli_dbgmsg("word_read_macro_info: record position could not be read\n");
+        macro_info->count = 0;
+        return CL_ESEEK;
+    }
+    if ((uint64_t)current_offset > end_offset ||
         sizeof(uint16_t) > end_offset - (uint64_t)current_offset) {
         cli_dbgmsg("word_read_macro_info: record header exceeds declared directory\n");
         macro_info->count = 0;
-        return -1;
+        return CL_EPARSE;
     }
-    if (!read_uint16(fd, &macro_info->count, FALSE)) {
+    read_status = vba_readn_full(fd, &macro_info->count, sizeof(macro_info->count));
+    if (read_status != CL_SUCCESS) {
         cli_dbgmsg("read macro_info failed\n");
         macro_info->count = 0;
-        return -1;
+        return read_status;
     }
+    macro_info->count = vba_endian_convert_16(macro_info->count, FALSE);
     cli_dbgmsg("macro count: %d\n", macro_info->count);
     if (macro_info->count == 0)
-        return 0;
+        return CL_SUCCESS;
     macro_info->entries = (macro_entry_t *)cli_max_malloc(sizeof(macro_entry_t) * macro_info->count);
     if (macro_info->entries == NULL) {
         macro_info->count = 0;
         cli_errmsg("word_read_macro_info: Unable to allocate memory for macro_info->entries\n");
-        return -1;
+        return CL_EMEM;
     }
-    if (!word_read_macro_entry(fd, macro_info, end_offset)) {
+    read_status = word_read_macro_entry(fd, macro_info, end_offset);
+    if (read_status != CL_SUCCESS) {
         free(macro_info->entries);
         macro_info->entries = NULL;
         macro_info->count   = 0;
-        return -1;
+        return read_status;
     }
-    return 1;
+    return CL_SUCCESS;
 }
 
-static int
-word_skip_oxo3(int fd)
+static cl_error_t
+word_read_bounded(int fd, void *buffer, size_t size, uint64_t end_offset)
+{
+    off_t current_offset = lseek(fd, 0, SEEK_CUR);
+
+    if (current_offset < 0)
+        return CL_ESEEK;
+    if ((uint64_t)current_offset > end_offset ||
+        (uint64_t)size > end_offset - (uint64_t)current_offset)
+        return CL_EPARSE;
+
+    return vba_readn_full(fd, buffer, size);
+}
+
+static cl_error_t
+word_read_uint16_bounded(int fd, uint16_t *value, uint64_t end_offset)
+{
+    cl_error_t status = word_read_bounded(fd, value, sizeof(*value), end_offset);
+
+    if (status != CL_SUCCESS)
+        return status;
+
+    *value = vba_endian_convert_16(*value, FALSE);
+    return CL_SUCCESS;
+}
+
+static cl_error_t
+word_skip_bounded(int fd, uint64_t size, uint64_t end_offset)
+{
+    off_t current_offset = lseek(fd, 0, SEEK_CUR);
+    uint64_t target_offset;
+    off_t seek_offset;
+
+    if (current_offset < 0)
+        return CL_ESEEK;
+    if ((uint64_t)current_offset > end_offset ||
+        size > end_offset - (uint64_t)current_offset)
+        return CL_EPARSE;
+
+    target_offset = (uint64_t)current_offset + size;
+    seek_offset   = (off_t)target_offset;
+    if ((uint64_t)seek_offset != target_offset || lseek(fd, seek_offset, SEEK_SET) != seek_offset)
+        return CL_ESEEK;
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t
+word_rewind_bounded(int fd, uint64_t size, uint64_t end_offset)
+{
+    off_t current_offset = lseek(fd, 0, SEEK_CUR);
+    uint64_t target_offset;
+    off_t seek_offset;
+
+    if (current_offset < 0)
+        return CL_ESEEK;
+    if ((uint64_t)current_offset > end_offset ||
+        size > (uint64_t)current_offset)
+        return CL_EPARSE;
+
+    target_offset = (uint64_t)current_offset - size;
+    seek_offset   = (off_t)target_offset;
+    if ((uint64_t)seek_offset != target_offset || lseek(fd, seek_offset, SEEK_SET) != seek_offset)
+        return CL_ESEEK;
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t
+word_skip_oxo3(int fd, uint64_t end_offset)
 {
     uint8_t count;
+    cl_error_t status;
 
-    if (cli_readn(fd, &count, 1) != 1) {
+    status = word_read_bounded(fd, &count, 1, end_offset);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read oxo3 record1 failed\n");
-        return FALSE;
+        return status;
     }
     cli_dbgmsg("oxo3 records1: %d\n", count);
 
-    if (!seekandread(fd, count * 14, SEEK_CUR, &count, 1)) {
+    status = word_skip_bounded(fd, (uint64_t)count * 14U, end_offset);
+    if (status != CL_SUCCESS) {
+        cli_dbgmsg("skip oxo3 record1 failed\n");
+        return status;
+    }
+    status = word_read_bounded(fd, &count, 1, end_offset);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read oxo3 record2 failed\n");
-        return FALSE;
+        return status;
     }
 
     if (count == 0) {
         uint8_t twobytes[2];
 
-        if (cli_readn(fd, twobytes, 2) != 2) {
+        status = word_read_bounded(fd, twobytes, sizeof(twobytes), end_offset);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("read oxo3 failed\n");
-            return FALSE;
+            return status;
         }
         if (twobytes[0] != 2) {
-            lseek(fd, -2, SEEK_CUR);
-            return TRUE;
+            status = word_rewind_bounded(fd, sizeof(twobytes), end_offset);
+            return status;
         }
         count = twobytes[1];
     }
     if (count > 0)
-        if (lseek(fd, (count * 4) + 1, SEEK_CUR) == -1) {
+        if ((status = word_skip_bounded(fd, (uint64_t)count * 4U + 1U, end_offset)) != CL_SUCCESS) {
             cli_dbgmsg("lseek oxo3 failed\n");
-            return FALSE;
+            return status;
         }
 
     cli_dbgmsg("oxo3 records2: %d\n", count);
-    return TRUE;
+    return CL_SUCCESS;
 }
 
-static int
-word_skip_menu_info(int fd)
+static cl_error_t
+word_skip_menu_info(int fd, uint64_t end_offset)
 {
     uint16_t count;
+    cl_error_t status;
 
-    if (!read_uint16(fd, &count, FALSE)) {
+    status = word_read_uint16_bounded(fd, &count, end_offset);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read menu_info failed\n");
-        return FALSE;
+        return status;
     }
     cli_dbgmsg("menu_info count: %d\n", count);
 
     if (count)
-        if (lseek(fd, count * 12, SEEK_CUR) == -1)
-            return FALSE;
-    return TRUE;
+        return word_skip_bounded(fd, (uint64_t)count * 12U, end_offset);
+    return CL_SUCCESS;
 }
 
-static int
-word_skip_macro_extnames(int fd)
+static cl_error_t
+word_skip_macro_extnames(int fd, uint64_t end_offset)
 {
-    int is_unicode, nbytes;
-    int16_t size;
+    int is_unicode;
+    uint16_t size;
+    uint64_t extnames_end;
+    off_t size_offset;
+    off_t current_offset;
+    cl_error_t status;
 
-    if (!read_uint16(fd, (uint16_t *)&size, FALSE)) {
+    size_offset = lseek(fd, 0, SEEK_CUR);
+    if (size_offset < 0 || (uint64_t)size_offset > end_offset)
+        return size_offset < 0 ? CL_ESEEK : CL_EPARSE;
+    status = word_read_uint16_bounded(fd, &size, end_offset);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read macro_extnames failed\n");
-        return FALSE;
+        return status;
     }
-    if (size == -1) { /* Unicode flag */
-        if (!read_uint16(fd, (uint16_t *)&size, FALSE)) {
+    if (size == UINT16_MAX) { /* Unicode flag */
+        status = word_read_uint16_bounded(fd, &size, end_offset);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("read macro_extnames failed\n");
-            return FALSE;
+            return status;
         }
         is_unicode = 1;
     } else
@@ -2429,39 +3344,51 @@ word_skip_macro_extnames(int fd)
 
     cli_dbgmsg("ext names size: 0x%x\n", size);
 
-    nbytes = size;
-    while (nbytes > 0) {
-        uint8_t length;
-        off_t offset;
+    if ((uint64_t)size > end_offset - (uint64_t)size_offset)
+        return CL_EPARSE;
+    extnames_end = (uint64_t)size_offset + (uint64_t)size;
 
-        if (cli_readn(fd, &length, 1) != 1) {
+    while (TRUE) {
+        uint8_t length;
+        uint64_t offset;
+
+        current_offset = lseek(fd, 0, SEEK_CUR);
+        if (current_offset < 0 || (uint64_t)current_offset > extnames_end)
+            return current_offset < 0 ? CL_ESEEK : CL_EPARSE;
+        if ((uint64_t)current_offset == extnames_end)
+            break;
+
+        status = word_read_bounded(fd, &length, sizeof(length), extnames_end);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("read macro_extnames failed\n");
-            return FALSE;
+            return status;
         }
 
         if (is_unicode)
-            offset = (off_t)length * 2 + 1;
+            offset = (uint64_t)length * 2U + 1U;
         else
-            offset = (off_t)length;
+            offset = (uint64_t)length;
 
         /* ignore numref as well */
-        if (lseek(fd, offset + sizeof(uint16_t), SEEK_CUR) == -1) {
+        status = word_skip_bounded(fd, offset + sizeof(uint16_t), extnames_end);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("read macro_extnames failed to seek\n");
-            return FALSE;
+            return status;
         }
-        nbytes -= size;
     }
-    return TRUE;
+    return CL_SUCCESS;
 }
 
-static int
-word_skip_macro_intnames(int fd)
+static cl_error_t
+word_skip_macro_intnames(int fd, uint64_t end_offset)
 {
     uint16_t count;
+    cl_error_t status;
 
-    if (!read_uint16(fd, &count, FALSE)) {
+    status = word_read_uint16_bounded(fd, &count, end_offset);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("read macro_intnames failed\n");
-        return FALSE;
+        return status;
     }
     cli_dbgmsg("intnames count: %u\n", (unsigned int)count);
 
@@ -2469,30 +3396,52 @@ word_skip_macro_intnames(int fd)
         uint8_t length;
 
         /* id */
-        if (!seekandread(fd, sizeof(uint16_t), SEEK_CUR, &length, sizeof(uint8_t))) {
+        status = word_skip_bounded(fd, sizeof(uint16_t), end_offset);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("skip_macro_intnames failed\n");
-            return FALSE;
+            return status;
+        }
+        status = word_read_bounded(fd, &length, sizeof(length), end_offset);
+        if (status != CL_SUCCESS) {
+            cli_dbgmsg("skip_macro_intnames failed\n");
+            return status;
         }
 
         /* Internal name, plus one byte of unknown data */
-        if (lseek(fd, length + 1, SEEK_CUR) == -1) {
+        status = word_skip_bounded(fd, (uint64_t)length + 1U, end_offset);
+        if (status != CL_SUCCESS) {
             cli_dbgmsg("skip_macro_intnames failed\n");
-            return FALSE;
+            return status;
         }
     }
-    return TRUE;
+    return CL_SUCCESS;
 }
 
 vba_project_t *
 cli_wm_readdir(int fd)
 {
-    return cli_wm_readdir_ex(fd, NULL);
+    vba_project_t *vba_project = NULL;
+
+    if (cli_wm_readdir_status(fd, NULL, &vba_project) != CL_SUCCESS)
+        return NULL;
+    return vba_project;
 }
 
 vba_project_t *
 cli_wm_readdir_ex(int fd, cli_ctx *ctx)
 {
+    vba_project_t *vba_project = NULL;
+
+    if (cli_wm_readdir_status(fd, ctx, &vba_project) != CL_SUCCESS)
+        return NULL;
+    return vba_project;
+}
+
+cl_error_t
+cli_wm_readdir_status(int fd, cli_ctx *ctx, vba_project_t **project_out)
+{
     int done, malformed = FALSE;
+    cl_error_t read_status;
     uint64_t end_offset, start_offset;
     unsigned char info_id;
     macro_info_t macro_info;
@@ -2500,29 +3449,39 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
     mso_fib_t fib;
     STATBUF statbuf;
 
+    if (project_out == NULL)
+        return CL_ENULLARG;
+    *project_out = NULL;
+
     macro_info.entries = NULL;
     macro_info.count   = 0;
 
-    if (!word_read_fib(fd, &fib)) {
-        cli_mark_scan_incomplete(ctx, "Word macro directory header could not be read completely");
-        return NULL;
+    read_status = word_read_fib(fd, &fib);
+    if (read_status != CL_SUCCESS) {
+        if (read_status == CL_ESEEK)
+            cli_mark_scan_incomplete(ctx, "Word macro directory header could not be positioned");
+        else if (read_status == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "Word macro directory header could not be read completely");
+        else
+            cli_mark_scan_incomplete(ctx, "Word macro directory header was truncated");
+        return read_status;
     }
 
     if (fib.macro_len == 0) {
         cli_dbgmsg("wm_readdir: No macros detected\n");
         /* Must be clean */
-        return NULL;
+        return CL_SUCCESS;
     }
 
     if (FSTAT(fd, &statbuf) == -1 || statbuf.st_size < 0) {
         cli_mark_scan_incomplete(ctx, "Word macro directory could not be inspected");
-        return NULL;
+        return CL_ESTAT;
     }
 
     if ((uint64_t)fib.macro_offset > (uint64_t)statbuf.st_size ||
         (uint64_t)fib.macro_len > (uint64_t)statbuf.st_size - (uint64_t)fib.macro_offset) {
         cli_mark_scan_incomplete(ctx, "Word macro directory exceeds the input");
-        return NULL;
+        return CL_EPARSE;
     }
 
     cli_dbgmsg("wm_readdir: macro offset: 0x%.4x\n", (int)fib.macro_offset);
@@ -2532,14 +3491,14 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
     start_offset = (uint64_t)fib.macro_offset + 1;
     if (start_offset > (uint64_t)statbuf.st_size) {
         cli_mark_scan_incomplete(ctx, "Word macro directory has no complete start marker");
-        return NULL;
+        return CL_EPARSE;
     }
     {
         off_t seek_offset = (off_t)start_offset;
         if ((uint64_t)seek_offset != start_offset || lseek(fd, seek_offset, SEEK_SET) != seek_offset) {
             cli_dbgmsg("wm_readdir: lseek macro_offset failed\n");
             cli_mark_scan_incomplete(ctx, "Word macro directory could not be positioned");
-            return NULL;
+            return CL_ESEEK;
         }
     }
 
@@ -2552,17 +3511,23 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
         if (current_offset < 0 || (uint64_t)current_offset > end_offset) {
             cli_dbgmsg("wm_readdir: macro directory position failed\n");
             cli_mark_scan_incomplete(ctx, "Word macro directory position was invalid");
+            read_status = CL_ESEEK;
             malformed = TRUE;
             break;
         }
         if ((uint64_t)current_offset == end_offset) {
             cli_mark_scan_incomplete(ctx, "Word macro directory ended before its metadata was complete");
+            read_status = CL_EPARSE;
             malformed = TRUE;
             break;
         }
-        if (cli_readn(fd, &info_id, 1) != 1) {
+        read_status = vba_readn_full(fd, &info_id, sizeof(info_id));
+        if (read_status != CL_SUCCESS) {
             cli_dbgmsg("wm_readdir: read macro_info failed\n");
-            cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be read completely");
+            if (read_status == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be read completely");
+            else
+                cli_mark_scan_incomplete(ctx, "Word macro directory metadata was truncated");
             malformed = TRUE;
             break;
         }
@@ -2572,36 +3537,68 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
                     free(macro_info.entries);
                 macro_info.entries = NULL;
                 macro_info.count   = 0;
-                if (word_read_macro_info(fd, &macro_info, end_offset) < 0) {
-                    cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be read completely");
+                read_status = word_read_macro_info(fd, &macro_info, end_offset);
+                if (read_status != CL_SUCCESS) {
+                    if (read_status == CL_EREAD)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be read completely");
+                    else if (read_status == CL_EMEM)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be allocated");
+                    else if (read_status == CL_ESEEK)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory metadata could not be positioned");
+                    else
+                        cli_mark_scan_incomplete(ctx, "Word macro directory metadata was truncated");
                     malformed = TRUE;
                 }
                 done = TRUE;
                 break;
             case 0x03:
-                if (!word_skip_oxo3(fd)) {
-                    cli_mark_scan_incomplete(ctx, "Word macro directory oxo3 record was truncated");
+                read_status = word_skip_oxo3(fd, end_offset);
+                if (read_status != CL_SUCCESS) {
+                    if (read_status == CL_EREAD)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory oxo3 record could not be read completely");
+                    else if (read_status == CL_ESEEK)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory oxo3 record could not be positioned");
+                    else
+                        cli_mark_scan_incomplete(ctx, "Word macro directory oxo3 record was truncated");
                     malformed = TRUE;
                     done      = TRUE;
                 }
                 break;
             case 0x05:
-                if (!word_skip_menu_info(fd)) {
-                    cli_mark_scan_incomplete(ctx, "Word macro directory menu record was truncated");
+                read_status = word_skip_menu_info(fd, end_offset);
+                if (read_status != CL_SUCCESS) {
+                    if (read_status == CL_EREAD)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory menu record could not be read completely");
+                    else if (read_status == CL_ESEEK)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory menu record could not be positioned");
+                    else
+                        cli_mark_scan_incomplete(ctx, "Word macro directory menu record was truncated");
                     malformed = TRUE;
                     done      = TRUE;
                 }
                 break;
             case 0x10:
-                if (!word_skip_macro_extnames(fd)) {
-                    cli_mark_scan_incomplete(ctx, "Word macro directory external names were truncated");
+                read_status = word_skip_macro_extnames(fd, end_offset);
+                if (read_status != CL_SUCCESS) {
+                    if (read_status == CL_EREAD)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory external names could not be read completely");
+                    else if (read_status == CL_ESEEK)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory external names could not be positioned");
+                    else
+                        cli_mark_scan_incomplete(ctx, "Word macro directory external names were truncated");
                     malformed = TRUE;
                     done      = TRUE;
                 }
                 break;
             case 0x11:
-                if (!word_skip_macro_intnames(fd)) {
-                    cli_mark_scan_incomplete(ctx, "Word macro directory internal names were truncated");
+                read_status = word_skip_macro_intnames(fd, end_offset);
+                if (read_status != CL_SUCCESS) {
+                    if (read_status == CL_EREAD)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory internal names could not be read completely");
+                    else if (read_status == CL_ESEEK)
+                        cli_mark_scan_incomplete(ctx, "Word macro directory internal names could not be positioned");
+                    else
+                        cli_mark_scan_incomplete(ctx, "Word macro directory internal names were truncated");
                     malformed = TRUE;
                     done      = TRUE;
                 }
@@ -2613,6 +3610,7 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
             default:
                 cli_dbgmsg("wm_readdir: unknown type: 0x%x\n", info_id);
                 cli_mark_scan_incomplete(ctx, "Word macro directory contains an unknown record");
+                read_status = CL_EPARSE;
                 malformed = TRUE;
                 done      = TRUE;
                 break;
@@ -2621,14 +3619,14 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
 
     if (malformed || macro_info.count == 0) {
         free(macro_info.entries);
-        return NULL;
+        return malformed ? read_status : CL_SUCCESS;
     }
 
     vba_project = create_vba_project(macro_info.count, "", NULL);
     if (vba_project == NULL) {
         cli_mark_scan_incomplete(ctx, "Word macro project could not be allocated");
         free(macro_info.entries);
-        return NULL;
+        return CL_EMEM;
     }
 
     if (vba_project) {
@@ -2662,7 +3660,11 @@ cli_wm_readdir_ex(int fd, cli_ctx *ctx)
     }
     free(macro_info.entries);
 
-    return vba_project;
+    if (vba_project == NULL)
+        return CL_EMEM;
+
+    *project_out = vba_project;
+    return CL_SUCCESS;
 }
 
 unsigned char *
@@ -2699,22 +3701,25 @@ cli_wm_decrypt_macro(int fd, off_t offset, uint32_t len, unsigned char key)
  * @brief Keep reading bytes until we reach a NUL.
  *
  * @param fd   File descriptor
- * @return int Returns FALSE if none is found, else TRUE
+ * @return cl_error_t Returns CL_SUCCESS when a NUL is found, or the specific
+ *                    positioning, read, or truncation failure.
  */
-static int skip_past_nul(int fd)
+static cl_error_t skip_past_nul(int fd)
 {
     char *end;
     char smallbuf[128];
 
     do {
         size_t nread = cli_readn(fd, smallbuf, sizeof(smallbuf));
-        if ((nread == 0) || (nread == (size_t)-1))
-            return FALSE;
+        if (nread == 0)
+            return CL_EPARSE;
+        if (nread == (size_t)-1)
+            return CL_EREAD;
         end = memchr(smallbuf, '\0', nread);
         if (end) {
             if (lseek(fd, 1 + (end - smallbuf) - (off_t)nread, SEEK_CUR) < 0)
-                return FALSE;
-            return TRUE;
+                return CL_ESEEK;
+            return CL_SUCCESS;
         }
     } while (1);
 }
@@ -2745,6 +3750,18 @@ read_uint32(int fd, uint32_t *u, int big_endian)
     *u = vba_endian_convert_32(*u, big_endian);
 
     return TRUE;
+}
+
+static cl_error_t
+read_uint32_full(int fd, uint32_t *u, int big_endian)
+{
+    cl_error_t status = vba_readn_full(fd, u, sizeof(*u));
+
+    if (status != CL_SUCCESS)
+        return status;
+
+    *u = vba_endian_convert_32(*u, big_endian);
+    return CL_SUCCESS;
 }
 
 /*

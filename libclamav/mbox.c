@@ -169,7 +169,88 @@ typedef struct mbox_ctx {
     cli_ctx *ctx;
     unsigned int files; /* number of files extracted */
     json_object *wrkobj;
+    cl_error_t message_failure_status;
 } mbox_ctx;
+
+/* Metadata is part of the confirmed MIME-layer result contract. A report
+ * failure must therefore remain visible after the parser continues, while a
+ * stronger detection or resource result must retain precedence. */
+static void mbox_record_json_failure(mbox_ctx *mctx, mbox_status *status,
+                                     const char *reason)
+{
+    if (mctx == NULL || mctx->ctx == NULL)
+        return;
+
+    cli_mark_scan_incomplete(mctx->ctx, reason);
+    if (status != NULL && *status != VIRUS && *status != MAXREC && *status != MAXFILES)
+        *status = FAIL;
+}
+
+static void mbox_record_json_status(mbox_ctx *mctx, mbox_status *status,
+                                    cl_error_t ret, const char *reason)
+{
+    if (ret != CL_SUCCESS)
+        mbox_record_json_failure(mctx, status, reason);
+}
+
+static void mbox_merge_json_status(mbox_status *status, mbox_status metadata_status)
+{
+    if (status != NULL && metadata_status != OK && *status != VIRUS &&
+        *status != MAXREC && *status != MAXFILES)
+        *status = FAIL;
+}
+
+/* The internal mbox_status enum intentionally describes parser control flow,
+ * but it cannot carry a fileblob's specific output/materialization error.
+ * Preserve that status at the mbox boundary so a later FAIL/CL_EFORMAT result
+ * cannot hide CL_ECREAT, CL_EOPEN, CL_EWRITE, CL_ETIMEOUT, or CL_ERESOURCE. */
+static void mbox_record_message_failure(mbox_ctx *mctx, const message *m,
+                                        const char *reason)
+{
+    cl_error_t status;
+
+    if (mctx == NULL || mctx->ctx == NULL)
+        return;
+
+    if (m != NULL) {
+        status = messageGetMaterializationStatus(m);
+        if (status != CL_SUCCESS && mctx->message_failure_status == CL_SUCCESS)
+            mctx->message_failure_status = status;
+    }
+    cli_mark_scan_incomplete(mctx->ctx, reason);
+}
+
+static void mbox_record_status(mbox_ctx *mctx, cl_error_t status,
+                               const char *reason)
+{
+    if (mctx == NULL || mctx->ctx == NULL)
+        return;
+
+    if (status == CL_SUCCESS)
+        status = CL_EPARSE;
+    if (mctx->message_failure_status == CL_SUCCESS)
+        mctx->message_failure_status = status;
+    cli_mark_scan_incomplete(mctx->ctx, reason);
+}
+
+/* A reassembled message is materialized through a fileblob rather than the
+ * message body spool. Preserve the blob's first specific failure before the
+ * blob is destroyed and the internal mailbox status is reduced to FAIL. */
+static void mbox_record_fileblob_failure(mbox_ctx *mctx, const fileblob *fb,
+                                         cl_error_t fallback_status,
+                                         const char *reason)
+{
+    cl_error_t status = fallback_status;
+
+    if (mctx == NULL || mctx->ctx == NULL)
+        return;
+
+    if (fb != NULL && fb->incomplete_status != CL_SUCCESS)
+        status = fb->incomplete_status;
+    if (status == CL_SUCCESS)
+        status = CL_ERESOURCE;
+    mbox_record_status(mctx, status, reason);
+}
 
 /* if supported by the system, use the optimized
  * version of getc, that doesn't do locking,
@@ -186,7 +267,7 @@ typedef struct mbox_ctx {
 
 static int cli_parse_mbox(const char *dir, cli_ctx *ctx);
 static int scanFileblob(mbox_ctx *mctx, fileblob *fb);
-static message *parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821Table, const char *firstLine, const char *dir, cli_ctx *ctx, bool *heuristicFound);
+static message *parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821Table, const char *firstLine, size_t firstLineLength, const char *dir, cli_ctx *ctx, bool *heuristicFound, cl_error_t *failure_status);
 static message *parseEmailHeaders(message *m, const table_t *rfc821Table, bool *heuristicFound);
 static int parseEmailHeader(message *m, const char *line, const table_t *rfc821, cli_ctx *ctx, bool *heuristicFound);
 static cl_error_t parseMHTMLComment(const char *comment, cli_ctx *ctx, void *wrkjobj, void *cbdata);
@@ -204,7 +285,9 @@ static char *rfc2047(const char *in, cli_ctx *ctx);
 static char *rfc822comments(const char *in, char *out);
 static int rfc1341(mbox_ctx *mctx, message *m);
 static bool usefulHeader(int commandNumber, const char *cmd);
-static char *getline_from_mbox(char *buffer, size_t len, fmap_t *map, size_t *at, cli_ctx *ctx);
+static char *getline_from_mbox(char *buffer, size_t len, fmap_t *map, size_t *at, cli_ctx *ctx,
+                               size_t *line_length, cl_error_t *failure_status,
+                               bool reject_unterminated_line);
 static bool isBounceStart(mbox_ctx *mctx, const char *line);
 static mbox_status exportBinhexMessage(mbox_ctx *mctx, message *m);
 static int exportBounceMessage(mbox_ctx *ctx, text *start);
@@ -217,34 +300,17 @@ static bool newline_in_header(const char *line);
 
 static bool messageNeedsMaterializedBody(const message *m)
 {
-    const char *subtype;
-
     if (m == NULL)
         return false;
 
-    if (messageGetMimeType(m) == MESSAGE) {
-        subtype = messageGetMimeSubtype(m);
-
-        /* RFC822, delivery-status, partial, and disposition-notification
-         * bodies can be handled from a disk-backed representation. Keep the
-         * legacy in-memory state machine for external-body references and
-         * unknown message types, whose parser semantics are not equivalent
-         * to a nested scan. */
-        return (strcasecmp(subtype, "rfc822") != 0) &&
-               (strcasecmp(subtype, "delivery-status") != 0) &&
-               (strcasecmp(subtype, "partial") != 0) &&
-               (strcasecmp(subtype, "disposition-notification") != 0);
-    }
-
-    /* Multipart/related used to be retained as a line list because the
-     * legacy handler selected the HTML root only after all parts had been
-     * collected. The streaming handler now keeps the parts on disk until it
-     * can make the same HTML-first/text-fallback selection, so the parent
-     * body no longer needs a whole-message in-memory representation. */
+    /* Every MIME body now enters the disk-backed state machine. Unsupported
+     * message subtypes are rejected explicitly after their bounded spool is
+     * complete, rather than retaining an unbounded line list just to reach the
+     * legacy rejection branch. */
     return false;
 }
 
-static blob *getHrefs(cli_ctx *, message *m, tag_arguments_t *hrefs, bool *incomplete);
+static blob *getHrefs(mbox_ctx *, message *m, tag_arguments_t *hrefs, bool *incomplete);
 static void hrefs_done(blob *b, tag_arguments_t *hrefs);
 static void checkURLs(message *m, mbox_ctx *mctx, mbox_status *rc, int is_html);
 
@@ -253,6 +319,82 @@ static bool hitLineFoldCnt(const char *const line, size_t *lineFoldCnt, cli_ctx 
 static bool haveTooManyHeaderBytes(size_t totalLen, cli_ctx *ctx, bool *heuristicFound);
 static bool haveTooManyEmailHeaders(size_t totalHeaderCnt, cli_ctx *ctx, bool *heuristicFound);
 static bool haveTooManyMIMEArguments(size_t argCnt, cli_ctx *ctx, bool *heuristicFound);
+
+/* Return the body bytes in a line after removing the line terminator that
+ * getline_from_mbox() or the disk-backed spool supplied. This length-aware
+ * helper deliberately does not use strlen(): raw MIME bodies may contain
+ * embedded NUL bytes. */
+static size_t mbox_line_content_length(const unsigned char *line, size_t line_length)
+{
+    if (line == NULL)
+        return 0;
+
+    while (line_length != 0 &&
+           (line[line_length - 1] == '\n' || line[line_length - 1] == '\r'))
+        line_length--;
+
+    return line_length;
+}
+
+static int read_mime_spool_line(FILE *input, unsigned char *line, size_t line_capacity,
+                                size_t *line_length)
+{
+    size_t used = 0;
+
+    if (input == NULL || line == NULL || line_length == NULL || line_capacity < 2)
+        return -1;
+
+    *line_length = 0;
+    while (used < line_capacity - 1) {
+        int c = fgetc(input);
+
+        if (c == EOF) {
+            if (ferror(input))
+                return -1;
+            if (used == 0)
+                return 0;
+            break;
+        }
+
+        line[used++] = (unsigned char)c;
+        if (c == '\n') {
+            *line_length    = used;
+            line[*line_length] = '\0';
+            return 1;
+        }
+    }
+
+    /* Match the bounded fgets() contract: an exact-capacity line is only
+     * accepted when EOF follows it. A line ending beyond the buffer is a
+     * malformed/incomplete multipart representation, not a truncated body
+     * silently handed to the boundary parser. */
+    {
+        int next = fgetc(input);
+
+        if (next == EOF) {
+            if (ferror(input))
+                return -1;
+            *line_length     = used;
+            line[*line_length] = '\0';
+            return used == 0 ? 0 : 1;
+        }
+    }
+
+    return -2;
+}
+
+/* MIME parsing has several line-oriented paths that can otherwise spend a
+ * long time in input, header, or part traversal without reaching a generic
+ * scan-limit helper. Keep the shared deadline sticky and make expiry
+ * fail-visible to the outer mailbox result policy. */
+static bool mbox_check_deadline(cli_ctx *ctx)
+{
+    if (cli_checktimelimit(ctx) == CL_SUCCESS)
+        return false;
+
+    cli_mark_scan_incomplete(ctx, "MIME parser reached the configured time limit");
+    return true;
+}
 
 /* Maximum line length according to RFC2821 */
 #define RFC2821LENGTH 1000
@@ -354,6 +496,26 @@ int cli_mbox(const char *dir, cli_ctx *ctx)
         cli_dbgmsg("cli_mbox called with NULL dir\n");
         return CL_ENULLARG;
     }
+    if (ctx == NULL) {
+        cli_dbgmsg("cli_mbox called with NULL context\n");
+        return CL_ENULLARG;
+    }
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "MIME message input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL) {
+        cli_dbgmsg("cli_mbox called with context missing engine\n");
+        return CL_ENULLARG;
+    }
+    if (ctx->options == NULL) {
+        cli_dbgmsg("cli_mbox called with context missing scan options\n");
+        return CL_ENULLARG;
+    }
+    if (ctx->dconf == NULL) {
+        cli_dbgmsg("cli_mbox called with context missing detector configuration\n");
+        return CL_ENULLARG;
+    }
     return cli_parse_mbox(dir, ctx);
 }
 
@@ -412,23 +574,25 @@ static int
 cli_parse_mbox(const char *dir, cli_ctx *ctx)
 {
     int retcode;
+    cl_error_t line_failure = CL_SUCCESS;
     message *body;
     char buffer[RFC2821LENGTH + 1];
     mbox_ctx mctx;
     size_t at   = 0;
+    size_t line_length;
     fmap_t *map = ctx->fmap;
 
     cli_dbgmsg("in mbox()\n");
 
-    if (!fmap_gets(map, buffer, &at, sizeof(buffer))) {
+    if (mbox_check_deadline(ctx))
+        return CL_ETIMEOUT;
+
+    if (!getline_from_mbox(buffer, sizeof(buffer) - 1, map, &at, ctx,
+                            &line_length, &line_failure, false)) {
         /* EOF at the end of the map is an empty message. A nonempty map that
          * could not yield its first line indicates an incomplete read or
          * invalid fmap range and must remain fail-visible. */
-        if (at < map->len) {
-            cli_mark_scan_incomplete(ctx, "MIME message input could not be read completely");
-            return CL_EREAD;
-        }
-        return CL_CLEAN;
+        return line_failure == CL_SUCCESS ? CL_CLEAN : line_failure;
     }
 
 #ifdef CL_THREAD_SAFE
@@ -439,6 +603,8 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
 #ifdef CL_THREAD_SAFE
         pthread_mutex_unlock(&tables_mutex);
 #endif
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME parser tables could not be initialized");
         return CL_EMEM;
     }
 
@@ -455,6 +621,7 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
     mctx.ctx          = ctx;
     mctx.files        = 0;
     mctx.wrkobj       = ctx->this_layer_metadata_json;
+    mctx.message_failure_status = CL_SUCCESS;
 
     /*
      * Is it a UNIX style mbox with more than one
@@ -491,6 +658,8 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
         message *m = messageCreate(); /*Create an empty email */
 
         if (m == NULL) {
+            cli_mark_scan_incomplete(ctx,
+                                     "MIME mailbox message object could not be allocated");
             return CL_EMEM;
         }
 
@@ -500,7 +669,7 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
         messageSetCTX(m, ctx);
 
         do {
-            cli_chomp(buffer);
+            buffer[line_length] = '\0';
             /*if(lastLineWasEmpty && (strncmp(buffer, "From ", 5) == 0) && isalnum(buffer[5])) */
             if (lastLineWasEmpty && (strncmp(buffer, "From ", 5) == 0)) {
                 cli_dbgmsg("Deal with message number %d\n", messagenumber++);
@@ -586,10 +755,17 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
 
                 cli_dbgmsg("Finished processing message\n");
             } else {
-                lastLineWasEmpty = (bool)(buffer[0] == '\0');
+                lastLineWasEmpty = (bool)(line_length == 0);
             }
 
-            if (!headersParsed && buffer[0] == '\0') {
+            if (!headersParsed && memchr(buffer, '\0', line_length) != NULL) {
+                cli_mark_scan_incomplete(ctx,
+                                         "MIME header line contains an embedded NUL");
+                retcode = CL_EPARSE;
+                break;
+            }
+
+            if (!headersParsed && line_length == 0) {
                 bool heuristicFound = false;
 
                 /* Parse headers as soon as their separator arrives. This
@@ -624,19 +800,42 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
                  * Fast track visa to uudecode.
                  * TODO: binhex, yenc
                  */
-                if (uudecodeFile(m, buffer, dir, map, &at) < 0) {
-                    cli_mark_scan_incomplete(ctx, "UUencoded attachment in mail was not terminated or decoded completely");
-                    if (messageAddStr(m, buffer) < 0) {
-                        break;
+                {
+                    int decode_status;
+                    cl_error_t decode_failure = CL_SUCCESS;
+
+                    decode_status = uudecodeFile(m, buffer, dir, map, &at, &decode_failure);
+
+                    if (decode_status < 0) {
+                        if (decode_failure != CL_SUCCESS) {
+                            retcode = decode_failure;
+                            break;
+                        }
+                        if (decode_status == UUDECODE_READ_ERROR) {
+                            retcode = CL_EREAD;
+                            break;
+                        }
+                        if (ctx->scan_timed_out) {
+                            retcode = CL_ETIMEOUT;
+                            break;
+                        }
+                        cli_mark_scan_incomplete(ctx, "UUencoded attachment in mail was not terminated or decoded completely");
+                        if (messageAddStr(m, buffer) < 0) {
+                            break;
+                        }
                     }
                 }
             } else {
                 /* at this point, the \n has been removed */
-                if (messageAddStr(m, buffer) < 0) {
+                if (messageAddBytes(m, (const unsigned char *)buffer, line_length) < 0) {
                     break;
                 }
             }
-        } while (getline_from_mbox(buffer, sizeof(buffer) - 1, map, &at, ctx) != NULL);
+        } while (getline_from_mbox(buffer, sizeof(buffer) - 1, map, &at, ctx,
+                                    &line_length, &line_failure, !headersParsed) != NULL);
+
+        if (retcode == CL_SUCCESS && line_failure != CL_SUCCESS)
+            retcode = line_failure;
 
         if (retcode == CL_SUCCESS) {
             cli_dbgmsg("Extract attachments from email %d\n", messagenumber);
@@ -659,31 +858,60 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
         /*
          * It's a single message, parse the headers then the body
          */
-        if (strncmp(buffer, "P I ", 4) == 0)
+        if (strncmp(buffer, "P I ", 4) == 0) {
             /*
              * CommuniGate Pro format: ignore headers until
              * blank line
              */
-            while (fmap_gets(map, buffer, &at, sizeof(buffer)) &&
-                   (strchr("\r\n", buffer[0]) == NULL)) {
-                ;
+            while (1) {
+                if (mbox_check_deadline(ctx)) {
+                    retcode = CL_ETIMEOUT;
+                    break;
+                }
+                if (!fmap_gets(map, buffer, &at, sizeof(buffer))) {
+                    if (at < map->len) {
+                        cli_mark_scan_incomplete(ctx, "MIME message input could not be read completely");
+                        retcode = CL_EREAD;
+                    }
+                    break;
+                }
+                if (strchr("\r\n", buffer[0]) != NULL)
+                    break;
             }
+        }
         /* getline_from_mbox could be using unlocked_stdio(3),
          * so lock file here */
         /*
          * Ignore any blank lines at the top of the message
          */
-        while (strchr("\r\n", buffer[0]) &&
-               (getline_from_mbox(buffer, sizeof(buffer) - 1, map, &at, ctx) != NULL)) {
+        /* Preserve the explicit byte length from the bounded line reader;
+         * strlen() would hide an embedded NUL in the first MIME header. */
+        line_length = mbox_line_content_length((const unsigned char *)buffer, line_length);
+        buffer[line_length] = '\0';
+        while ((line_length == 0) &&
+               (getline_from_mbox(buffer, sizeof(buffer) - 1, map, &at, ctx,
+                                  &line_length, &line_failure, true) != NULL)) {
+            buffer[line_length] = '\0';
             ;
         }
+
+        if (retcode == CL_SUCCESS && line_failure != CL_SUCCESS)
+            retcode = line_failure;
 
         buffer[sizeof(buffer) - 1] = '\0';
 
         bool heuristicFound = false;
-        body                = parseEmailFile(map, &at, rfc821, buffer, dir, ctx, &heuristicFound);
-        if (heuristicFound) {
-            retcode = CL_VIRUS;
+        cl_error_t parse_status = CL_SUCCESS;
+        body                = NULL;
+        if (retcode == CL_SUCCESS) {
+            body = parseEmailFile(map, &at, rfc821, buffer, line_length, dir, ctx, &heuristicFound, &parse_status);
+            if (heuristicFound) {
+                retcode = CL_VIRUS;
+            } else if (parse_status != CL_SUCCESS) {
+                retcode = parse_status;
+            } else if (ctx->scan_timed_out) {
+                retcode = CL_ETIMEOUT;
+            }
         }
     }
 
@@ -728,11 +956,20 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
             }
         }
 
-        if (body->isTruncated && retcode == CL_SUCCESS) {
-            cli_append_potentially_unwanted_if_heur_exceedsmax(
-                ctx, "Heuristics.Limits.Exceeded.MailMaterialization", CL_EMAXSIZE);
-            retcode = CL_EMAXSIZE;
+        if (body->isTruncated) {
+            const cl_error_t materialization_status =
+                messageGetMaterializationStatus(body);
+
+            if (materialization_status != CL_SUCCESS &&
+                (retcode == CL_SUCCESS || retcode == CL_EFORMAT))
+                retcode = materialization_status;
+            else if (retcode == CL_SUCCESS) {
+                cli_append_potentially_unwanted_if_heur_exceedsmax(
+                    ctx, "Heuristics.Limits.Exceeded.MailMaterialization", CL_EMAXSIZE);
+                retcode = CL_EMAXSIZE;
+            }
         }
+
         /*
          * Tidy up and quit
          */
@@ -742,7 +979,16 @@ cli_parse_mbox(const char *dir, cli_ctx *ctx)
     /* A parser may have already scanned a child successfully after skipping
      * required input. Do not allow that sticky state to collapse into a
      * clean mailbox result while unwinding to cli_scanmail(). */
-    if ((retcode == CL_SUCCESS) && ctx->scan_incomplete)
+    if ((retcode != CL_VIRUS) && ctx->scan_timed_out)
+        retcode = CL_ETIMEOUT;
+    else if ((retcode == CL_SUCCESS || retcode == CL_EFORMAT || retcode == CL_EPARSE) &&
+             mctx.message_failure_status != CL_SUCCESS)
+        retcode = mctx.message_failure_status;
+    else if ((retcode == CL_SUCCESS || retcode == CL_EFORMAT || retcode == CL_EPARSE) &&
+             ctx->limit_exceeded && ctx->limit_exceeded_result != CL_SUCCESS &&
+             ctx->limit_exceeded_result != CL_VERIFIED)
+        retcode = ctx->limit_exceeded_result;
+    else if ((retcode == CL_SUCCESS) && ctx->scan_incomplete)
         retcode = CL_EPARSE;
 
     cli_dbgmsg("cli_mbox returning %d\n", retcode);
@@ -763,7 +1009,7 @@ typedef struct _ReadStruct {
 static ReadStruct *
 appendReadStruct(ReadStruct *rs, const char *const buffer)
 {
-    if (NULL == rs) {
+    if (NULL == rs || NULL == buffer || rs->bufferLen > READ_STRUCT_BUFFER_LEN) {
         cli_dbgmsg("appendReadStruct: Invalid argument\n");
         goto done;
     }
@@ -797,7 +1043,7 @@ getMallocedBufferFromList(const ReadStruct *head)
 {
 
     const ReadStruct *rs = head;
-    int bufferLen        = 1;
+    size_t bufferLen      = 1;
     char *working        = NULL;
     char *ret            = NULL;
 
@@ -894,6 +1140,8 @@ hitLineFoldCnt(const char *const line, size_t *lineFoldCnt, cli_ctx *ctx, bool *
                 cli_append_potentially_unwanted(ctx, "Heuristics.Limits.Exceeded.EmailLineFoldCnt");
                 *heuristicFound = true;
             }
+            cli_mark_scan_incomplete(ctx,
+                                     "MIME parser exceeded the configured folded-header limit");
 
             return true;
         }
@@ -910,6 +1158,8 @@ haveTooManyHeaderBytes(size_t totalLen, cli_ctx *ctx, bool *heuristicFound)
             cli_append_potentially_unwanted(ctx, "Heuristics.Limits.Exceeded.EmailHeaderBytes");
             *heuristicFound = true;
         }
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME parser exceeded the configured header-byte limit");
 
         return true;
     }
@@ -925,6 +1175,8 @@ haveTooManyEmailHeaders(size_t totalHeaderCnt, cli_ctx *ctx, bool *heuristicFoun
             cli_append_potentially_unwanted(ctx, "Heuristics.Limits.Exceeded.EmailHeaders");
             *heuristicFound = true;
         }
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME parser exceeded the configured header-count limit");
 
         return true;
     }
@@ -936,10 +1188,19 @@ haveTooManyMIMEPartsPerMessage(size_t mimePartCnt, cli_ctx *ctx, mbox_status *rc
 {
 
     if (mimePartCnt >= HEURISTIC_EMAIL_MAX_MIME_PARTS_PER_MESSAGE) {
-        if (SCAN_HEURISTIC_EXCEEDS_MAX) {
-            cli_append_potentially_unwanted(ctx, "Heuristics.Limits.Exceeded.EmailMIMEPartsPerMessage");
+        if (SCAN_HEURISTIC_EXCEEDS_MAX)
             *rc = VIRUS;
-        }
+
+        /* Record the parser bound as a configured limit even when the
+         * optional heuristic alert is disabled or filtered. Otherwise a
+         * skipped MIME child is reported as generic unsupported work and the
+         * public API loses the exact limit outcome. */
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME parser exceeded the configured MIME-part limit");
+        cli_append_potentially_unwanted_if_heur_exceedsmax(
+            ctx, "Heuristics.Limits.Exceeded.EmailMIMEPartsPerMessage", CL_EMAXFILES);
+        if (*rc == OK)
+            *rc = FAIL;
 
         return true;
     }
@@ -955,6 +1216,8 @@ haveTooManyMIMEArguments(size_t argCnt, cli_ctx *ctx, bool *heuristicFound)
             cli_append_potentially_unwanted(ctx, "Heuristics.Limits.Exceeded.EmailMIMEArguments");
             *heuristicFound = true;
         }
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME parser exceeded the configured MIME-argument limit");
 
         return true;
     }
@@ -969,7 +1232,7 @@ haveTooManyMIMEArguments(size_t argCnt, cli_ctx *ctx, bool *heuristicFound)
  * handled ungracefully...
  */
 static message *
-parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *firstLine, const char *dir, cli_ctx *ctx, bool *heuristicFound)
+parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *firstLine, size_t firstLineLength, const char *dir, cli_ctx *ctx, bool *heuristicFound, cl_error_t *failure_status)
 {
     bool inHeader     = true;
     bool bodyIsEmpty  = true;
@@ -983,33 +1246,53 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
     int err                 = 1;
     size_t totalHeaderBytes = 0;
     size_t totalHeaderCnt   = 0;
+    size_t first_line_len;
+    size_t line_length;
 
     size_t lineFoldCnt = 0;
 
     *heuristicFound = false;
+    if (failure_status)
+        *failure_status = CL_SUCCESS;
 
     ReadStruct *head = NULL;
     ReadStruct *curr = NULL;
     cli_dbgmsg("parseEmailFile\n");
 
     ret = messageCreate();
-    if (ret == NULL)
+    if (ret == NULL) {
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME message body object could not be allocated");
         return NULL;
+    }
     messageSetCTX(ret, ctx);
 
     CLI_CALLOC_OR_GOTO_DONE(head, 1, sizeof(ReadStruct));
     curr = head;
 
-    strncpy(buffer, firstLine, sizeof(buffer) - 1);
+    first_line_len = MIN(firstLineLength, sizeof(buffer) - 1U);
+    memcpy(buffer, firstLine, first_line_len);
+    buffer[first_line_len] = '\0';
+    line_length           = first_line_len;
     do {
         const char *line;
 
-        (void)cli_chomp(buffer);
+        if (mbox_check_deadline(ctx))
+            break;
 
-        if (buffer[0] == '\0')
+        buffer[line_length] = '\0';
+
+        if (line_length == 0)
             line = NULL;
         else
             line = buffer;
+
+        if (inHeader && memchr(buffer, '\0', line_length) != NULL) {
+            cli_mark_scan_incomplete(ctx,
+                                     "MIME header line contains an embedded NUL");
+            ret->isTruncated = true;
+            break;
+        }
 
         if (doContinueMultipleEmptyOptions(line, &lastWasOnlySemi)) {
             continue;
@@ -1059,7 +1342,11 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
                     if (head->bufferLen) {
                         char *header     = getMallocedBufferFromList(head);
                         int needContinue = 0;
-                        CLI_VERIFY_POINTER_OR_GOTO_DONE(header);
+                        if (header == NULL) {
+                            cli_mark_scan_incomplete(ctx,
+                                                     "MIME header line could not be materialized");
+                            goto done;
+                        }
 
                         totalHeaderCnt++;
                         if (haveTooManyEmailHeaders(totalHeaderCnt, ctx, heuristicFound)) {
@@ -1147,25 +1434,45 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
                     }
                     curr = appendReadStruct(curr, line);
                     if (NULL == curr) {
-                        if (ret) {
-                            ret->isTruncated = true;
-                        }
+                        cli_mark_scan_incomplete(ctx,
+                                                 "MIME header read structure could not be allocated");
+                        ret->isTruncated = true;
                         break;
                     }
                 } else if (line != NULL) {
                     curr = appendReadStruct(curr, line);
+                    if (NULL == curr) {
+                        cli_mark_scan_incomplete(ctx,
+                                                 "MIME header read structure could not be allocated");
+                        ret->isTruncated = true;
+                        break;
+                    }
                 } else {
                     lineAdded = false;
                 }
 
                 if (lineAdded) {
-                    totalHeaderBytes += strlen(line);
+                    const size_t line_len = strlen(line);
+
+                    if (line_len > SIZE_MAX - totalHeaderBytes) {
+                        cli_mark_scan_incomplete(ctx,
+                                                 "MIME message header size exceeded native representation");
+                        break;
+                    }
+                    totalHeaderBytes += line_len;
                     if (haveTooManyHeaderBytes(totalHeaderBytes, ctx, heuristicFound)) {
                         break;
                     }
                 }
 
-                if ((lookahead = fmap_need_off_once(map, *at, 1))) {
+                lookahead = fmap_need_off_once(map, *at, 1);
+                if (lookahead == NULL && *at < map->len) {
+                    cli_mark_scan_incomplete(ctx, "MIME message header lookahead could not be read completely");
+                    if (failure_status)
+                        *failure_status = CL_EREAD;
+                    break;
+                }
+                if (lookahead) {
                     /*
                      * Section B.2 of RFC822 says TAB or
                      * SPACE means a continuation of the
@@ -1184,7 +1491,11 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
                 {
                     char *header     = getMallocedBufferFromList(head); /*This is the issue */
                     int needContinue = 0;
-                    CLI_VERIFY_POINTER_OR_GOTO_DONE(header);
+                    if (header == NULL) {
+                        cli_mark_scan_incomplete(ctx,
+                                                 "MIME header line could not be materialized");
+                        goto done;
+                    }
 
                     needContinue = (header[strlen(header) - 1] == ';');
                     if (0 == needContinue) {
@@ -1218,7 +1529,24 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
              * TODO: binhex, yenc
              */
             bodyIsEmpty = false;
-            if (uudecodeFile(ret, line, dir, map, at) < 0) {
+            int decode_status;
+            cl_error_t decode_failure = CL_SUCCESS;
+
+            decode_status = uudecodeFile(ret, line, dir, map, at, &decode_failure);
+
+            if (decode_status < 0) {
+                if (decode_failure != CL_SUCCESS) {
+                    if (failure_status)
+                        *failure_status = decode_failure;
+                    break;
+                }
+                if (ctx->scan_timed_out)
+                    break;
+                if (decode_status == UUDECODE_READ_ERROR) {
+                    if (failure_status)
+                        *failure_status = CL_EREAD;
+                    break;
+                }
                 cli_mark_scan_incomplete(ctx, "UUencoded attachment in mail was not terminated or decoded completely");
                 if (messageAddStr(ret, line) < 0) {
                     ret->isTruncated = true;
@@ -1253,15 +1581,19 @@ parseEmailFile(fmap_t *map, size_t *at, const table_t *rfc821, const char *first
                 lastBodyLineWasBlank = false;
             }
 
-            if (messageAddStr(ret, line) < 0) {
+            if (messageAddBytes(ret, (const unsigned char *)line, line_length) < 0) {
                 ret->isTruncated = true;
                 break;
             }
         }
-    } while (getline_from_mbox(buffer, sizeof(buffer) - 1, map, at, ctx) != NULL);
+    } while (getline_from_mbox(buffer, sizeof(buffer) - 1, map, at, ctx,
+                               &line_length, failure_status, inHeader) != NULL);
 
     err = 0;
 done:
+    if (head == NULL)
+        cli_mark_scan_incomplete(ctx,
+                                 "MIME header read list could not be allocated");
     if (err) {
         cli_errmsg("parseEmailFile: ERROR parsing file\n");
         ret->isTruncated = true;
@@ -1322,13 +1654,19 @@ parseEmailHeaders(message *m, const table_t *rfc821, bool *heuristicFound)
         return NULL;
 
     ret = messageCreate();
-    if (ret != NULL) {
-        messageSetCTX(ret, m->ctx);
-        ret->isTruncated = m->isTruncated;
+    if (ret == NULL) {
+        cli_mark_scan_incomplete(m->ctx,
+                                 "MIME parsed-header object could not be allocated");
+        return NULL;
     }
+    messageSetCTX(ret, m->ctx);
+    ret->isTruncated = m->isTruncated;
 
     for (t = messageGetBody(m); t; t = t->t_next) {
         const char *line;
+
+        if (mbox_check_deadline(m->ctx))
+            break;
 
         if (t->t_line)
             line = lineGetData(t->t_line);
@@ -1397,13 +1735,43 @@ parseEmailHeaders(message *m, const table_t *rfc821, bool *heuristicFound)
                                 anyHeadersFound = usefulHeader(commandNumber, cmd);
                             continue;
                     }
-                    fullline       = cli_safer_strdup(line);
-                    fulllinelength = strlen(line) + 1;
-                } else if (line) {
-                    fulllinelength += strlen(line) + 1;
-                    ptr = cli_max_realloc(fullline, fulllinelength);
-                    if (ptr == NULL)
+                    {
+                        const size_t line_len = strlen(line);
+
+                        if (line_len == SIZE_MAX) {
+                            cli_mark_scan_incomplete(m->ctx,
+                                                     "MIME header line size exceeded native representation");
+                            continue;
+                        }
+                        fullline       = cli_safer_strdup(line);
+                        fulllinelength = line_len + 1U;
+                    }
+                    if (fullline == NULL) {
+                        cli_mark_scan_incomplete(m->ctx,
+                                                 "MIME header line could not be allocated");
                         continue;
+                    }
+                } else if (line) {
+                    const size_t line_len = strlen(line);
+
+                    if (line_len == SIZE_MAX || fulllinelength > SIZE_MAX - line_len - 1U) {
+                        cli_mark_scan_incomplete(m->ctx,
+                                                 "MIME folded header size exceeded native representation");
+                        free(fullline);
+                        fullline       = NULL;
+                        fulllinelength = 0;
+                        continue;
+                    }
+                    fulllinelength += line_len + 1U;
+                    ptr = cli_max_realloc(fullline, fulllinelength);
+                    if (ptr == NULL) {
+                        cli_mark_scan_incomplete(m->ctx,
+                                                 "MIME folded header could not be allocated");
+                        free(fullline);
+                        fullline       = NULL;
+                        fulllinelength = 0;
+                        continue;
+                    }
                     fullline = ptr;
                     cli_strlcat(fullline, line, fulllinelength);
                 } else {
@@ -1441,15 +1809,24 @@ parseEmailHeaders(message *m, const table_t *rfc821, bool *heuristicFound)
                 if (haveTooManyEmailHeaders(totalHeaderCnt, m->ctx, heuristicFound)) {
                     break;
                 }
-                if (parseEmailHeader(ret, fullline, rfc821, m->ctx, heuristicFound) < 0) {
-                    continue;
-                }
-                if (*heuristicFound) {
-                    break;
-                }
+                {
+                    const int header_status =
+                        parseEmailHeader(ret, fullline, rfc821, m->ctx, heuristicFound);
 
-                free(fullline);
-                fullline = NULL;
+                    /* A failed or heuristic header is terminal for this
+                     * assembled header, but neither outcome owns the
+                     * temporary buffer. Reset it before continuing so the
+                     * next physical header cannot be appended to stale
+                     * state, and so an error path cannot leak the buffer. */
+                    free(fullline);
+                    fullline       = NULL;
+                    fulllinelength = 0;
+
+                    if (header_status < 0)
+                        continue;
+                    if (*heuristicFound)
+                        break;
+                }
             }
         } else {
             if (bodyIsEmpty) {
@@ -1472,6 +1849,13 @@ parseEmailHeaders(message *m, const table_t *rfc821, bool *heuristicFound)
             messageMoveText(ret, t, m);
             break;
         }
+    }
+
+    if (m->ctx && m->ctx->scan_timed_out) {
+        if (fullline)
+            free(fullline);
+        messageDestroy(ret);
+        return NULL;
     }
 
     if (fullline) {
@@ -1516,6 +1900,12 @@ parseEmailHeader(message *m, const char *line, const table_t *rfc821, cli_ctx *c
     const char *separator;
     char *cmd, *copy, tokenseparator[2];
 
+    if (line == NULL) {
+        cli_dbgmsg("parseEmailHeader: header line is missing\n");
+        cli_mark_scan_incomplete(ctx, "MIME header line is unavailable");
+        return -1;
+    }
+
     cli_dbgmsg("parseEmailHeader '%s'\n", line);
 
     /*
@@ -1536,6 +1926,8 @@ parseEmailHeader(message *m, const char *line, const table_t *rfc821, cli_ctx *c
         /* an RFC checker would return -1 here */
         copy = cli_safer_strdup(line);
         if (NULL == copy) {
+            cli_mark_scan_incomplete(ctx,
+                                     "MIME header command could not be allocated");
             goto done;
         }
     }
@@ -1606,6 +1998,11 @@ static const struct key_entry mhtml_comment_keys[] = {
     {"w:latentstyles", "LatentStyles", MSXML_IGNORE_ELEM}};
 static size_t num_mhtml_comment_keys = sizeof(mhtml_comment_keys) / sizeof(struct key_entry);
 
+/* MHTML comments are metadata only. Keep the legacy in-memory XML reader from
+ * turning an attacker-sized comment into an unaccounted contiguous allocation
+ * or an int-sized length conversion. */
+#define MHTML_COMMENT_XML_MAX_SIZE (64U * 1024U * 1024U)
+
 /*
  * The related multipart root HTML file comment parsing wrapper.
  *
@@ -1616,29 +2013,55 @@ static cl_error_t parseMHTMLComment(const char *comment, cli_ctx *ctx, void *wrk
 {
     cl_error_t ret = CL_SUCCESS;
 
-    const char *xmlsrt, *xmlend;
+    const char *xmlsrt, *xmlend, *search;
+    size_t comment_len, remaining, xml_offset, xml_remaining, fragment_len;
     xmlTextReaderPtr reader;
 
     UNUSEDPARAM(cbdata);
     UNUSEDPARAM(wrkjobj);
 
-    xmlend = comment;
-    while ((xmlsrt = strstr(xmlend, "<xml>"))) {
-        xmlend = strstr(xmlsrt, "</xml>");
+    if (comment == NULL) {
+        cli_dbgmsg("parseMHTMLComment: comment value is missing\n");
+        cli_mark_scan_incomplete(ctx, "MHTML comment XML value was unavailable");
+        return CL_EPARSE;
+    }
+
+    comment_len = CLI_STRNLEN(comment, (size_t)MHTML_COMMENT_XML_MAX_SIZE + 1U);
+    if (comment_len > MHTML_COMMENT_XML_MAX_SIZE) {
+        cli_dbgmsg("parseMHTMLComment: comment exceeds bounded metadata limit\n");
+        cli_mark_scan_incomplete(ctx, "MHTML comment XML exceeds bounded metadata limit");
+        return CL_ERESOURCE;
+    }
+
+    search    = comment;
+    remaining = comment_len;
+    while ((xmlsrt = CLI_STRNSTR(search, "<xml>", remaining)) != NULL) {
+        xml_offset   = (size_t)(xmlsrt - comment);
+        xml_remaining = comment_len - xml_offset;
+        xmlend       = CLI_STRNSTR(xmlsrt + sizeof("<xml>") - 1U, "</xml>",
+                             xml_remaining - (sizeof("<xml>") - 1U));
         if (xmlend == NULL) {
             cli_dbgmsg("parseMHTMLComment: unbounded xml tag\n");
             cli_mark_scan_incomplete(ctx, "MHTML comment XML element was not terminated");
             return CL_EPARSE;
         }
 
-        reader = xmlReaderForMemory(xmlsrt, xmlend - xmlsrt + 6, "comment.xml", NULL, CLAMAV_MIN_XMLREADER_FLAGS);
+        fragment_len = (size_t)(xmlend - xmlsrt) + (sizeof("</xml>") - 1U);
+        if (fragment_len > INT_MAX) {
+            cli_dbgmsg("parseMHTMLComment: XML fragment exceeds reader length limit\n");
+            cli_mark_scan_incomplete(ctx, "MHTML comment XML fragment exceeds reader length limit");
+            return CL_ERESOURCE;
+        }
+
+        reader = xmlReaderForMemory(xmlsrt, (int)fragment_len, "comment.xml", NULL, CLAMAV_MIN_XMLREADER_FLAGS);
         if (!reader) {
             cli_dbgmsg("parseMHTMLComment: cannot initialize xmlReader\n");
 
             cli_mark_scan_incomplete(ctx, "MHTML comment XML reader could not be initialized");
 
-            if (ctx->this_layer_metadata_json != NULL)
-                (void)cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_XML_READER_MEM");
+            if (ctx->this_layer_metadata_json != NULL &&
+                cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_XML_READER_MEM") != CL_SUCCESS)
+                cli_mark_scan_incomplete(ctx, "MHTML XML-reader memory error metadata could not be recorded");
 
             return CL_EPARSE; // libxml2 failed!
         }
@@ -1653,6 +2076,9 @@ static cl_error_t parseMHTMLComment(const char *comment, cli_ctx *ctx, void *wrk
         xmlFreeTextReader(reader);
         if (ret != CL_SUCCESS)
             return ret;
+
+        search    = xmlend + (sizeof("</xml>") - 1U);
+        remaining = comment_len - (size_t)(search - comment);
     }
     return ret;
 }
@@ -1676,6 +2102,7 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
     xmlTextReaderPtr reader;
     int ret        = CL_SUCCESS;
     mbox_status rc = OK;
+    mbox_status metadata_rc = OK;
     json_object *rhtml;
 
     cli_dbgmsg("in parseRootMHTML\n");
@@ -1696,10 +2123,16 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
         input_fb       = m->body_spool;
         borrowed_input = true;
         if (input_fb->isIncomplete || input_fb->fp == NULL || input_fb->fullname == NULL ||
-            fflush(input_fb->fp) != 0)
+            fflush(input_fb->fp) != 0) {
+            mbox_record_message_failure(mctx, m,
+                                        "MHTML root HTML input could not be materialized completely");
             input_fb = NULL;
+        }
     } else if (m != NULL) {
         input_fb = messageToFileblob(m, mctx->dir, 0);
+        if (input_fb == NULL)
+            mbox_record_message_failure(mctx, m,
+                                        "MHTML root HTML input could not be materialized completely");
     } else { /* t != NULL */
         input_fb = fileblobCreate();
         if (input_fb != NULL) {
@@ -1730,8 +2163,9 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
 
         cli_mark_scan_incomplete(ctx, "MHTML root HTML document could not be parsed completely");
 
-        if (ctx->this_layer_metadata_json != NULL)
-            (void)cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_HTML_READ");
+        if (ctx->this_layer_metadata_json != NULL &&
+            cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_HTML_READ") != CL_SUCCESS)
+            cli_mark_scan_incomplete(ctx, "MHTML HTML-read error metadata could not be recorded");
 
         if (!borrowed_input)
             fileblobDestructiveDestroy(input_fb);
@@ -1740,10 +2174,25 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
 
     if (mctx->wrkobj) {
         rhtml = cli_jsonobj(mctx->wrkobj, "RootHTML");
-        if (rhtml != NULL) {
+        if (rhtml == NULL) {
+            mbox_record_json_failure(mctx, &metadata_rc,
+                                     "MHTML root HTML metadata object could not be allocated");
+        } else {
+            const char *encoding = (const char *)htmlGetMetaEncoding(htmlDoc);
+
             /* MHTML-specific properties */
-            cli_jsonstr(rhtml, "Encoding", (const char *)htmlGetMetaEncoding(htmlDoc));
-            cli_jsonint(rhtml, "CompressMode", xmlGetDocCompressMode(htmlDoc));
+            if (encoding != NULL) {
+                mbox_record_json_status(mctx, &metadata_rc,
+                                        cli_jsonstr(rhtml, "Encoding", encoding),
+                                        "MHTML root HTML encoding metadata could not be recorded");
+            } else {
+                mbox_record_json_status(mctx, &metadata_rc,
+                                        cli_jsonnull(rhtml, "Encoding"),
+                                        "MHTML root HTML encoding metadata could not be recorded");
+            }
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonint(rhtml, "CompressMode", xmlGetDocCompressMode(htmlDoc)),
+                                    "MHTML root HTML compression metadata could not be recorded");
         }
     }
 
@@ -1753,8 +2202,9 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
 
         cli_mark_scan_incomplete(ctx, "MHTML root HTML XML reader could not be initialized");
 
-        if (ctx->this_layer_metadata_json != NULL)
-            (void)cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_XML_READER_IO");
+        if (ctx->this_layer_metadata_json != NULL &&
+            cli_json_parse_error(ctx->this_layer_metadata_json, "MHTML_ERROR_XML_READER_IO") != CL_SUCCESS)
+            cli_mark_scan_incomplete(ctx, "MHTML XML-reader error metadata could not be recorded");
 
         if (!borrowed_input)
             fileblobDestructiveDestroy(input_fb);
@@ -1788,6 +2238,9 @@ parseRootMHTML(mbox_ctx *mctx, message *m, text *t)
             cli_mark_scan_incomplete(ctx, "MHTML root HTML parser did not complete");
             rc = FAIL;
     }
+
+    if ((rc == OK || rc == OK_ATTACHMENTS_NOT_SAVED) && metadata_rc != OK)
+        rc = metadata_rc;
 
     xmlTextReaderClose(reader);
     xmlFreeTextReader(reader);
@@ -1879,6 +2332,11 @@ scanStreamedRelatedParts(streamed_mime_part *parts, mbox_ctx *mctx,
         const mime_type type = entry->part ? messageGetMimeType(entry->part) : NOMIME;
         const char *subtype = entry->part ? messageGetMimeSubtype(entry->part) : NULL;
 
+        if (mbox_check_deadline(mctx->ctx)) {
+            result = FAIL;
+            break;
+        }
+
         if (type == TEXT) {
             if (subtype && strcasecmp(subtype, "html") == 0) {
                 root = entry->part;
@@ -1899,6 +2357,11 @@ scanStreamedRelatedParts(streamed_mime_part *parts, mbox_ctx *mctx,
 
     for (entry = parts; entry != NULL; entry = entry->next) {
         mbox_status part_rc;
+
+        if (mbox_check_deadline(mctx->ctx)) {
+            result = FAIL;
+            break;
+        }
 
         if (entry->part == NULL)
             continue;
@@ -1937,11 +2400,15 @@ static mbox_status parseMultipartBodySpool(message *mainMessage, mbox_ctx *mctx,
     mbox_status result = OK;
     bool saw_boundary  = false;
     bool closed        = false;
+    size_t mime_part_count = 0;
     const char *main_subtype;
     bool is_related;
-    char line[4096];
+    unsigned char line[4096];
 
     if (mainMessage == NULL || mctx == NULL || mainMessage->body_spool == NULL)
+        return FAIL;
+
+    if (mbox_check_deadline(mctx->ctx))
         return FAIL;
 
     main_subtype = messageGetMimeSubtype(mainMessage);
@@ -1973,18 +2440,36 @@ static mbox_status parseMultipartBodySpool(message *mainMessage, mbox_ctx *mctx,
         goto done;
     }
 
-    while (fgets(line, sizeof(line), input) != NULL) {
-        size_t line_len = strlen(line);
+    for (;;) {
+        size_t line_len;
+        size_t content_len;
+        int read_status = read_mime_spool_line(input, line, sizeof(line), &line_len);
+        bool string_line;
 
-        if (line_len == sizeof(line) - 1 && line[line_len - 1] != '\n' && !feof(input)) {
-            cli_mark_scan_incomplete(mctx->ctx,
-                                     "Multipart boundary line exceeded the streaming buffer");
+        if (read_status == 0)
+            break;
+        if (read_status < 0) {
+            if (read_status == -2)
+                cli_mark_scan_incomplete(mctx->ctx,
+                                         "Multipart boundary line exceeded the streaming buffer");
+            else
+                cli_mark_scan_incomplete(mctx->ctx,
+                                         "Multipart body spool read failed");
             result = FAIL;
             break;
         }
-        cli_chomp(line);
 
-        if (boundaryEnd(line, boundary)) {
+        if (mbox_check_deadline(mctx->ctx)) {
+            result = FAIL;
+            break;
+        }
+
+        content_len = mbox_line_content_length(line, line_len);
+        string_line = (memchr(line, '\0', content_len) == NULL);
+        if (string_line)
+            line[content_len] = '\0';
+
+        if (string_line && boundaryEnd((const char *)line, boundary)) {
             mbox_status part_rc;
 
             if (headers != NULL) {
@@ -2017,8 +2502,23 @@ static mbox_status parseMultipartBodySpool(message *mainMessage, mbox_ctx *mctx,
             break;
         }
 
-        if (boundaryStart(line, boundary)) {
+        if (string_line && boundaryStart((const char *)line, boundary)) {
             mbox_status part_rc;
+
+            /* Keep the streaming multipart path subject to the same
+             * per-message part bound as the legacy line-list path. Without
+             * this check a related message could queue an arbitrary number
+             * of disk-backed child spools before MaxFiles or the shared
+             * temporary quota had a chance to stop it. */
+            if (mime_part_count == SIZE_MAX) {
+                cli_mark_scan_incomplete(mctx->ctx,
+                                         "MIME multipart part count exceeded its native representation");
+                result = FAIL;
+                break;
+            }
+            mime_part_count++;
+            if (haveTooManyMIMEPartsPerMessage(mime_part_count, mctx->ctx, &result))
+                break;
 
             if (is_related) {
                 if (queueStreamedMimePart(&parts_head, &parts_tail, &part, mctx->ctx) < 0) {
@@ -2063,13 +2563,19 @@ static mbox_status parseMultipartBodySpool(message *mainMessage, mbox_ctx *mctx,
             continue; /* MIME preamble. */
 
         if (headers != NULL) {
-            if (messageAddStr(headers, (line[0] == '\0') ? NULL : line) < 0) {
+            if (!string_line) {
+                cli_mark_scan_incomplete(mctx->ctx,
+                                         "Multipart part header contains an embedded NUL");
+                result = FAIL;
+                break;
+            }
+            if (messageAddStr(headers, (content_len == 0) ? NULL : (const char *)line) < 0) {
                 cli_mark_scan_incomplete(mctx->ctx,
                                          "Multipart part headers could not be materialized");
                 result = FAIL;
                 break;
             }
-            if (line[0] == '\0') {
+            if (content_len == 0) {
                 bool heuristicFound = false;
                 message *parsed     = parseEmailHeaders(headers, mctx->rfc821Table,
                                                         &heuristicFound);
@@ -2093,7 +2599,9 @@ static mbox_status parseMultipartBodySpool(message *mainMessage, mbox_ctx *mctx,
                 }
                 part = parsed;
             }
-        } else if (part == NULL || messageAddStr(part, (line[0] == '\0') ? NULL : line) < 0) {
+        } else if (part == NULL ||
+                   messageAddBytes(part, (content_len == 0) ? NULL : line,
+                                   content_len) < 0) {
             cli_mark_scan_incomplete(mctx->ctx,
                                      "Multipart part body could not be spooled");
             result = FAIL;
@@ -2201,6 +2709,9 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
         return FAIL;
     }
 
+    if (mbox_check_deadline(mctx->ctx))
+        return FAIL;
+
     cli_dbgmsg("in parseEmailBody, %u files saved so far\n",
                mctx->files);
 
@@ -2235,11 +2746,12 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
      * ordinary and encapsulated bodies are scanned from their completed spool. */
     if (mainMessage && messageHasBodySpool(mainMessage)) {
         const mime_type streamed_type = messageGetMimeType(mainMessage);
+        const char *streamed_subtype  = messageGetMimeSubtype(mainMessage);
 
         if (streamed_type == MULTIPART) {
             rc = parseMultipartBodySpool(mainMessage, mctx, recursion_level);
         } else if (streamed_type == MESSAGE &&
-                   strcasecmp(messageGetMimeSubtype(mainMessage), "partial") == 0) {
+                   streamed_subtype && strcasecmp(streamed_subtype, "partial") == 0) {
             if (mctx->ctx->options->mail & CL_SCAN_MAIL_PARTIAL_MESSAGE) {
                 const int partial_rc = rfc1341(mctx, mainMessage);
 
@@ -2258,12 +2770,29 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                                          "Partial MIME message support is disabled");
                 rc = FAIL;
             }
+        } else if (streamed_type == MESSAGE &&
+                   (!streamed_subtype ||
+                    (strcasecmp(streamed_subtype, "rfc822") != 0 &&
+                     strcasecmp(streamed_subtype, "delivery-status") != 0 &&
+                     strcasecmp(streamed_subtype, "disposition-notification") != 0))) {
+            if (streamed_subtype && strcasecmp(streamed_subtype, "external-body") == 0)
+                cli_warnmsg("Attempt to send Content-type message/external-body trapped\n");
+            else
+                cli_warnmsg("Unsupported message format `%s' - if you believe this is an error, submit it to www.clamav.net\n",
+                            streamed_subtype ? streamed_subtype : "(missing subtype)");
+            cli_mark_scan_incomplete(mctx->ctx,
+                                     streamed_subtype && strcasecmp(streamed_subtype, "external-body") == 0
+                                         ? "External-body MIME content cannot be inspected locally"
+                                         : "Unsupported MIME message format could not be inspected");
+            rc = FAIL;
         } else {
             if (doPhishingScan && (streamed_type == NOMIME || streamed_type == TEXT))
                 checkURLs(mainMessage, mctx, &rc, streamed_type == TEXT);
 
             fb = messageToFileblob(mainMessage, mctx->dir, 1);
             if (fb == NULL) {
+                mbox_record_message_failure(mctx, mainMessage,
+                                            "MIME body could not be exported completely from its spool");
                 rc = FAIL;
             } else if (streamed_type == MESSAGE && !fb->isNotEmpty) {
                 cli_mark_scan_incomplete(mctx->ctx,
@@ -2302,17 +2831,37 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
         mimeSubtype = messageGetMimeSubtype(mainMessage);
 
         if (mctx->wrkobj != NULL) {
-            mctx->wrkobj = cli_jsonobj(mctx->wrkobj, "Body");
-            cli_jsonstr(mctx->wrkobj, "MimeType", getMimeTypeStr(mimeType));
-            cli_jsonstr(mctx->wrkobj, "MimeSubtype", mimeSubtype);
-            cli_jsonstr(mctx->wrkobj, "EncodingType", getEncTypeStr(messageGetEncoding(mainMessage)));
-            cli_jsonstr(mctx->wrkobj, "Disposition", messageGetDispositionType(mainMessage));
-            if (messageHasFilename(mainMessage)) {
-                char *filename = messageGetFilename(mainMessage);
-                cli_jsonstr(mctx->wrkobj, "Filename", filename);
-                free(filename);
+            json_object *bodyobj = cli_jsonobj(mctx->wrkobj, "Body");
+
+            if (bodyobj == NULL) {
+                mbox_record_json_failure(mctx, &rc,
+                                         "MIME body metadata object could not be allocated");
+                mctx->wrkobj = NULL;
             } else {
-                cli_jsonstr(mctx->wrkobj, "Filename", "(inline)");
+                mctx->wrkobj = bodyobj;
+                mbox_record_json_status(mctx, &rc,
+                                        cli_jsonstr(mctx->wrkobj, "MimeType", getMimeTypeStr(mimeType)),
+                                        "MIME body type metadata could not be recorded");
+                mbox_record_json_status(mctx, &rc,
+                                        cli_jsonstr(mctx->wrkobj, "MimeSubtype", mimeSubtype),
+                                        "MIME body subtype metadata could not be recorded");
+                mbox_record_json_status(mctx, &rc,
+                                        cli_jsonstr(mctx->wrkobj, "EncodingType", getEncTypeStr(messageGetEncoding(mainMessage))),
+                                        "MIME body encoding metadata could not be recorded");
+                mbox_record_json_status(mctx, &rc,
+                                        cli_jsonstr(mctx->wrkobj, "Disposition", messageGetDispositionType(mainMessage)),
+                                        "MIME body disposition metadata could not be recorded");
+                if (messageHasFilename(mainMessage)) {
+                    char *filename = messageGetFilename(mainMessage);
+                    mbox_record_json_status(mctx, &rc,
+                                            cli_jsonstr(mctx->wrkobj, "Filename", filename),
+                                            "MIME body filename metadata could not be recorded");
+                    free(filename);
+                } else {
+                    mbox_record_json_status(mctx, &rc,
+                                            cli_jsonstr(mctx->wrkobj, "Filename", "(inline)"),
+                                            "MIME body filename metadata could not be recorded");
+                }
             }
         }
 
@@ -2375,7 +2924,9 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                 boundary = messageFindArgument(mainMessage, "boundary");
 
                 if (mctx->wrkobj != NULL)
-                    cli_jsonstr(mctx->wrkobj, "Boundary", boundary);
+                    mbox_record_json_status(mctx, &rc,
+                                            cli_jsonstr(mctx->wrkobj, "Boundary", boundary),
+                                            "MIME multipart boundary metadata could not be recorded");
 
                 if (boundary == NULL) {
                     cli_dbgmsg("Multipart/%s MIME message contains no boundary header\n",
@@ -2490,18 +3041,31 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                     int lines = 0;
                     message **m;
                     mbox_status old_rc;
+                    size_t message_table_size;
 
-                    m = cli_max_realloc(messages, ((multiparts + 1) * sizeof(message *)));
-                    if (m == NULL)
+                    if (multiparts < 0 || multiparts == INT_MAX ||
+                        cli_message_table_size((size_t)multiparts + 1,
+                                               sizeof(*messages), &message_table_size) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(mctx->ctx,
+                                                 "MIME multipart table exceeded its bounded representation");
+                        rc = FAIL;
                         break;
+                    }
+
+                    m = cli_max_realloc(messages, message_table_size);
+                    if (m == NULL) {
+                        cli_mark_scan_incomplete(mctx->ctx,
+                                                 "MIME multipart table could not be allocated");
+                        rc = FAIL;
+                        break;
+                    }
                     messages = m;
 
                     aMessage = messages[multiparts] = messageCreate();
                     if (aMessage == NULL) {
-                        multiparts--;
-                        /* if allocation failed the first time,
-                         * there's no point in retrying, just
-                         * break out */
+                        cli_mark_scan_incomplete(mctx->ctx,
+                                                 "MIME multipart message could not be allocated");
+                        rc = FAIL;
                         break;
                     }
                     messageSetCTX(aMessage, mctx->ctx);
@@ -2673,6 +3237,12 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                             fullline = rfc822comments(line, NULL);
                             if (fullline == NULL)
                                 fullline = cli_safer_strdup(line);
+                            if (fullline == NULL) {
+                                cli_mark_scan_incomplete(mctx->ctx,
+                                                         "MIME header line could not be allocated");
+                                rc = FAIL;
+                                break;
+                            }
 
                             /*quotes = count_quotes(fullline);*/
 
@@ -2691,7 +3261,17 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
 
                                 data = lineGetData(t_line->t_line);
 
-                                if (data[1] == '\0') {
+                                if (data == NULL) {
+                                    cli_mark_scan_incomplete(
+                                        mctx->ctx,
+                                        "MIME folded header line could not be read");
+                                    free(fullline);
+                                    fullline = NULL;
+                                    rc       = FAIL;
+                                    break;
+                                }
+
+                                if (data[0] == '\0' || data[1] == '\0') {
                                     /*
                                      * Broken message: the
                                      * blank line at the end
@@ -2704,17 +3284,57 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                                     break;
                                 }
 
-                                datasz = strlen(fullline) + strlen(data) + 1;
+                                {
+                                    const size_t full_len = strlen(fullline);
+                                    const size_t data_len = data ? strlen(data) : 0;
+
+                                    if (data == NULL || data_len == SIZE_MAX ||
+                                        full_len > SIZE_MAX - data_len - 1U) {
+                                        cli_mark_scan_incomplete(
+                                            mctx->ctx,
+                                            "MIME folded header size exceeded native representation");
+                                        free(fullline);
+                                        fullline = NULL;
+                                        rc       = FAIL;
+                                        break;
+                                    }
+                                    datasz = full_len + data_len + 1U;
+                                }
+                                {
+                                    bool fold_heuristic = false;
+
+                                    if (haveTooManyHeaderBytes(datasz, mctx->ctx,
+                                                               &fold_heuristic)) {
+                                        if (fold_heuristic) {
+                                            heuristicFound = true;
+                                            rc             = VIRUS;
+                                        } else {
+                                            rc = FAIL;
+                                        }
+                                        free(fullline);
+                                        fullline = NULL;
+                                        break;
+                                    }
+                                }
                                 ptr    = cli_max_realloc(fullline, datasz);
 
-                                if (ptr == NULL)
+                                if (ptr == NULL) {
+                                    cli_mark_scan_incomplete(mctx->ctx,
+                                                             "MIME folded header could not be allocated");
+                                    free(fullline);
+                                    fullline = NULL;
+                                    rc = FAIL;
                                     break;
+                                }
 
                                 fullline = ptr;
                                 cli_strlcat(fullline, data, datasz);
 
                                 /*quotes = count_quotes(data);*/
                             }
+
+                            if (fullline == NULL)
+                                break;
 
                             cli_dbgmsg("Multipart %d: About to parse folded header '%s'\n",
                                        multiparts, fullline);
@@ -3205,6 +3825,8 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                         } else
                             messageReset(mainMessage);
                     } else {
+                        mbox_record_message_failure(mctx, mainMessage,
+                                                    "MIME attachment could not be materialized completely");
                         (void)scanFileblob(mctx, fb);
                         rc = FAIL;
                     }
@@ -3887,6 +4509,8 @@ parseMimeHeader(message *m, const char *cmd, const table_t *rfc821Table, const c
                 buf = cli_max_malloc(strlen(ptr) + 1);
                 if (buf == NULL) {
                     cli_errmsg("parseMimeHeader: Unable to allocate memory for buf %llu\n", (long long unsigned)(strlen(ptr) + 1));
+                    cli_mark_scan_incomplete(ctx,
+                                             "MIME Content-Type buffer could not be allocated");
                     if (copy)
                         free(copy);
                     return -1;
@@ -3929,6 +4553,8 @@ parseMimeHeader(message *m, const char *cmd, const table_t *rfc821Table, const c
                             char *buf2 = cli_safer_strdup(buf);
 
                             if (buf2 == NULL) {
+                                cli_mark_scan_incomplete(ctx,
+                                                         "MIME Content-Type token buffer could not be allocated");
                                 if (copy)
                                     free(copy);
                                 free(buf);
@@ -4000,6 +4626,8 @@ parseMimeHeader(message *m, const char *cmd, const table_t *rfc821Table, const c
             buf = cli_max_malloc(strlen(ptr) + 1);
             if (buf == NULL) {
                 cli_errmsg("parseMimeHeader: Unable to allocate memory for buf %llu\n", (long long unsigned)(strlen(ptr) + 1));
+                cli_mark_scan_incomplete(ctx,
+                                         "MIME Content-Disposition buffer could not be allocated");
                 if (copy)
                     free(copy);
                 return -1;
@@ -4045,9 +4673,11 @@ saveTextPart(mbox_ctx *mctx, message *m, int destroy_text)
         mctx->files++;
         return scanFileblob(mctx, fb);
     }
+    mbox_record_message_failure(mctx, m,
+                                "MIME text part could not be materialized as a temporary spool");
     cli_mark_scan_incomplete(mctx->ctx,
                              "MIME text part could not be materialized as a temporary spool");
-    return CL_ETMPFILE;
+    return (mctx->message_failure_status != CL_SUCCESS) ? mctx->message_failure_status : CL_ETMPFILE;
 }
 
 /*
@@ -4264,13 +4894,51 @@ rfc2047(const char *in, cli_ctx *ctx)
 /*
  * Handle partial messages
  */
+static bool
+parsePartialCount(const char *value, unsigned int *count)
+{
+    const char *start;
+    char *end;
+    unsigned long parsed;
+
+    if (value == NULL || count == NULL)
+        return false;
+
+    start = value;
+    while (isspace((unsigned char)*start))
+        start++;
+    if (!isdigit((unsigned char)*start))
+        return false;
+
+    errno  = 0;
+    parsed = strtoul(start, &end, 10);
+    if (errno == ERANGE || end == start || parsed == 0 ||
+        parsed > HEURISTIC_EMAIL_MAX_MIME_PARTS_PER_MESSAGE)
+        return false;
+
+    while (isspace((unsigned char)*end))
+        end++;
+    if (*end == ';') {
+        end++;
+        while (isspace((unsigned char)*end))
+            end++;
+    }
+    if (*end != '\0')
+        return false;
+
+    *count = (unsigned int)parsed;
+    return true;
+}
+
 static int
 rfc1341(mbox_ctx *mctx, message *m)
 {
     char *arg, *id, *number, *total, *oldfilename;
     const char *tmpdir = NULL;
-    int n;
+    unsigned int n, t = 0;
+    bool have_total = false;
     char pdir[PATH_MAX + 1];
+    int pdir_length;
     unsigned char md5_val[16];
     char *md5_hex;
 
@@ -4280,8 +4948,40 @@ rfc1341(mbox_ctx *mctx, message *m)
     }
 
     id = (char *)messageFindArgument(m, "id");
-    if (id == NULL) {
+    if (id == NULL || *id == '\0') {
+        cli_mark_scan_incomplete(mctx->ctx,
+                                 "MIME partial message identifier is missing or empty");
+        free(id);
         return -1;
+    }
+
+    number = (char *)messageFindArgument(m, "number");
+    if (number == NULL || !parsePartialCount(number, &n)) {
+        cli_mark_scan_incomplete(mctx->ctx,
+                                 "MIME partial message number is invalid");
+        free(id);
+        free(number);
+        return CL_EPARSE;
+    }
+
+    total = (char *)messageFindArgument(m, "total");
+    if (total != NULL) {
+        if (!parsePartialCount(total, &t) || n > t) {
+            cli_mark_scan_incomplete(mctx->ctx,
+                                     "MIME partial message total is invalid");
+            free(id);
+            free(number);
+            free(total);
+            return CL_EPARSE;
+        }
+        have_total = true;
+    }
+
+    if (mbox_check_deadline(mctx->ctx)) {
+        free(id);
+        free(number);
+        free(total);
+        return CL_ETIMEOUT;
     }
 
     if (NULL != mctx->ctx) {
@@ -4291,11 +4991,27 @@ rfc1341(mbox_ctx *mctx, message *m)
         tmpdir = cli_gettmpdir();
     }
 
-    snprintf(pdir, sizeof(pdir) - 1, "%s" PATHSEP "clamav-partial", tmpdir);
-
-    if ((mkdir(pdir, S_IRUSR | S_IWUSR) < 0) && (errno != EEXIST)) {
-        cli_errmsg("Can't create the directory '%s'\n", pdir);
+    pdir_length = (tmpdir == NULL)
+                      ? -1
+                      : snprintf(pdir, sizeof(pdir), "%s" PATHSEP "clamav-partial", tmpdir);
+    if (pdir_length < 0 || pdir_length >= (int)sizeof(pdir)) {
+        cli_mark_scan_incomplete(mctx->ctx,
+                                 "Partial MIME directory path is too long");
         free(id);
+        free(number);
+        free(total);
+        return CL_EPARSE;
+    }
+
+    errno = 0;
+    if ((mkdir(pdir, S_IRUSR | S_IWUSR | S_IXUSR) < 0) && (errno != EEXIST)) {
+        cli_errmsg("Can't create the directory '%s'\n", pdir);
+        mbox_record_status(
+            mctx, CL_ECREAT,
+            "Partial MIME directory could not be created");
+        free(id);
+        free(number);
+        free(total);
         return -1;
     } else if (errno == EEXIST) {
         STATBUF statb;
@@ -4304,7 +5020,12 @@ rfc1341(mbox_ctx *mctx, message *m)
             char err[128];
             cli_errmsg("Partial directory %s: %s\n", pdir,
                        cli_strerror(errno, err, sizeof(err)));
+            mbox_record_status(
+                mctx, CL_ESTAT,
+                "Partial MIME directory could not be inspected");
             free(id);
+            free(number);
+            free(total);
             return -1;
         }
         if (statb.st_mode & 077)
@@ -4318,15 +5039,18 @@ rfc1341(mbox_ctx *mctx, message *m)
             );
     }
 
-    number = (char *)messageFindArgument(m, "number");
-    if (number == NULL) {
-        free(id);
-        return -1;
-    }
-
     oldfilename = messageGetFilename(m);
 
-    arg = cli_max_malloc(10 + strlen(id) + strlen(number));
+    if (strlen(id) > SIZE_MAX - 10U ||
+        strlen(number) > SIZE_MAX - 10U - strlen(id)) {
+        cli_mark_scan_incomplete(mctx->ctx,
+                                 "MIME partial message filename length overflowed");
+        free(id);
+        free(number);
+        free(total);
+        return CL_ERESOURCE;
+    }
+    arg = cli_max_malloc(10U + strlen(id) + strlen(number));
     if (arg) {
         sprintf(arg, "filename=%s%s", id, number);
         messageAddArgument(m, arg);
@@ -4338,30 +5062,45 @@ rfc1341(mbox_ctx *mctx, message *m)
         free(oldfilename);
     }
 
-    n = atoi(number);
     cl_hash_data("md5", id, strlen(id), md5_val, NULL);
     md5_hex = cli_str2hex((const char *)md5_val, 16);
 
     if (!md5_hex) {
+        cli_mark_scan_incomplete(mctx->ctx, "MIME partial message identifier could not be allocated");
         free(id);
         free(number);
+        free(total);
         return CL_EMEM;
     }
 
-    if (messageSavePartial(m, pdir, md5_hex, n) < 0) {
-        free(md5_hex);
-        free(id);
-        free(number);
-        return -1;
+    {
+        const int save_status = messageSavePartial(m, pdir, md5_hex, n);
+
+        /* cl_error_t values are non-negative enum members. The historical
+         * caller checked only for a negative sentinel, which allowed a
+         * positive CL_ECREAT/CL_EWRITE/etc. from the fileblob layer to be
+         * treated as a successfully saved fragment. Preserve the specific
+         * status before the parser converts the RFC 1341 branch to its
+         * internal mailbox control result. */
+        if (save_status != CL_SUCCESS) {
+            mbox_record_message_failure(
+                mctx, m, "MIME partial message could not be saved completely");
+            cli_mark_scan_incomplete(mctx->ctx,
+                                     "MIME partial message could not be saved completely");
+            free(md5_hex);
+            free(id);
+            free(number);
+            free(total);
+            return save_status > CL_SUCCESS ? save_status : CL_EPARSE;
+        }
     }
 
-    total = (char *)messageFindArgument(m, "total");
     cli_dbgmsg("rfc1341: %s, %s of %s\n", id, number, (total) ? total : "?");
-    if (total) {
-        int t   = atoi(total);
+    if (have_total) {
         DIR *dd = NULL;
 
         free(total);
+        total = NULL;
         /*
          * If it's the last one - reassemble it
          * FIXME: this assumes that we receive the parts in order
@@ -4380,6 +5119,9 @@ rfc1341(mbox_ctx *mctx, message *m)
             fout = fileblobCreate();
             if (fout == NULL) {
                 cli_errmsg("Can't open '%s' for writing", outname);
+                mbox_record_fileblob_failure(
+                    mctx, NULL, CL_EMEM,
+                    "MIME partial message reassembly output could not be allocated");
                 free(id);
                 free(number);
                 free(md5_hex);
@@ -4392,6 +5134,9 @@ rfc1341(mbox_ctx *mctx, message *m)
             fileblobPartialSet(fout, outname, NULL);
             if (fout->isIncomplete || fout->fp == NULL) {
                 cli_errmsg("Can't open '%s' for writing", outname);
+                mbox_record_fileblob_failure(
+                    mctx, fout, CL_EOPEN,
+                    "MIME partial message reassembly output could not be opened");
                 destroyPartialOutput(fout, outname);
                 free(id);
                 free(number);
@@ -4406,6 +5151,18 @@ rfc1341(mbox_ctx *mctx, message *m)
                 struct dirent *dent;
                 bool found_part = false;
 
+                if (mbox_check_deadline(mctx->ctx)) {
+                    mbox_record_status(
+                        mctx, CL_ETIMEOUT,
+                        "MIME partial message reassembly reached the configured time limit");
+                    destroyPartialOutput(fout, outname);
+                    free(md5_hex);
+                    free(id);
+                    free(number);
+                    closedir(dd);
+                    return CL_ETIMEOUT;
+                }
+
                 snprintf(filename, sizeof(filename), "_%s-%u", md5_hex, n);
 
                 for (;;) {
@@ -4418,12 +5175,24 @@ rfc1341(mbox_ctx *mctx, message *m)
                     const char *dentry_idpart;
                     int test_fd;
 
+                    if (mbox_check_deadline(mctx->ctx)) {
+                        mbox_record_status(
+                            mctx, CL_ETIMEOUT,
+                            "MIME partial message reassembly reached the configured time limit");
+                        destroyPartialOutput(fout, outname);
+                        free(md5_hex);
+                        free(id);
+                        free(number);
+                        closedir(dd);
+                        return CL_ETIMEOUT;
+                    }
+
                     errno = 0;
                     dent  = readdir(dd);
                     if (dent == NULL) {
                         if (errno != 0) {
-                            cli_mark_scan_incomplete(
-                                mctx->ctx,
+                            mbox_record_status(
+                                mctx, CL_EREAD,
                                 "Partial MIME directory could not be enumerated completely");
                             destroyPartialOutput(fout, outname);
                             free(md5_hex);
@@ -4460,6 +5229,9 @@ rfc1341(mbox_ctx *mctx, message *m)
 
                         if (now - statb.st_mtime > (time_t)(7 * 24 * 3600)) {
                             if (cli_unlink(fullname)) {
+                                mbox_record_status(
+                                    mctx, CL_EUNLINK,
+                                    "Partial MIME fragment could not be removed");
                                 destroyPartialOutput(fout, outname);
                                 free(md5_hex);
                                 free(id);
@@ -4478,6 +5250,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                     fin        = fopen(fullname, "rb");
                     if (fin == NULL) {
                         cli_errmsg("Can't open '%s' for reading", fullname);
+                        mbox_record_status(
+                            mctx, CL_EOPEN,
+                            "Partial MIME fragment could not be opened");
                         destroyPartialOutput(fout, outname);
                         free(md5_hex);
                         free(id);
@@ -4502,6 +5277,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                             if (nblanks || fileblobAddData(fout,
                                                             (const unsigned char *)buffer,
                                                             strlen(buffer)) < 0) {
+                                mbox_record_fileblob_failure(
+                                    mctx, fout, CL_EWRITE,
+                                    "MIME partial message reassembly output could not be written");
                                 fclose(fin);
                                 destroyPartialOutput(fout, outname);
                                 free(md5_hex);
@@ -4514,6 +5292,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                     fin_error       = ferror(fin);
                     fin_close_error = fclose(fin);
                     if (fin_error || fin_close_error != 0) {
+                        mbox_record_status(
+                            mctx, CL_EREAD,
+                            "Partial MIME fragment could not be read completely");
                         destroyPartialOutput(fout, outname);
                         free(md5_hex);
                         free(id);
@@ -4525,6 +5306,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                     /* don't unlink if leave temps */
                     if (!m->ctx->engine->keeptmp) {
                         if (cli_unlink(fullname)) {
+                            mbox_record_status(
+                                mctx, CL_EUNLINK,
+                                "Partial MIME fragment could not be removed");
                             destroyPartialOutput(fout, outname);
                             free(md5_hex);
                             free(id);
@@ -4536,8 +5320,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                     break;
                 }
                 if (!found_part) {
-                    cli_mark_scan_incomplete(mctx->ctx,
-                                             "Partial MIME message is missing a numbered fragment");
+                    mbox_record_status(
+                        mctx, CL_EPARSE,
+                        "Partial MIME message is missing a numbered fragment");
                     destroyPartialOutput(fout, outname);
                     free(md5_hex);
                     free(id);
@@ -4548,8 +5333,9 @@ rfc1341(mbox_ctx *mctx, message *m)
                 rewinddir(dd);
             }
             if (closedir(dd) != 0) {
-                cli_mark_scan_incomplete(mctx->ctx,
-                                         "Partial MIME directory could not be closed");
+                mbox_record_status(
+                    mctx, CL_EREAD,
+                    "Partial MIME directory could not be closed");
                 destroyPartialOutput(fout, outname);
                 free(md5_hex);
                 free(id);
@@ -4561,8 +5347,10 @@ rfc1341(mbox_ctx *mctx, message *m)
 
                 mctx->files++;
                 if (scan_rc != CL_CLEAN && scan_rc != CL_VIRUS) {
-                    cli_mark_scan_incomplete(mctx->ctx,
-                                             "Reassembled partial MIME message could not be scanned completely");
+                    mbox_record_status(
+                        mctx,
+                        scan_rc > CL_SUCCESS ? (cl_error_t)scan_rc : CL_EPARSE,
+                        "Reassembled partial MIME message could not be scanned completely");
                     cli_unlink(outname);
                 }
                 free(md5_hex);
@@ -4608,6 +5396,11 @@ static bool extract_text_urls_map(cli_ctx *ctx, fmap_t *map, tag_arguments_t *hr
         size_t wanted = MIN((size_t)TEXT_URL_MAP_CHUNK, map->len - offset);
         size_t i;
 
+        if (mbox_check_deadline(ctx)) {
+            cli_dbgmsg("HTML phishing URL extraction reached the configured time limit\n");
+            return false;
+        }
+
         if (fmap_readn(map, buffer, offset, wanted) != wanted) {
             cli_mark_scan_incomplete(ctx, "HTML phishing input could not be read completely");
             return false;
@@ -4619,14 +5412,20 @@ static bool extract_text_urls_map(cli_ctx *ctx, fmap_t *map, tag_arguments_t *hr
             if (url_len) {
                 if (c == ' ' || c == '\n' || c == '\t') {
                     url[url_len] = '\0';
-                    html_tag_arg_add(hrefs, "href", url);
+                    if (!html_tag_arg_add(hrefs, "href", url)) {
+                        cli_mark_scan_incomplete(ctx, "HTML phishing URL state could not be allocated");
+                        return false;
+                    }
                     url_len     = 0;
                     history_len = 0;
                 } else if (url_len < sizeof(url) - 1) {
                     url[url_len++] = (char)c;
                 } else {
                     url[url_len] = '\0';
-                    html_tag_arg_add(hrefs, "href", url);
+                    if (!html_tag_arg_add(hrefs, "href", url)) {
+                        cli_mark_scan_incomplete(ctx, "HTML phishing URL state could not be allocated");
+                        return false;
+                    }
                     url_len     = 0;
                     history_len = 0;
                 }
@@ -4669,9 +5468,17 @@ static bool extract_text_urls_map(cli_ctx *ctx, fmap_t *map, tag_arguments_t *hr
         offset += wanted;
     }
 
+    if (mbox_check_deadline(ctx)) {
+        cli_dbgmsg("HTML phishing URL extraction reached the configured time limit\n");
+        return false;
+    }
+
     if (url_len) {
         url[url_len] = '\0';
-        html_tag_arg_add(hrefs, "href", url);
+        if (!html_tag_arg_add(hrefs, "href", url)) {
+            cli_mark_scan_incomplete(ctx, "HTML phishing URL state could not be allocated");
+            return false;
+        }
     }
 
     return true;
@@ -4683,13 +5490,20 @@ static bool extract_text_urls_map(cli_ctx *ctx, fmap_t *map, tag_arguments_t *hr
  * disabled (see ifdef)
  */
 static blob *
-getHrefs(cli_ctx *ctx, message *m, tag_arguments_t *hrefs, bool *incomplete)
+getHrefs(mbox_ctx *mctx, message *m, tag_arguments_t *hrefs, bool *incomplete)
 {
-    const char *tmpdir = ctx && ctx->this_layer_tmpdir ? ctx->this_layer_tmpdir : NULL;
+    cli_ctx *ctx = mctx->ctx;
+    /* The mail scanner gives each parsed message its own temporary directory.
+     * HTML normalization writes fixed filenames (nocomment.html and
+     * notags.html), so using the shared scan directory would make concurrent
+     * or nested mail scans collide with one another. */
+    const char *tmpdir = (mctx && mctx->dir) ? mctx->dir
+                                            : (ctx && ctx->this_layer_tmpdir ? ctx->this_layer_tmpdir : NULL);
     fileblob *input    = NULL;
     fmap_t *map        = NULL;
     blob *b            = NULL;
     bool owns_input    = false;
+    uint64_t temporary_reserved = 0;
     STATBUF sb;
 
     if (incomplete)
@@ -4710,6 +5524,9 @@ getHrefs(cli_ctx *ctx, message *m, tag_arguments_t *hrefs, bool *incomplete)
     if (input == NULL || input->isIncomplete || input->fp == NULL || input->fullname == NULL ||
         fflush(input->fp) != 0 || FSTAT(input->fd, &sb) != 0 || sb.st_size < 0 ||
         (uint64_t)sb.st_size > (uint64_t)(size_t)-1) {
+        if (input == NULL || input->isIncomplete)
+            mbox_record_message_failure(mctx, m,
+                                        "HTML phishing input could not be materialized completely");
         cli_mark_scan_incomplete(ctx, "HTML phishing input could not be materialized completely");
         if (incomplete)
             *incomplete = true;
@@ -4732,7 +5549,7 @@ getHrefs(cli_ctx *ctx, message *m, tag_arguments_t *hrefs, bool *incomplete)
     hrefs->contents           = NULL;
 
     cli_dbgmsg("getHrefs: calling html_normalise_map\n");
-    if (!html_normalise_map(ctx, map, tmpdir, hrefs, ctx->dconf)) {
+    if (!html_normalise_map_with_quota(ctx, map, tmpdir, hrefs, ctx->dconf, &temporary_reserved)) {
         cli_mark_scan_incomplete(ctx, "HTML phishing input could not be normalized completely");
         if (incomplete)
             *incomplete = true;
@@ -4755,6 +5572,8 @@ getHrefs(cli_ctx *ctx, message *m, tag_arguments_t *hrefs, bool *incomplete)
     }
 
 done:
+    if (temporary_reserved)
+        cli_scan_release_temporary(ctx, temporary_reserved);
     if (map)
         fmap_free(map);
     if (owns_input && input)
@@ -4791,7 +5610,7 @@ checkURLs(message *mainMessage, mbox_ctx *mctx, mbox_status *rc, int is_html)
     hrefs.tag = hrefs.value = NULL;
     hrefs.contents          = NULL;
 
-    b = getHrefs(mctx->ctx, mainMessage, &hrefs, &incomplete);
+    b = getHrefs(mctx, mainMessage, &hrefs, &incomplete);
     if (incomplete && *rc == OK)
         *rc = FAIL;
     if (b) {
@@ -4878,12 +5697,24 @@ usefulHeader(int commandNumber, const char *cmd)
  * Like fgets but cope with end of line by "\n", "\r\n", "\n\r", "\r"
  */
 static char *
-getline_from_mbox(char *buffer, size_t buffer_len, fmap_t *map, size_t *at, cli_ctx *ctx)
+getline_from_mbox(char *buffer, size_t buffer_len, fmap_t *map, size_t *at, cli_ctx *ctx,
+                  size_t *line_length, cl_error_t *failure_status,
+                  bool reject_unterminated_line)
 {
     const char *src, *cursrc;
     char *curbuf;
     size_t i;
+    size_t raw_length;
     bool line_terminated = false;
+
+    if (line_length == NULL) {
+        cli_mark_scan_incomplete(ctx, "MIME message line length output is unavailable");
+        return NULL;
+    }
+    *line_length = 0;
+
+    if (mbox_check_deadline(ctx))
+        return NULL;
 
     if (map == NULL || at == NULL || *at > map->len) {
         cli_mark_scan_incomplete(ctx, "MIME message line input range is invalid");
@@ -4898,8 +5729,11 @@ getline_from_mbox(char *buffer, size_t buffer_len, fmap_t *map, size_t *at, cli_
         return NULL;*/
     if (!src) {
         cli_dbgmsg("getline_from_mbox: fmap need failed\n");
-        if (*at < map->len)
+        if (*at < map->len) {
             cli_mark_scan_incomplete(ctx, "MIME message line input could not be read completely");
+            if (failure_status)
+                *failure_status = CL_EREAD;
+        }
         return NULL;
     }
     if ((buffer_len == 0) || (buffer == NULL)) {
@@ -4922,6 +5756,10 @@ getline_from_mbox(char *buffer, size_t buffer_len, fmap_t *map, size_t *at, cli_
 
         switch ((c = *cursrc++)) {
             case '\0':
+                /* NUL is data in a valid binary/8bit MIME body, not a C
+                 * string terminator. The explicit line length below keeps it
+                 * distinguishable from the terminator we add after copying. */
+                *curbuf++ = c;
                 continue;
             case '\n':
                 *curbuf++ = '\n';
@@ -4946,20 +5784,26 @@ getline_from_mbox(char *buffer, size_t buffer_len, fmap_t *map, size_t *at, cli_
         break;
     }
     *at += cursrc - src;
-    *curbuf = '\0';
+    raw_length = (size_t)(curbuf - buffer);
+    *curbuf    = '\0';
 
     if (!line_terminated && *at < map->len) {
         const char *next = fmap_need_off_once(map, *at, 1);
 
         if (!next) {
             cli_mark_scan_incomplete(ctx, "MIME message line input could not be read completely");
+            if (failure_status)
+                *failure_status = CL_EREAD;
             return NULL;
         }
-        if (*next != '\n' && *next != '\r') {
+        if (reject_unterminated_line && *next != '\n' && *next != '\r') {
             cli_mark_scan_incomplete(ctx, "MIME message line exceeds bounded parser representation");
             return NULL;
         }
     }
+
+    *line_length = mbox_line_content_length((const unsigned char *)buffer, raw_length);
+    buffer[*line_length] = '\0';
 
     return buffer;
 }
@@ -5036,6 +5880,8 @@ exportBinhexMessage(mbox_ctx *mctx, message *m)
         mctx->files++;
     } else {
         cli_errmsg("Couldn't decode binhex file to %s\n", mctx->dir);
+        mbox_record_message_failure(mctx, m,
+                                    "BinHex mail attachment could not be materialized");
         cli_mark_scan_incomplete(mctx->ctx,
                                  "BinHex mail attachment could not be materialized");
         return FAIL;
@@ -5166,26 +6012,39 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
     const int doPhishingScan = mctx->ctx->engine->dboptions & CL_DB_PHISHING_URLS && (DCONF_PHISHING & PHISHING_CONF_ENGINE);
     json_object *thisobj     = NULL;
     json_object *saveobj     = mctx->wrkobj;
+    mbox_status metadata_rc  = OK;
 
     if (mctx->wrkobj != NULL) {
         json_object *multiobj = cli_jsonarray(mctx->wrkobj, "Multipart");
         if (multiobj == NULL) {
             cli_errmsg("Cannot get multipart preclass array\n");
+            mbox_record_json_failure(mctx, &metadata_rc,
+                                     "MIME multipart metadata array could not be allocated");
         } else if (NULL == (thisobj = cli_jsonobj(NULL, NULL))) {
             cli_dbgmsg("Cannot allocate new json object for message part.\n");
-        } else {
-            json_object_array_add(multiobj, thisobj);
+            mbox_record_json_failure(mctx, &metadata_rc,
+                                     "MIME multipart message metadata object could not be allocated");
+        } else if (json_object_array_add(multiobj, thisobj) != 0) {
+            json_object_put(thisobj);
+            thisobj = NULL;
+            mbox_record_json_failure(mctx, &metadata_rc,
+                                     "MIME multipart metadata array entry could not be recorded");
         }
     }
 
     if (aMessage == NULL) {
         if (thisobj != NULL)
-            cli_jsonstr(thisobj, "MimeType", "NULL");
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonstr(thisobj, "MimeType", "NULL"),
+                                    "MIME multipart null-part metadata could not be recorded");
+        mbox_merge_json_status(rc, metadata_rc);
         return mainMessage;
     }
 
-    if (*rc != OK)
+    if (*rc != OK) {
+        mbox_merge_json_status(rc, metadata_rc);
         return mainMessage;
+    }
 
     if (aMessage->isTruncated) {
         cli_mark_scan_incomplete(mctx->ctx,
@@ -5198,16 +6057,28 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
                i, messageGetMimeType(aMessage));
 
     if (thisobj != NULL) {
-        cli_jsonstr(thisobj, "MimeType", getMimeTypeStr(messageGetMimeType(aMessage)));
-        cli_jsonstr(thisobj, "MimeSubtype", messageGetMimeSubtype(aMessage));
-        cli_jsonstr(thisobj, "EncodingType", getEncTypeStr(messageGetEncoding(aMessage)));
-        cli_jsonstr(thisobj, "Disposition", messageGetDispositionType(aMessage));
+        mbox_record_json_status(mctx, &metadata_rc,
+                                cli_jsonstr(thisobj, "MimeType", getMimeTypeStr(messageGetMimeType(aMessage))),
+                                "MIME multipart type metadata could not be recorded");
+        mbox_record_json_status(mctx, &metadata_rc,
+                                cli_jsonstr(thisobj, "MimeSubtype", messageGetMimeSubtype(aMessage)),
+                                "MIME multipart subtype metadata could not be recorded");
+        mbox_record_json_status(mctx, &metadata_rc,
+                                cli_jsonstr(thisobj, "EncodingType", getEncTypeStr(messageGetEncoding(aMessage))),
+                                "MIME multipart encoding metadata could not be recorded");
+        mbox_record_json_status(mctx, &metadata_rc,
+                                cli_jsonstr(thisobj, "Disposition", messageGetDispositionType(aMessage)),
+                                "MIME multipart disposition metadata could not be recorded");
         if (messageHasFilename(aMessage)) {
             char *filename = messageGetFilename(aMessage);
-            cli_jsonstr(thisobj, "Filename", filename);
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonstr(thisobj, "Filename", filename),
+                                    "MIME multipart filename metadata could not be recorded");
             free(filename);
         } else {
-            cli_jsonstr(thisobj, "Filename", "(inline)");
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonstr(thisobj, "Filename", "(inline)"),
+                                    "MIME multipart filename metadata could not be recorded");
         }
     }
 
@@ -5292,6 +6163,7 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
                 break;
             }
             cli_dbgmsg("Text type %s is not supported\n", dtype);
+            mbox_merge_json_status(rc, metadata_rc);
             return mainMessage;
         case MESSAGE:
             /* Content-Type: message/rfc822 */
@@ -5316,6 +6188,7 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
                         cli_dbgmsg("Unencoded multipart/message will not be scanned\n");
                         messageDestroy(messages[i]);
                         messages[i] = NULL;
+                        mbox_merge_json_status(rc, metadata_rc);
                         return mainMessage;
                     }
                     /* FALLTHROUGH */
@@ -5367,6 +6240,7 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
 
             mctx->wrkobj = saveobj;
 #endif
+            mbox_merge_json_status(rc, metadata_rc);
             return mainMessage;
         case MULTIPART:
             /*
@@ -5396,6 +6270,7 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
 
             mctx->wrkobj = saveobj;
 
+            mbox_merge_json_status(rc, metadata_rc);
             return mainMessage;
         default:
             cli_dbgmsg("Only text and application attachments are fully supported, type = %d\n",
@@ -5405,6 +6280,10 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
 
     if (*rc != VIRUS) {
         fileblob *fb = messageToFileblob(aMessage, mctx->dir, 1);
+
+        if (fb == NULL)
+            mbox_record_message_failure(mctx, aMessage,
+                                        "MIME attachment could not be materialized completely");
 
         json_object *arrobj;
 #if (JSON_C_MAJOR_VERSION == 0) && (JSON_C_MINOR_VERSION < 13)
@@ -5458,8 +6337,12 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
                     dtype = json_object_get_string(entry);
                 }
             }
-            cli_jsonint(thisobj, "ContainedObjectsIndex", (int32_t)arrlen);
-            cli_jsonstr(thisobj, "ClamAVFileType", dtype ? dtype : "UNKNOWN");
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonint(thisobj, "ContainedObjectsIndex", (int32_t)arrlen),
+                                    "MIME multipart contained-object index metadata could not be recorded");
+            mbox_record_json_status(mctx, &metadata_rc,
+                                    cli_jsonstr(thisobj, "ClamAVFileType", dtype ? dtype : "UNKNOWN"),
+                                    "MIME multipart contained-object type metadata could not be recorded");
         }
 
         if (messageContainsVirus(aMessage)) {
@@ -5469,6 +6352,7 @@ do_multipart(message *mainMessage, message **messages, int i, mbox_status *rc, m
     messageDestroy(aMessage);
     messages[i] = NULL;
 
+    mbox_merge_json_status(rc, metadata_rc);
     return mainMessage;
 }
 

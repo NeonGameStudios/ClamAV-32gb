@@ -68,6 +68,27 @@
 #endif
 
 #include "others.h"
+#include <errno.h>
+#include <stdlib.h>
+
+/* Observational only: these events never authorize source-page release.
+ * A copied input range can still have other readers, retry owners or aliases.
+ * Pointer identities are scoped to this process/map lifetime, not durable IDs. */
+static inline void cli_ram_archive_trace(const char *event, fmap_t *map,
+                                         size_t at, size_t length)
+{
+    int saved_errno = errno;
+    const char *enabled = getenv("CLAMAV_RAM_ARCHIVE_TRACE");
+
+    if (enabled != NULL && strcmp(enabled, "1") == 0 && map != NULL) {
+        cli_dbgmsg("RAM_ARCHIVE_TRACE event=%s map=%p map_bytes=" STDu64
+                   " nested_offset=" STDu64 " at=" STDu64 " bytes=" STDu64
+                   " release_authorized=0\n", event, (void *)map,
+                   (uint64_t)map->len, (uint64_t)map->nested_offset,
+                   (uint64_t)at, (uint64_t)length);
+    }
+    errno = saved_errno;
+}
 
 /**
  * @brief Callback function type for handling extracted files.
@@ -81,6 +102,15 @@
 typedef cl_error_t (*zip_cb)(int fd, const char *filepath, cli_ctx *ctx, const char *name, uint32_t attributes);
 #define zip_scan_cb cli_magic_scan_desc
 
+/* Private opt-in observer; no FD transfer, offset/status/ownership mutation. */
+void cli_zip_materialized_identity_child(cli_ctx *ctx, int fd);
+void cli_zip_materialized_identity_root(cli_ctx *ctx);
+
+/* Private point-in-time RAM prerequisite. Reads the fixed /proc/swaps source,
+ * checks stream completion and consumes each opened stream exactly once.
+ * Success does not prove file residency or continued absence of swap. */
+cl_error_t cli_zip_check_no_swap(cli_ctx *ctx);
+
 #define CLI_ZIP_INPUT_CHUNK_SIZE (64U * 1024U)
 
 #ifdef UNZIP_STREAM_PRIVATE
@@ -88,11 +118,37 @@ struct zip_input {
     fmap_t *map;
     size_t offset;
     uint64_t remaining;
+    /* Last complete copy, relative to map (not its backing/root map).
+     * This is a copied range, NOT a decoder-consumed frontier. A nonzero
+     * length denotes validity; init/refill attempts invalidate the receipt.
+     * No retirement authority, pin, or synchronization is provided. */
+    size_t last_copy_offset;
+    size_t last_copy_length;
     uint8_t buffer[CLI_ZIP_INPUT_CHUNK_SIZE];
 };
 
+/* Query only; outputs are cleared when no receipt is available. The caller
+ * must serialize access to input. Output storage must be distinct and must
+ * not overlap input. Coordinates do not retain any map lifetime. */
+static inline bool zip_input_last_copy(const struct zip_input *input, size_t *offset, size_t *length)
+{
+    if (offset != NULL)
+        *offset = 0;
+    if (length != NULL)
+        *length = 0;
+    if (input == NULL || offset == NULL || length == NULL || input->last_copy_length == 0)
+        return false;
+    *offset = input->last_copy_offset;
+    *length = input->last_copy_length;
+    return true;
+}
+
 static inline cl_error_t zip_input_init(struct zip_input *input, fmap_t *map, size_t offset, uint64_t length)
 {
+    if (input != NULL) {
+        input->last_copy_offset = 0;
+        input->last_copy_length = 0;
+    }
     if (NULL == input || NULL == map)
         return CL_ENULLARG;
 
@@ -111,6 +167,10 @@ static inline cl_error_t zip_input_refill(struct zip_input *input, const uint8_t
     size_t want;
     size_t got;
 
+    if (input != NULL) {
+        input->last_copy_offset = 0;
+        input->last_copy_length = 0;
+    }
     if (NULL == input || NULL == data || NULL == length)
         return CL_ENULLARG;
 
@@ -128,6 +188,10 @@ static inline cl_error_t zip_input_refill(struct zip_input *input, const uint8_t
     if (got != want)
         return CL_EREAD;
 
+    cli_ram_archive_trace("input-copied", input->map, input->offset, got);
+
+    input->last_copy_offset = input->offset;
+    input->last_copy_length = got;
     input->offset += got;
     input->remaining -= got;
     *data   = input->buffer;
@@ -181,10 +245,12 @@ cl_error_t cli_unzip_single(cli_ctx *ctx, size_t local_header_offset);
  *
  * @param[in,out] ctx           Scan context
  * @param offset                Offset of the local file header
- * @param[out] size             Will be set to the size of the file header + file data.
+ * @param[out] size             Will be set to the admitted ZIP extent.
+ * @param[out] central_directory Set when masked local values were resolved by
+ *                              an authoritative central-directory record.
  * @return cl_error_t           CL_SUCCESS on success, or an error code on failure.
  */
-cl_error_t cli_unzip_single_header_check(cli_ctx *ctx, size_t offset, size_t *size);
+cl_error_t cli_unzip_single_header_check(cli_ctx *ctx, size_t offset, size_t *size, bool *central_directory);
 
 /**
  * @brief Unzip a single file from a zip archive.

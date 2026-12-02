@@ -38,7 +38,7 @@ use std::os::windows::io::AsRawHandle;
 use crate::codesign::Verifier;
 use flate2::read::GzDecoder;
 use hex;
-use log::{debug, error, warn};
+use log::{debug, warn};
 use tar::Archive;
 
 use crate::{
@@ -83,8 +83,9 @@ pub struct CVD {
 
 impl CVD {
     pub fn from_file(file_path: &Path) -> Result<Self, Error> {
-        let file = File::open(file_path)
-            .map_err(|_| Error::Parse(format!("Failed to open file: {:?}", file_path)))?;
+        let file = File::open(file_path).map_err(|e| {
+            Error::Parse(format!("Failed to open file {:?}: {}", file_path, e))
+        })?;
         let mut reader = BufReader::new(&file);
 
         // We need to extract the name from the filename.
@@ -234,7 +235,11 @@ impl CVD {
                 time_str
             ))
         })?;
-        let time_creation = SystemTime::UNIX_EPOCH + Duration::from_secs(time_seconds);
+        let time_creation = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(time_seconds))
+            .ok_or_else(|| {
+                Error::Parse("Creation time is outside the SystemTime range".to_string())
+            })?;
 
         Ok(Self {
             name,
@@ -259,84 +264,88 @@ impl CVD {
             .seek(std::io::SeekFrom::Start(512))
             .map_err(|_| Error::Parse("Failed to seek past CVD header".to_string()))?;
 
-        let mut file_bytes = Vec::<u8>::new();
-        let bytes_read = self
-            .file
-            .read_to_end(&mut file_bytes)
-            .map_err(|_| Error::Parse("Failed to read CVD file".to_string()))?;
-
-        debug!("Read {} bytes from CVD file", bytes_read);
-
-        let mut archive: Archive<Box<dyn Read>> = if self.is_compressed {
-            tar::Archive::new(Box::new(GzDecoder::new(file_bytes.as_slice())))
+        let reader: Box<dyn Read + '_> = if self.is_compressed {
+            Box::new(GzDecoder::new(std::io::Read::by_ref(&mut self.file)))
         } else {
-            tar::Archive::new(Box::new(BufReader::new(file_bytes.as_slice())))
+            Box::new(BufReader::new(std::io::Read::by_ref(&mut self.file)))
         };
+        let mut archive: Archive<Box<dyn Read + '_>> = tar::Archive::new(reader);
 
-        archive
-            .entries()
-            .map_err(|e| {
-                Error::Parse(format!(
-                    "Failed to enumerate files in signature archive: {}",
+        let entries = archive.entries().map_err(|e| {
+            Error::Parse(format!(
+                "Failed to enumerate files in signature archive: {}",
+                e
+            ))
+        })?;
+
+        for entry in entries {
+            let mut entry = entry.map_err(|e| {
+                Error::UnpackFailed(format!("Failed to get entry in signature archive: {}", e))
+            })?;
+
+            if !entry.header().entry_type().is_file() {
+                return Err(Error::UnpackFailed(format!(
+                    "Unsupported non-file entry in signature archive: {:?}",
+                    entry.path().ok()
+                )));
+            }
+
+            let file_path = entry.path().map_err(|e| {
+                Error::UnpackFailed(format!(
+                    "Failed to get path for file in signature archive: {}",
                     e
                 ))
-            })?
-            // .filter_map(|e| e.ok())
-            .for_each(|entry| {
-                let mut entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        error!("Failed to get entry in signature archive: {}", e);
-                        return;
-                    }
-                };
+            })?;
 
-                let file_path = match entry.path() {
-                    Ok(file_path) => file_path,
-                    Err(e) => {
-                        error!("Failed to get path for file in signature archive: {}", e);
-                        return;
-                    }
-                };
+            let filename = file_path
+                .file_name()
+                .ok_or_else(|| {
+                    Error::UnpackFailed(format!(
+                        "Failed to get filename for file in signature archive: {:?}",
+                        file_path
+                    ))
+                })?
+                .to_os_string();
 
-                let filename = match file_path.file_name() {
-                    Some(filename) => filename,
-                    None => {
-                        error!(
-                            "Failed to get filename for file in signature archive: {:?}",
-                            file_path
-                        );
-                        return;
-                    }
-                };
+            let destination_file_path = path.join(&filename);
 
-                let destination_file_path = path.join(filename);
+            debug!("Unpacking {:?} to: {:?}", filename, destination_file_path);
 
-                debug!("Unpacking {:?} to: {:?}", filename, destination_file_path);
-
-                if let Err(e) = entry.unpack(&destination_file_path) {
-                    error!("Unpack failed: {}", e);
-                }
-            });
+            entry.unpack(&destination_file_path).map_err(|e| {
+                Error::UnpackFailed(format!("Failed to unpack {:?}: {}", filename, e))
+            })?;
+        }
 
         Ok(())
     }
 
     pub fn verify_rsa_dsig(&mut self) -> Result<(), Error> {
-        let mut file_bytes = Vec::<u8>::new();
-
         self.file
             .seek(std::io::SeekFrom::Start(512))
             .map_err(|_| Error::Parse("Failed to seek past CVD header".to_string()))?;
 
-        let bytes_read = self
-            .file
-            .read_to_end(&mut file_bytes)
-            .map_err(|_| Error::Parse("Failed to read CVD file".to_string()))?;
+        let mut digest = md5::Context::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut bytes_read = 0u64;
+        loop {
+            let count = self
+                .file
+                .read(&mut buffer)
+                .map_err(|_| Error::Parse("Failed to read CVD file".to_string()))?;
+            if count == 0 {
+                break;
+            }
+            bytes_read = bytes_read
+                .checked_add(u64::try_from(count).map_err(|_| {
+                    Error::Parse("CVD byte count is not representable".to_string())
+                })?)
+                .ok_or_else(|| Error::Parse("CVD byte count overflowed".to_string()))?;
+            digest.consume(&buffer[..count]);
+        }
 
         debug!("Read {} bytes from CVD file", bytes_read);
 
-        let digest = md5::compute(&file_bytes);
+        let digest = digest.compute();
         let calculated_md5 = digest.as_slice();
         let calculated_md5 = hex::encode(calculated_md5);
 
@@ -501,6 +510,17 @@ pub unsafe extern "C" fn cvd_check(
     signer_name: *mut *mut c_char,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+    if signer_name.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("signer_name output parameter is NULL".to_string())
+        );
+    }
+
     let cvd_file_path_str = validate_str_param!(cvd_file_path_str);
     let cvd_file_path = match Path::new(cvd_file_path_str).canonicalize() {
         Ok(p) => p,
@@ -539,7 +559,15 @@ pub unsafe extern "C" fn cvd_check(
 
             match cvd.verify(Some(&verifier), disable_legacy_dsig) {
                 Ok(signer) => {
-                    let signer_cstr = std::ffi::CString::new(signer).unwrap();
+                    let signer_cstr = match CString::new(signer) {
+                        Ok(signer_cstr) => signer_cstr,
+                        Err(_) => {
+                            return ffi_error!(
+                                err = err,
+                                Error::CannotVerify("signer name contains an interior NUL".to_string())
+                            );
+                        }
+                    };
                     *signer_name = signer_cstr.into_raw();
                     true
                 }
@@ -571,6 +599,17 @@ pub unsafe extern "C" fn cvd_unpack(
     destination_path_str: *const c_char,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+    if cvd.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("CVD pointer is NULL".to_string())
+        );
+    }
+
     let mut cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
 
     let destination_path_str = validate_str_param!(destination_path_str);
@@ -609,7 +648,12 @@ pub unsafe extern "C" fn cvd_open(
     cvd_file_path_str: *const c_char,
     err: *mut *mut FFIError,
 ) -> *mut c_void {
-    let cvd_file_path_str = validate_str_param_null!(cvd_file_path_str);
+    if err.is_null() {
+        warn!("err is NULL");
+        return std::ptr::null_mut();
+    }
+
+    let cvd_file_path_str = validate_str_param_null!(cvd_file_path_str, err=err);
     let cvd_file_path = match Path::new(cvd_file_path_str).canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -648,12 +692,37 @@ pub unsafe extern "C" fn cvd_verify(
     signer_name: *mut *mut c_char,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+    if cvd.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("CVD pointer is NULL".to_string())
+        );
+    }
+    if signer_name.is_null() {
+        return ffi_error!(
+            err = err,
+            Error::CannotVerify("signer_name output parameter is NULL".to_string())
+        );
+    }
+
     let mut cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
 
     if verifier_ptr.is_null() {
         match cvd.verify(None, disable_legacy_dsig) {
             Ok(signer) => {
-                let signer_cstr = std::ffi::CString::new(signer).unwrap();
+                let signer_cstr = match CString::new(signer) {
+                    Ok(signer_cstr) => signer_cstr,
+                    Err(_) => {
+                        return ffi_error!(
+                            err = err,
+                            Error::CannotVerify("signer name contains an interior NUL".to_string())
+                        );
+                    }
+                };
                 *signer_name = signer_cstr.into_raw();
                 true
             }
@@ -666,7 +735,15 @@ pub unsafe extern "C" fn cvd_verify(
 
         match cvd.verify(Some(&verifier), disable_legacy_dsig) {
             Ok(signer) => {
-                let signer_cstr = std::ffi::CString::new(signer).unwrap();
+                let signer_cstr = match CString::new(signer) {
+                    Ok(signer_cstr) => signer_cstr,
+                    Err(_) => {
+                        return ffi_error!(
+                            err = err,
+                            Error::CannotVerify("signer name contains an interior NUL".to_string())
+                        );
+                    }
+                };
                 *signer_name = signer_cstr.into_raw();
                 true
             }
@@ -704,11 +781,19 @@ pub unsafe extern "C" fn cvd_free(cvd: *mut c_void) {
 /// The CVD pointer must be valid
 #[export_name = "cvd_get_time_creation"]
 pub unsafe extern "C" fn cvd_get_time_creation(cvd: *const c_void) -> u64 {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return 0;
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
-    cvd.time_creation
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    match cvd.time_creation.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => {
+            warn!("CVD creation time predates the Unix epoch");
+            0
+        }
+    }
 }
 
 /// C interface for getting the version of a CVD.
@@ -721,6 +806,11 @@ pub unsafe extern "C" fn cvd_get_time_creation(cvd: *const c_void) -> u64 {
 /// The CVD pointer must be valid
 #[export_name = "cvd_get_version"]
 pub unsafe extern "C" fn cvd_get_version(cvd: *const c_void) -> u32 {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return 0;
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
     cvd.version
 }
@@ -736,9 +826,20 @@ pub unsafe extern "C" fn cvd_get_version(cvd: *const c_void) -> u32 {
 /// The caller is responsible for freeing the C string. See `ffi_cstring_free`.
 #[export_name = "cvd_get_name"]
 pub unsafe extern "C" fn cvd_get_name(cvd: *const c_void) -> *mut c_char {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return std::ptr::null_mut();
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
 
-    CString::new(cvd.name.clone()).unwrap().into_raw()
+    match CString::new(cvd.name.clone()) {
+        Ok(name) => name.into_raw(),
+        Err(_) => {
+            warn!("CVD name contains an interior NUL");
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// C interface for getting the number of signatures in a CVD.
@@ -751,6 +852,11 @@ pub unsafe extern "C" fn cvd_get_name(cvd: *const c_void) -> *mut c_char {
 /// The CVD pointer must be valid
 #[export_name = "cvd_get_num_sigs"]
 pub unsafe extern "C" fn cvd_get_num_sigs(cvd: *const c_void) -> u32 {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return 0;
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
     cvd.num_sigs
 }
@@ -765,6 +871,11 @@ pub unsafe extern "C" fn cvd_get_num_sigs(cvd: *const c_void) -> u32 {
 /// The CVD pointer must be valid
 #[export_name = "cvd_get_min_flevel"]
 pub unsafe extern "C" fn cvd_get_min_flevel(cvd: *const c_void) -> u32 {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return 0;
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
     cvd.min_flevel
 }
@@ -780,8 +891,19 @@ pub unsafe extern "C" fn cvd_get_min_flevel(cvd: *const c_void) -> u32 {
 /// The CVD pointer must be valid
 #[export_name = "cvd_get_builder"]
 pub unsafe extern "C" fn cvd_get_builder(cvd: *const c_void) -> *mut c_char {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return std::ptr::null_mut();
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
-    CString::new(cvd.builder.clone()).unwrap().into_raw()
+    match CString::new(cvd.builder.clone()) {
+        Ok(builder) => builder.into_raw(),
+        Err(_) => {
+            warn!("CVD builder contains an interior NUL");
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// C interface for getting the file handle of a CVD.
@@ -797,6 +919,11 @@ pub unsafe extern "C" fn cvd_get_builder(cvd: *const c_void) -> *mut c_char {
 #[cfg(any(unix))]
 #[export_name = "cvd_get_file_descriptor"]
 pub unsafe extern "C" fn cvd_get_file_descriptor(cvd: *const c_void) -> i32 {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return -1;
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
 
     cvd.file.as_raw_fd()
@@ -815,7 +942,153 @@ pub unsafe extern "C" fn cvd_get_file_descriptor(cvd: *const c_void) -> i32 {
 #[cfg(any(windows))]
 #[export_name = "cvd_get_file_handle"]
 pub unsafe extern "C" fn cvd_get_file_handle(cvd: *const c_void) -> *mut c_void {
+    if cvd.is_null() {
+        warn!("cvd is NULL");
+        return std::ptr::null_mut();
+    }
+
     let cvd = ManuallyDrop::new(Box::from_raw(cvd as *mut CVD));
 
     cvd.file.as_raw_handle()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_to_propagates_archive_entry_failures() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "blocked", b"abc".as_slice())
+            .unwrap();
+        let archive_bytes = archive.into_inner().unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        std::fs::create_dir(destination.path().join("blocked")).unwrap();
+
+        let mut cvd_file = tempfile::NamedTempFile::new().unwrap();
+        cvd_file.write_all(&[0u8; 512]).unwrap();
+        cvd_file.write_all(&archive_bytes).unwrap();
+        cvd_file.flush().unwrap();
+
+        let mut cvd = CVD {
+            name: "test".to_string(),
+            time_creation: SystemTime::UNIX_EPOCH,
+            version: 1,
+            num_sigs: 1,
+            min_flevel: 1,
+            rsa_dsig: None,
+            md5: None,
+            builder: "test".to_string(),
+            file: cvd_file.reopen().unwrap(),
+            path: cvd_file.path().to_path_buf(),
+            is_compressed: false,
+        };
+
+        let result = cvd.unpack_to(destination.path());
+        assert!(matches!(result, Err(Error::UnpackFailed(_))));
+    }
+
+    #[test]
+    fn ffi_null_arguments_are_fail_visible() {
+        unsafe {
+            assert!(!cvd_check(
+                std::ptr::null(),
+                std::ptr::null(),
+                false,
+                false,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+            assert!(!cvd_unpack(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ));
+            assert!(cvd_open(std::ptr::null(), std::ptr::null_mut()).is_null());
+            assert!(!cvd_verify(
+                std::ptr::null(),
+                std::ptr::null(),
+                false,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+
+            assert_eq!(cvd_get_time_creation(std::ptr::null()), 0);
+            assert_eq!(cvd_get_version(std::ptr::null()), 0);
+            assert!(cvd_get_name(std::ptr::null()).is_null());
+            assert_eq!(cvd_get_num_sigs(std::ptr::null()), 0);
+            assert_eq!(cvd_get_min_flevel(std::ptr::null()), 0);
+            assert!(cvd_get_builder(std::ptr::null()).is_null());
+
+            #[cfg(unix)]
+            assert_eq!(cvd_get_file_descriptor(std::ptr::null()), -1);
+            #[cfg(windows)]
+            assert!(cvd_get_file_handle(std::ptr::null()).is_null());
+        }
+    }
+
+    #[test]
+    fn cvd_open_null_path_populates_error_output() {
+        let mut error: *mut FFIError = std::ptr::null_mut();
+
+        let result = unsafe { cvd_open(std::ptr::null(), &mut error) };
+
+        assert!(result.is_null());
+        assert!(!error.is_null());
+        let message = unsafe { CStr::from_ptr(crate::ffi_util::ffierror_fmt(error)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::ffi_util::ffierror_free(error) };
+        assert!(message.contains("cvd_file_path_str"));
+    }
+
+    #[test]
+    fn from_file_rejects_creation_time_overflow() {
+        let mut cvd_file = tempfile::NamedTempFile::new().unwrap();
+        let header_fields = format!("ClamAV-VDB:0:1:1:1::x:test:{}", u64::MAX);
+        let mut header = [b' '; 512];
+        header[..header_fields.len()].copy_from_slice(header_fields.as_bytes());
+        cvd_file.write_all(&header).unwrap();
+        cvd_file.write_all(b"COPYING").unwrap();
+        cvd_file.flush().unwrap();
+
+        let result = CVD::from_file(cvd_file.path());
+
+        assert!(matches!(
+            result,
+            Err(Error::Parse(message))
+                if message.contains("outside the SystemTime range")
+        ));
+    }
+
+    #[test]
+    fn time_getter_handles_pre_epoch_value() {
+        let cvd_file = tempfile::NamedTempFile::new().unwrap();
+        let cvd = CVD {
+            name: "test".to_string(),
+            time_creation: SystemTime::UNIX_EPOCH - Duration::from_secs(1),
+            version: 1,
+            num_sigs: 1,
+            min_flevel: 1,
+            rsa_dsig: None,
+            md5: None,
+            builder: "test".to_string(),
+            file: cvd_file.reopen().unwrap(),
+            path: cvd_file.path().to_path_buf(),
+            is_compressed: false,
+        };
+        let cvd = Box::into_raw(Box::new(cvd));
+
+        let creation_time = unsafe { cvd_get_time_creation(cvd as *const c_void) };
+
+        assert_eq!(creation_time, 0);
+        unsafe { cvd_free(cvd as *mut c_void) };
+    }
 }

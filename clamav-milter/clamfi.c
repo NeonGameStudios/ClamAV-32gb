@@ -31,14 +31,17 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <inttypes.h>
 
 #include <libmilter/mfapi.h>
 
 // libclamav
 #include "clamav.h"
 #include "others.h"
-
 // common
+#include "clamdcom.h"
 #include "optparser.h"
 #include "output.h"
 
@@ -135,7 +138,7 @@ static const char *makesanehdr(char *hdr)
     char *ret = hdr;
     if (!hdr) return HDR_UNAVAIL;
     while (*hdr) {
-        if (*hdr == '\'' || *hdr == '\t' || *hdr == '\r' || *hdr == '\n' || !isprint(*hdr))
+        if (*hdr == '\'' || *hdr == '\t' || *hdr == '\r' || *hdr == '\n' || !isprint((unsigned char)*hdr))
             *hdr = ' ';
         hdr++;
     }
@@ -151,7 +154,7 @@ static void nullify(SMFICTX *ctx, struct CLAMFI *cf, enum CFWHAT closewhat)
     if (cf->msg_subj) free(cf->msg_subj);
     if (cf->msg_date) free(cf->msg_date);
     if (cf->msg_id) free(cf->msg_id);
-    if (multircpt && cf->nrecipients) {
+    if (multircpt && cf->recipients) {
         while (cf->nrecipients) {
             cf->nrecipients--;
             free(cf->recipients[cf->nrecipients]);
@@ -216,6 +219,8 @@ static sfsistat sendchunk(struct CLAMFI *cf, unsigned char *bodyp, size_t len, S
         while (len) {
             ssize_t n = write(cf->alt, bodyp, len);
 
+            if (n < 0 && errno == EINTR)
+                continue;
             if (n <= 0) {
                 logg(LOGG_ERROR, "Failed to write temporary file\n");
                 nullify(ctx, cf, CF_BOTH);
@@ -347,11 +352,10 @@ sfsistat clamfi_abort(SMFICTX *ctx)
 sfsistat clamfi_eom(SMFICTX *ctx)
 {
     struct CLAMFI *cf;
-    char *reply;
-    int len, ret;
-    int infected   = 0;
-    int incomplete = 0;
-    char *alert    = NULL;
+    struct nc_scan_report scan_report;
+    char *reply = NULL;
+    int len, ret, written;
+    size_t alert_len, reply_size;
     unsigned int crcpt;
 
     if (!(cf = (struct CLAMFI *)smfi_getpriv(ctx)))
@@ -374,7 +378,12 @@ sfsistat clamfi_eom(SMFICTX *ctx)
     }
 
     if (cf->local) {
-        lseek(cf->alt, 0, SEEK_SET);
+        if (lseek(cf->alt, 0, SEEK_SET) < 0) {
+            logg(LOGG_ERROR, "Failed to rewind temporary file before FD submission\n");
+            nullify(ctx, cf, CF_BOTH);
+            free(cf);
+            return FailAction;
+        }
 
         if (nc_sendmsg(cf->main, cf->alt) == -1) {
             logg(LOGG_ERROR, "FD send failed\n");
@@ -393,15 +402,38 @@ sfsistat clamfi_eom(SMFICTX *ctx)
         }
     }
 
-    if (nc_recv_scan_report(cf->main, &infected, &incomplete, &alert) < 0) {
+    if (nc_recv_scan_report(cf->main, &scan_report) < 0) {
         logg(LOGG_ERROR, "No valid structured report from clamd\n");
-        free(alert);
+        nc_scan_report_free(&scan_report);
         if (cf->local)
             close(cf->alt);
         cf->alt = -1;
         nullify(ctx, cf, CF_MAIN);
         free(cf);
         return FailAction;
+    }
+
+    if (scan_report.last_alert_offset_valid) {
+        logg(LOGG_DEBUG,
+             "Structured clamd report: completion=%s root_size=%" PRIu64
+             " logical_bytes=%" PRIu64 " max_scan_size=%" PRIu64
+             " skipped_operations=%" PRIu64 " last_alert_offset=%" PRIu64 "\n",
+             scan_report_completion_name(scan_report.completion),
+             scan_report.root_size,
+             scan_report.logical_bytes,
+             scan_report.max_scan_size,
+             scan_report.skipped_operations,
+             scan_report.last_alert_offset);
+    } else {
+        logg(LOGG_DEBUG,
+             "Structured clamd report: completion=%s root_size=%" PRIu64
+             " logical_bytes=%" PRIu64 " max_scan_size=%" PRIu64
+             " skipped_operations=%" PRIu64 "\n",
+             scan_report_completion_name(scan_report.completion),
+             scan_report.root_size,
+             scan_report.logical_bytes,
+             scan_report.max_scan_size,
+             scan_report.skipped_operations);
     }
 
     if (cf->local)
@@ -412,9 +444,10 @@ sfsistat clamfi_eom(SMFICTX *ctx)
     /* Detection takes precedence over an incomplete sibling report, matching
      * the library and clamd structured-report contract.  A non-detection
      * incomplete result must never be treated as a clean milter action. */
-    if (incomplete && !infected) {
-        logg(LOGG_ERROR, "Structured clamd report is incomplete; refusing clean verdict\n");
-        free(alert);
+    if (scan_report.incomplete && !scan_report.infected) {
+        logg(LOGG_ERROR, "Structured clamd report is incomplete (%s); refusing clean verdict\n",
+             cl_strerror(scan_report.status));
+        nc_scan_report_free(&scan_report);
         nullify(ctx, cf, CF_MAIN);
         free(cf);
         return FailAction;
@@ -423,17 +456,24 @@ sfsistat clamfi_eom(SMFICTX *ctx)
     /* Keep the existing milter logging/action code while normalizing the
      * structured result into its two legacy branches. The actual report was
      * already validated by nc_recv_scan_report(). */
-    if (infected && alert && *alert) {
-        size_t reply_size = strlen(alert) + sizeof("stream:  FOUND\n");
-        reply             = (char *)malloc(reply_size);
-        if (reply)
-            snprintf(reply, reply_size, "stream: %s FOUND\n", alert);
-    } else if (infected)
+    if (scan_report.infected && scan_report.alert && *scan_report.alert) {
+        alert_len = strlen(scan_report.alert);
+        if (clamfi_scan_reply_size(alert_len, &reply_size)) {
+            reply = (char *)malloc(reply_size);
+            if (reply) {
+                written = snprintf(reply, reply_size, "stream: %s FOUND\n", scan_report.alert);
+                if (written < 0 || (size_t)written >= reply_size) {
+                    free(reply);
+                    reply = NULL;
+                }
+            }
+        }
+    } else if (scan_report.infected)
         reply = strdup("stream: structured clamd report FOUND\n");
     else
         reply = strdup("stream: OK\n");
     if (!reply) {
-        free(alert);
+        nc_scan_report_free(&scan_report);
         nullify(ctx, cf, CF_MAIN);
         free(cf);
         return FailAction;
@@ -471,8 +511,8 @@ sfsistat clamfi_eom(SMFICTX *ctx)
         if ((loginfected & (LOGINF_BASIC | LOGINF_FULL)) || addxvirus || rejectfmt || viraction) {
             char *vir = NULL;
 
-            if (alert && *alert) {
-                vir = alert;
+            if (scan_report.alert && *scan_report.alert) {
+                vir = scan_report.alert;
             } else {
                 reply[len - 7] = '\0';
                 vir            = strrchr(reply, ' ');
@@ -521,38 +561,43 @@ sfsistat clamfi_eom(SMFICTX *ctx)
                                 char *e_msg_id   = strdup(msg_id);
                                 pid_t pid;
 
-                                logg(LOGG_DEBUG, "VirusEvent: about to execute '%s' '%s' '%s' '%s' '%s' '%s' '%s' '%s'\n", viraction, vir, e_id, e_from, e_to, e_msg_subj, e_msg_id, e_msg_date);
-
-                                pthread_mutex_lock(&virusaction_lock);
-                                pid = fork();
-                                if (!pid) {
-                                    char *args[9]; /* avoid element is not computable at load time warns */
-                                    args[0] = viraction;
-                                    args[1] = vir;
-                                    args[2] = e_id;
-                                    args[3] = e_from;
-                                    args[4] = e_to;
-                                    args[5] = e_msg_subj;
-                                    args[6] = e_msg_id;
-                                    args[7] = e_msg_date;
-                                    args[8] = NULL;
-                                    exit(execvp(viraction, args));
-                                } else if (pid > 0) {
-                                    int wret;
-                                    pthread_mutex_unlock(&virusaction_lock);
-                                    while ((wret = waitpid(pid, &ret, 0)) == -1 && errno == EINTR) continue;
-                                    if (wret < 0)
-                                        logg(LOGG_ERROR, "VirusEvent: waitpid() failed: %s\n", cli_strerror(errno, er, sizeof(er)));
-                                    else {
-                                        if (WIFEXITED(ret))
-                                            logg(LOGG_DEBUG, "VirusEvent: child exited with code %d\n", WEXITSTATUS(ret));
-                                        else if (WIFSIGNALED(ret))
-                                            logg(LOGG_DEBUG, "VirusEvent: child killed by signal %d\n", WTERMSIG(ret));
-                                        else
-                                            logg(LOGG_DEBUG, "VirusEvent: child lost\n");
-                                    }
+                                if (!e_id || !e_from || !e_to || !e_msg_subj || !e_msg_date || !e_msg_id) {
+                                    logg(LOGG_ERROR, "VirusEvent: unable to allocate event arguments; skipping event\n");
                                 } else {
-                                    logg(LOGG_ERROR, "VirusEvent: fork failed: %s\n", cli_strerror(errno, er, sizeof(er)));
+                                    logg(LOGG_DEBUG, "VirusEvent: about to execute '%s' '%s' '%s' '%s' '%s' '%s' '%s' '%s'\n", viraction, vir, e_id, e_from, e_to, e_msg_subj, e_msg_id, e_msg_date);
+
+                                    pthread_mutex_lock(&virusaction_lock);
+                                    pid = fork();
+                                    if (!pid) {
+                                        char *args[9]; /* avoid element is not computable at load time warns */
+                                        args[0] = viraction;
+                                        args[1] = vir;
+                                        args[2] = e_id;
+                                        args[3] = e_from;
+                                        args[4] = e_to;
+                                        args[5] = e_msg_subj;
+                                        args[6] = e_msg_id;
+                                        args[7] = e_msg_date;
+                                        args[8] = NULL;
+                                        exit(execvp(viraction, args));
+                                    } else if (pid > 0) {
+                                        int wret;
+                                        pthread_mutex_unlock(&virusaction_lock);
+                                        while ((wret = waitpid(pid, &ret, 0)) == -1 && errno == EINTR) continue;
+                                        if (wret < 0)
+                                            logg(LOGG_ERROR, "VirusEvent: waitpid() failed: %s\n", cli_strerror(errno, er, sizeof(er)));
+                                        else {
+                                            if (WIFEXITED(ret))
+                                                logg(LOGG_DEBUG, "VirusEvent: child exited with code %d\n", WEXITSTATUS(ret));
+                                            else if (WIFSIGNALED(ret))
+                                                logg(LOGG_DEBUG, "VirusEvent: child killed by signal %d\n", WTERMSIG(ret));
+                                            else
+                                                logg(LOGG_DEBUG, "VirusEvent: child lost\n");
+                                        }
+                                    } else {
+                                        pthread_mutex_unlock(&virusaction_lock);
+                                        logg(LOGG_ERROR, "VirusEvent: fork failed: %s\n", cli_strerror(errno, er, sizeof(er)));
+                                    }
                                 }
                                 free(e_id);
                                 free(e_from);
@@ -576,7 +621,7 @@ sfsistat clamfi_eom(SMFICTX *ctx)
 
     nullify(ctx, cf, CF_MAIN);
     free(cf);
-    free(alert);
+    nc_scan_report_free(&scan_report);
     free(reply);
     return ret;
 }
@@ -686,8 +731,13 @@ int init_actions(struct optstruct *opts)
         }
     }
 
-    if ((opt = optget(opts, "VirusAction"))->enabled)
+    if ((opt = optget(opts, "VirusAction"))->enabled) {
         viraction = strdup(opt->strarg);
+        if (!viraction) {
+            logg(LOGG_ERROR, "Failed to allocate memory for VirusAction\n");
+            return 1;
+        }
+    }
 
     if ((opt = optget(opts, "OnFail"))->enabled) {
         switch (parse_action(opt->strarg)) {
@@ -749,15 +799,21 @@ int init_actions(struct optstruct *opts)
                 InfectedAction = action_reject_msg;
                 if ((opt = optget(opts, "RejectMsg"))->enabled) {
                     const char *src = opt->strarg;
-                    char *dst, c;
+                    char *dst;
+                    unsigned char c;
+                    size_t reject_size;
                     int gotpctv = 0;
 
-                    rejectfmt = dst = malloc(strlen(src) * 4 + 1);
+                    if (!src || !clamfi_reject_message_size(strlen(src), &reject_size)) {
+                        logg(LOGG_ERROR, "RejectMsg is too large to represent safely\n");
+                        return 1;
+                    }
+                    rejectfmt = dst = (char *)cli_max_malloc(reject_size);
                     if (!dst) {
                         logg(LOGG_ERROR, "Failed to allocate memory for RejectMsg\n");
                         return 1;
                     }
-                    while ((c = *src++)) {
+                    while ((c = (unsigned char)*src++)) {
                         if (!isprint(c)) {
                             logg(LOGG_ERROR, "RejectMsg contains non printable characters\n");
                             free(rejectfmt);
@@ -796,6 +852,11 @@ sfsistat clamfi_envfrom(SMFICTX *ctx, char **argv)
 {
     struct CLAMFI *cf;
     const char *login = smfi_getsymval(ctx, "{auth_authen}");
+
+    if (!argv || !argv[0]) {
+        logg(LOGG_ERROR, "Invalid envelope sender passed by libmilter\n");
+        return FailAction;
+    }
 
     if (login && smtpauthed(login)) {
         logg(LOGG_DEBUG, "Skipping scan for authenticated user %s\n", login);
@@ -840,26 +901,56 @@ sfsistat clamfi_envrcpt(SMFICTX *ctx, char **argv)
     if (!(cf = (struct CLAMFI *)smfi_getpriv(ctx)))
         return SMFIS_CONTINUE; /* whatever */
 
+    if (!argv || !argv[0] || (multircpt && cf->nrecipients == UINT_MAX)) {
+        logg(LOGG_ERROR, "Invalid recipient passed by libmilter\n");
+        nullify(ctx, cf, CF_ANY);
+        free(cf);
+        return FailAction;
+    }
+
     if (cf->all_allowed)
         cf->all_allowed &= allowed(argv[0], 0);
 
     if (multircpt) {
-        void *new_rcpt = realloc(cf->recipients, (cf->nrecipients + 1) * sizeof(*(cf->recipients)));
-        unsigned int rcpt_cnt;
-        if (!new_rcpt) {
-            logg(LOGG_ERROR, "Failed to allocate array for new recipient\n");
+        size_t recipient_count;
+        size_t recipient_length;
+        char *new_recipient;
+        void *new_rcpt;
+
+        recipient_count = (size_t)cf->nrecipients + 1U;
+        if (recipient_count > (size_t)CLI_MAX_ALLOCATION / sizeof(*(cf->recipients))) {
+            logg(LOGG_ERROR, "Recipient list is too large\n");
             nullify(ctx, cf, CF_ANY);
             free(cf);
             return FailAction;
         }
-        cf->recipients = new_rcpt;
-        rcpt_cnt       = cf->nrecipients++;
-        if (!(cf->recipients[rcpt_cnt] = strdup(argv[0]))) {
+
+        recipient_length = strlen(argv[0]);
+        if (recipient_length == SIZE_MAX || recipient_length >= (size_t)CLI_MAX_ALLOCATION) {
+            logg(LOGG_ERROR, "Recipient address is too large\n");
+            nullify(ctx, cf, CF_ANY);
+            free(cf);
+            return FailAction;
+        }
+        new_recipient = (char *)cli_max_malloc(recipient_length + 1U);
+        if (!new_recipient) {
             logg(LOGG_ERROR, "Failed to allocate space for new recipient\n");
             nullify(ctx, cf, CF_ANY);
             free(cf);
             return FailAction;
         }
+        memcpy(new_recipient, argv[0], recipient_length + 1U);
+
+        new_rcpt = cli_max_realloc(cf->recipients, recipient_count * sizeof(*(cf->recipients)));
+        if (!new_rcpt) {
+            logg(LOGG_ERROR, "Failed to allocate array for new recipient\n");
+            free(new_recipient);
+            nullify(ctx, cf, CF_ANY);
+            free(cf);
+            return FailAction;
+        }
+        cf->recipients = new_rcpt;
+        cf->recipients[cf->nrecipients++] = new_recipient;
     }
 
     return SMFIS_CONTINUE;

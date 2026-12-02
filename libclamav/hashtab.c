@@ -38,17 +38,54 @@
 static const char DELETED_KEY[] = "";
 #define DELETED_HTU32_KEY ((uint32_t)(-1))
 
-static unsigned long nearest_power(unsigned long num)
+static cl_error_t nearest_power(size_t num, size_t *power)
 {
-    unsigned long n = 64;
+    size_t n = 64;
+
+    if (!power)
+        return CL_ENULLARG;
 
     while (n < num) {
-        n <<= 1;
-        if (n == 0) {
-            return num;
-        }
+        if (n > SIZE_MAX / 2)
+            return CL_ERESOURCE;
+        n *= 2;
     }
-    return n;
+
+    *power = n;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_hashtab_table_size(size_t count, size_t element_size, size_t *bytes)
+{
+    if (!bytes || !element_size)
+        return CL_EARG;
+
+    if (count > SIZE_MAX / element_size || count > CLI_MAX_ALLOCATION / element_size)
+        return CL_ERESOURCE;
+
+    *bytes = count * element_size;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_hashtab_capacity(size_t requested, size_t element_size, size_t *capacity)
+{
+    cl_error_t ret;
+    size_t rounded;
+    size_t table_size;
+
+    if (!capacity || !element_size)
+        return CL_EARG;
+
+    ret = nearest_power(requested, &rounded);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_hashtab_table_size(rounded, element_size, &table_size);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    *capacity = rounded;
+    return CL_SUCCESS;
 }
 
 #ifdef PROFILE_HASHTABLE
@@ -167,19 +204,23 @@ static inline void PROFILE_REPORT(const struct cli_hashtable *s)
 #define PROFILE_DELETED_REUSE(s, tries)
 #define PROFILE_INSERT(s, tries)
 #define PROFILE_DATA_UPDATE(s, tries)
-#define PROFILE_HASH_DELETE(s)
 #define PROFILE_HASH_CLEAR(s)
 #define PROFILE_REPORT(s)
 #endif
 
 cl_error_t cli_hashtab_init(struct cli_hashtable *s, size_t capacity)
 {
+    cl_error_t ret;
+
     if (!s)
         return CL_ENULLARG;
 
     PROFILE_INIT(s);
 
-    capacity  = nearest_power(capacity);
+    ret = cli_hashtab_capacity(capacity, sizeof(*s->htable), &capacity);
+    if (ret != CL_SUCCESS)
+        return ret;
+
     s->htable = cli_max_calloc(capacity, sizeof(*s->htable));
     if (!s->htable) {
         return CL_EMEM;
@@ -192,6 +233,8 @@ cl_error_t cli_hashtab_init(struct cli_hashtable *s, size_t capacity)
 
 cl_error_t cli_htu32_init(struct cli_htu32 *s, size_t capacity, mpool_t *mempool)
 {
+    cl_error_t ret;
+
 #ifndef USE_MPOOL
     UNUSEDPARAM(mempool);
 #endif
@@ -201,7 +244,10 @@ cl_error_t cli_htu32_init(struct cli_htu32 *s, size_t capacity, mpool_t *mempool
 
     PROFILE_INIT(s);
 
-    capacity  = nearest_power(capacity);
+    ret = cli_hashtab_capacity(capacity, sizeof(*s->htable), &capacity);
+    if (ret != CL_SUCCESS)
+        return ret;
+
     s->htable = MPOOL_CALLOC(mempool, capacity, sizeof(*s->htable));
     if (!s->htable) {
         return CL_EMEM;
@@ -225,7 +271,7 @@ static inline uint32_t hash32shift(uint32_t key)
 
 static inline size_t hash(const unsigned char *k, const size_t len, const size_t SIZE)
 {
-    size_t Hash = 1;
+    uint32_t Hash = 1;
     size_t i;
     for (i = 0; i < len; i++) {
         /* a simple add is good, because we use the mixing function below */
@@ -311,7 +357,7 @@ const struct cli_htu32_element *cli_htu32_next(const struct cli_htu32 *s, const 
     if (!current)
         ncur = 0;
     else {
-        ncur = current - s->htable;
+        ncur = (size_t)(current - s->htable);
         if (ncur >= s->capacity)
             return NULL;
 
@@ -327,14 +373,22 @@ const struct cli_htu32_element *cli_htu32_next(const struct cli_htu32 *s, const 
 
 static cl_error_t cli_hashtab_grow(struct cli_hashtable *s)
 {
-    const size_t new_capacity = nearest_power(s->capacity + 1);
+    cl_error_t ret;
+    size_t new_capacity;
     struct cli_element *htable;
     size_t i, idx, used = 0;
+
+    if (s->capacity == SIZE_MAX)
+        return CL_ERESOURCE;
+
+    ret = cli_hashtab_capacity(s->capacity + 1, sizeof(*s->htable), &new_capacity);
+    if (ret != CL_SUCCESS)
+        return ret;
 
     cli_dbgmsg("hashtab.c: new capacity: %zu\n", new_capacity);
     if (new_capacity == s->capacity) {
         cli_errmsg("hashtab.c: capacity problem growing from: %zu\n", s->capacity);
-        return CL_EMEM;
+        return CL_ERESOURCE;
     }
     htable = cli_max_calloc(new_capacity, sizeof(*s->htable));
     if (!htable) {
@@ -384,11 +438,23 @@ static cl_error_t cli_hashtab_grow(struct cli_hashtable *s)
 
 static cl_error_t cli_htu32_grow(struct cli_htu32 *s, mpool_t *mempool)
 {
-    const size_t new_capacity        = nearest_power(s->capacity + 1);
-    struct cli_htu32_element *htable = MPOOL_CALLOC(mempool, new_capacity, sizeof(*s->htable));
+    cl_error_t ret;
+    size_t new_capacity;
+    struct cli_htu32_element *htable;
     size_t i, idx, used = 0;
+
+    if (s->capacity == SIZE_MAX)
+        return CL_ERESOURCE;
+
+    ret = cli_hashtab_capacity(s->capacity + 1, sizeof(*s->htable), &new_capacity);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    htable = MPOOL_CALLOC(mempool, new_capacity, sizeof(*s->htable));
     cli_dbgmsg("hashtab.c: new capacity: %zu\n", new_capacity);
-    if (new_capacity == s->capacity || !htable)
+    if (new_capacity == s->capacity)
+        return CL_ERESOURCE;
+    if (!htable)
         return CL_EMEM;
 
     PROFILE_GROW_START(s);
@@ -413,6 +479,7 @@ static cl_error_t cli_htu32_grow(struct cli_htu32 *s, mpool_t *mempool)
                 used++;
             } else {
                 cli_errmsg("hashtab.c: Impossible - unable to rehash table");
+                MPOOL_FREE(mempool, htable);
                 return CL_EMEM; /* this means we didn't find enough room for all elements in the new table, should never happen */
             }
         }
@@ -429,17 +496,28 @@ static cl_error_t cli_htu32_grow(struct cli_htu32 *s, mpool_t *mempool)
 
 const struct cli_element *cli_hashtab_insert(struct cli_hashtable *s, const char *key, const size_t len, const cli_element_data data)
 {
+    cl_error_t ret;
     struct cli_element *element;
-    struct cli_element *deleted_element = NULL;
-    size_t tries                        = 1;
+    struct cli_element *deleted_element;
+    size_t tries;
     size_t idx;
-    if (!s)
+
+    if (!s || !key)
         return NULL;
-    if (s->used > s->maxfill) {
-        cli_dbgmsg("hashtab.c:Growing hashtable %p, because it has exceeded maxfill, old size: %zu\n", (void *)s, s->capacity);
-        cli_hashtab_grow(s);
-    }
-    do {
+    if (!s->htable || !s->capacity || len == SIZE_MAX || len >= CLI_MAX_ALLOCATION)
+        return NULL;
+
+    for (;;) {
+        tries          = 1;
+        deleted_element = NULL;
+
+        if (s->used > s->maxfill) {
+            cli_dbgmsg("hashtab.c:Growing hashtable %p, because it has exceeded maxfill, old size: %zu\n", (void *)s, s->capacity);
+            ret = cli_hashtab_grow(s);
+            if (ret != CL_SUCCESS)
+                return NULL;
+        }
+
         PROFILE_CALC_HASH(s);
         idx     = hash((const unsigned char *)key, len, s->capacity);
         element = &s->htable[idx];
@@ -482,17 +560,20 @@ const struct cli_element *cli_hashtab_insert(struct cli_hashtable *s, const char
         /* no free place found*/
         PROFILE_HASH_EXHAUSTED(s);
         cli_dbgmsg("hashtab.c: Growing hashtable %p, because it's full, old size: %zu.\n", (void *)s, s->capacity);
-    } while (cli_hashtab_grow(s) >= 0);
-    cli_warnmsg("hashtab.c: Unable to grow hashtable\n");
-    return NULL;
+        ret = cli_hashtab_grow(s);
+        if (ret != CL_SUCCESS) {
+            cli_warnmsg("hashtab.c: Unable to grow hashtable\n");
+            return NULL;
+        }
+    }
 }
 
 cl_error_t cli_htu32_insert(struct cli_htu32 *s, const struct cli_htu32_element *item, mpool_t *mempool)
 {
     cl_error_t ret;
     struct cli_htu32_element *element;
-    struct cli_htu32_element *deleted_element = NULL;
-    size_t tries                              = 1;
+    struct cli_htu32_element *deleted_element;
+    size_t tries;
     size_t idx;
 
 #ifndef USE_MPOOL
@@ -501,11 +582,22 @@ cl_error_t cli_htu32_insert(struct cli_htu32 *s, const struct cli_htu32_element 
 
     if (!s)
         return CL_ENULLARG;
-    if (s->used > s->maxfill) {
-        cli_dbgmsg("hashtab.c:Growing hashtable %p, because it has exceeded maxfill, old size: %zu\n", (void *)s, s->capacity);
-        cli_htu32_grow(s, mempool);
-    }
-    do {
+    if (!item)
+        return CL_ENULLARG;
+    if (!s->htable || !s->capacity)
+        return CL_ESTATE;
+
+    for (;;) {
+        tries          = 1;
+        deleted_element = NULL;
+
+        if (s->used > s->maxfill) {
+            cli_dbgmsg("hashtab.c:Growing hashtable %p, because it has exceeded maxfill, old size: %zu\n", (void *)s, s->capacity);
+            ret = cli_htu32_grow(s, mempool);
+            if (ret != CL_SUCCESS)
+                return ret;
+        }
+
         PROFILE_CALC_HASH(s);
         idx     = hash_htu32(item->key, s->capacity);
         element = &s->htable[idx];
@@ -538,9 +630,12 @@ cl_error_t cli_htu32_insert(struct cli_htu32 *s, const struct cli_htu32_element 
         /* no free place found*/
         PROFILE_HASH_EXHAUSTED(s);
         cli_dbgmsg("hashtab.c: Growing hashtable %p, because it's full, old size: %zu.\n", (void *)s, s->capacity);
-    } while ((ret = cli_htu32_grow(s, mempool)) >= 0);
-    cli_warnmsg("hashtab.c: Unable to grow hashtable\n");
-    return ret;
+        ret = cli_htu32_grow(s, mempool);
+        if (ret != CL_SUCCESS) {
+            cli_warnmsg("hashtab.c: Unable to grow hashtable\n");
+            return ret;
+        }
+    }
 }
 
 void cli_hashtab_delete(struct cli_hashtable *s, const char *key, const size_t len)
@@ -644,64 +739,120 @@ cl_error_t cli_hashtab_generate_c(const struct cli_hashtable *s, const char *nam
 cl_error_t cli_hashtab_load(FILE *in, struct cli_hashtable *s)
 {
     char line[1024];
+
+    if (!in || !s)
+        return CL_ENULLARG;
+
     while (fgets(line, sizeof(line), in)) {
         char l[1024];
         size_t val;
-        sscanf(line, "%zu %1023s", &val, l);
-        cli_hashtab_insert(s, l, strlen(l), (const cli_element_data)val);
+        if (sscanf(line, "%zu %1023s", &val, l) != 2)
+            return CL_EFORMAT;
+        if (!cli_hashtab_insert(s, l, strlen(l), (const cli_element_data)val))
+            return CL_EMEM;
     }
     return CL_SUCCESS;
 }
 
 cl_error_t cli_hashset_init(struct cli_hashset *hs, size_t initial_capacity, uint8_t load_factor)
 {
+    cl_error_t ret;
+    size_t capacity;
+    size_t keys_size;
+    size_t bitmap_size;
+    uint32_t *keys;
+    uint32_t *bitmap;
+
+    if (!hs)
+        return CL_ENULLARG;
+
     if (load_factor < 50 || load_factor > 99) {
         cli_dbgmsg(MODULE_NAME "Invalid load factor: %u, using default of 80%%\n", load_factor);
         load_factor = 80;
     }
-    initial_capacity = nearest_power(initial_capacity);
-    hs->limit        = initial_capacity * load_factor / 100;
-    hs->capacity     = initial_capacity;
-    hs->mask         = initial_capacity - 1;
-    hs->count        = 0;
-    hs->keys         = cli_max_malloc(initial_capacity * sizeof(*hs->keys));
-    hs->mempool      = NULL;
-    if (!hs->keys) {
+
+    ret = cli_hashtab_capacity(initial_capacity, sizeof(*hs->keys), &capacity);
+    if (ret != CL_SUCCESS || capacity > UINT32_MAX)
+        return (ret == CL_SUCCESS) ? CL_ERESOURCE : ret;
+    ret = cli_hashtab_table_size(capacity >> 5, sizeof(*hs->bitmap), &bitmap_size);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_hashtab_table_size(capacity, sizeof(*hs->keys), &keys_size);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    keys = cli_max_malloc(keys_size);
+    if (!keys) {
         cli_errmsg("hashtab.c: Unable to allocate memory for hs->keys\n");
         return CL_EMEM;
     }
-    hs->bitmap = cli_max_calloc(initial_capacity >> 5, sizeof(*hs->bitmap));
-    if (!hs->bitmap) {
-        free(hs->keys);
+
+    bitmap = cli_max_calloc(1, bitmap_size);
+    if (!bitmap) {
+        free(keys);
         cli_errmsg("hashtab.c: Unable to allocate memory for hs->bitmap\n");
         return CL_EMEM;
     }
+
+    hs->limit    = (uint32_t)(capacity * load_factor / 100);
+    hs->capacity = (uint32_t)capacity;
+    hs->mask     = (uint32_t)capacity - 1;
+    hs->count    = 0;
+    hs->keys     = keys;
+    hs->bitmap   = bitmap;
+    hs->mempool  = NULL;
     return CL_SUCCESS;
 }
 
 cl_error_t cli_hashset_init_pool(struct cli_hashset *hs, size_t initial_capacity, uint8_t load_factor, mpool_t *mempool)
 {
+    cl_error_t ret;
+    size_t capacity;
+    size_t keys_size;
+    size_t bitmap_size;
+    uint32_t *keys;
+    uint32_t *bitmap;
+
+    if (!hs)
+        return CL_ENULLARG;
+
     if (load_factor < 50 || load_factor > 99) {
         cli_dbgmsg(MODULE_NAME "Invalid load factor: %u, using default of 80%%\n", load_factor);
         load_factor = 80;
     }
-    initial_capacity = nearest_power(initial_capacity);
-    hs->limit        = initial_capacity * load_factor / 100;
-    hs->capacity     = initial_capacity;
-    hs->mask         = initial_capacity - 1;
-    hs->count        = 0;
-    hs->mempool      = mempool;
-    hs->keys         = MPOOL_MALLOC(mempool, initial_capacity * sizeof(*hs->keys));
-    if (!hs->keys) {
+
+    ret = cli_hashtab_capacity(initial_capacity, sizeof(*hs->keys), &capacity);
+    if (ret != CL_SUCCESS || capacity > UINT32_MAX)
+        return (ret == CL_SUCCESS) ? CL_ERESOURCE : ret;
+    ret = cli_hashtab_table_size(capacity >> 5, sizeof(*hs->bitmap), &bitmap_size);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_hashtab_table_size(capacity, sizeof(*hs->keys), &keys_size);
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    keys = MPOOL_MALLOC(mempool, keys_size);
+    if (!keys) {
         cli_errmsg("hashtab.c: Unable to allocate memory pool for hs->keys\n");
         return CL_EMEM;
     }
-    hs->bitmap = MPOOL_CALLOC(mempool, initial_capacity >> 5, sizeof(*hs->bitmap));
-    if (!hs->bitmap) {
-        MPOOL_FREE(mempool, hs->keys);
+
+    bitmap = MPOOL_CALLOC(mempool, 1, bitmap_size);
+    if (!bitmap) {
+        MPOOL_FREE(mempool, keys);
         cli_errmsg("hashtab.c: Unable to allocate/initialize memory for hs->keys\n");
         return CL_EMEM;
     }
+
+    hs->limit    = (uint32_t)(capacity * load_factor / 100);
+    hs->capacity = (uint32_t)capacity;
+    hs->mask     = (uint32_t)capacity - 1;
+    hs->count    = 0;
+    hs->mempool  = mempool;
+    hs->keys     = keys;
+    hs->bitmap   = bitmap;
     return CL_SUCCESS;
 }
 
@@ -719,9 +870,9 @@ void cli_hashset_destroy(struct cli_hashset *hs)
     hs->capacity          = 0;
 }
 
-#define BITMAP_CONTAINS(bmap, val) ((bmap)[(val) >> 5] & ((uint64_t)1 << ((val)&0x1f)))
-#define BITMAP_INSERT(bmap, val) ((bmap)[(val) >> 5] |= ((uint64_t)1 << ((val)&0x1f)))
-#define BITMAP_REMOVE(bmap, val) ((bmap)[(val) >> 5] &= ~((uint64_t)1 << ((val)&0x1f)))
+#define BITMAP_CONTAINS(bmap, val) ((bmap)[(val) >> 5] & ((uint32_t)1U << ((val)&0x1f)))
+#define BITMAP_INSERT(bmap, val) ((bmap)[(val) >> 5] |= ((uint32_t)1U << ((val)&0x1f)))
+#define BITMAP_REMOVE(bmap, val) ((bmap)[(val) >> 5] &= ~((uint32_t)1U << ((val)&0x1f)))
 
 /*
  * searches the hashset for the @key.
@@ -768,10 +919,16 @@ static cl_error_t cli_hashset_grow(struct cli_hashset *hs)
     cli_dbgmsg(MODULE_NAME "Growing hashset, used: %u, capacity: %u\n", hs->count, hs->capacity);
     /* create a bigger hashset */
 
+    if (hs->capacity > UINT32_MAX / 2)
+        return CL_ERESOURCE;
+
     if (hs->mempool) {
-        rc = cli_hashset_init_pool(&new_hs, hs->capacity << 1, hs->limit * 100 / hs->capacity, hs->mempool);
+        rc = cli_hashset_init_pool(&new_hs, (size_t)hs->capacity * 2,
+                                   (uint8_t)(hs->limit * 100 / hs->capacity),
+                                   hs->mempool);
     } else {
-        rc = cli_hashset_init(&new_hs, hs->capacity << 1, hs->limit * 100 / hs->capacity);
+        rc = cli_hashset_init(&new_hs, (size_t)hs->capacity * 2,
+                              (uint8_t)(hs->limit * 100 / hs->capacity));
     }
     if (rc != CL_SUCCESS) {
         return rc;
@@ -779,7 +936,7 @@ static cl_error_t cli_hashset_grow(struct cli_hashset *hs)
     /* and copy keys */
     for (i = 0; i < hs->capacity; i++) {
         if (BITMAP_CONTAINS(hs->bitmap, i)) {
-            const size_t key = hs->keys[i];
+            const uint32_t key = hs->keys[i];
             cli_hashset_addkey_internal(&new_hs, key);
         }
     }
@@ -791,6 +948,11 @@ static cl_error_t cli_hashset_grow(struct cli_hashset *hs)
 
 cl_error_t cli_hashset_addkey(struct cli_hashset *hs, const uint32_t key)
 {
+    if (!hs)
+        return CL_ENULLARG;
+    if (hs->count == UINT32_MAX)
+        return CL_ERESOURCE;
+
     /* check that we didn't reach the load factor.
      * Even if we don't know yet whether we'd add this key */
     if (hs->count + 1 > hs->limit) {
@@ -824,13 +986,17 @@ bool cli_hashset_contains(const struct cli_hashset *hs, const uint32_t key)
 ssize_t cli_hashset_toarray(const struct cli_hashset *hs, uint32_t **array)
 {
     size_t i, j;
+    size_t array_size;
     uint32_t *arr;
 
-    if (!array) {
+    if (!hs || !array) {
         return -1;
     }
 
-    *array = arr = cli_max_malloc(hs->count * sizeof(*arr));
+    if (cli_hashtab_table_size(hs->count, sizeof(*arr), &array_size) != CL_SUCCESS)
+        return -1;
+
+    *array = arr = cli_max_malloc(array_size);
     if (!arr) {
         cli_errmsg("hashtab.c: Unable to allocate memory for array\n");
         return -1;
@@ -841,7 +1007,7 @@ ssize_t cli_hashset_toarray(const struct cli_hashset *hs, uint32_t **array)
             arr[j++] = hs->keys[i];
         }
     }
-    return j;
+    return (ssize_t)j;
 }
 
 void cli_hashset_init_noalloc(struct cli_hashset *hs)
@@ -863,7 +1029,7 @@ cl_error_t cli_map_init(struct cli_map *m, int32_t keysize, int32_t valuesize,
 {
     cl_error_t ret;
 
-    if (keysize <= 0 || valuesize < 0 || capacity <= 0) {
+    if (!m || keysize <= 0 || valuesize < 0 || capacity <= 0) {
         return CL_EARG;
     }
 
@@ -882,36 +1048,56 @@ cl_error_t cli_map_init(struct cli_map *m, int32_t keysize, int32_t valuesize,
     return CL_SUCCESS;
 }
 
+static int cli_map_allocation_size_valid(size_t count, size_t element_size)
+{
+    return element_size != 0 && count <= SIZE_MAX / element_size &&
+           count <= CLI_MAX_ALLOCATION / element_size;
+}
+
 cl_error_t cli_map_addkey(struct cli_map *m, const void *key, int32_t keysize)
 {
     uint32_t n;
     struct cli_element *el;
 
-    if (m->keysize != keysize) {
+    if (!m || !key || m->keysize != keysize) {
         return CL_EARG;
     }
 
-    el = cli_hashtab_find(&m->htab, key, keysize);
+    el = cli_hashtab_find(&m->htab, key, (size_t)keysize);
     if (el) {
         // already exists
         m->last_insert = (int32_t)el->data;
         return CL_ECREAT;
     }
+
+    if (m->nvalues == UINT32_MAX || m->nvalues > (uint32_t)INT32_MAX) {
+        return CL_EMEM;
+    }
     n = m->nvalues + 1;
     if (m->valuesize) {
         void *v;
+        const size_t value_count = (size_t)n;
+        const size_t value_size  = (size_t)m->valuesize;
 
-        v = cli_max_realloc(m->u.sized_values, (size_t)n * (size_t)m->valuesize);
+        if (!cli_map_allocation_size_valid(value_count, value_size)) {
+            return CL_EMEM;
+        }
+
+        v = cli_max_realloc(m->u.sized_values, value_count * value_size);
         if (!v) {
             return CL_EMEM;
         }
 
         m->u.sized_values = v;
-        memset((char *)m->u.sized_values + (n - 1) * m->valuesize, 0, m->valuesize);
+        memset((char *)m->u.sized_values + (value_count - 1) * value_size, 0, value_size);
     } else {
         struct cli_map_value *v;
 
-        v = cli_max_realloc(m->u.unsized_values, n * sizeof(*m->u.unsized_values));
+        if (!cli_map_allocation_size_valid((size_t)n, sizeof(*v))) {
+            return CL_EMEM;
+        }
+
+        v = cli_max_realloc(m->u.unsized_values, (size_t)n * sizeof(*v));
         if (!v) {
             return CL_EMEM;
         }
@@ -920,11 +1106,12 @@ cl_error_t cli_map_addkey(struct cli_map *m, const void *key, int32_t keysize)
         memset(&m->u.unsized_values[n - 1], 0, sizeof(*m->u.unsized_values));
     }
     m->nvalues = n;
-    if (!cli_hashtab_insert(&m->htab, key, keysize, (const cli_element_data)(n - 1))) {
+    if (!cli_hashtab_insert(&m->htab, key, (size_t)keysize,
+                            (const cli_element_data)(n - 1))) {
         return CL_EMEM;
     }
 
-    m->last_insert = n - 1;
+    m->last_insert = (int32_t)(n - 1);
     return CL_SUCCESS;
 }
 
@@ -932,11 +1119,11 @@ cl_error_t cli_map_removekey(struct cli_map *m, const void *key, int32_t keysize
 {
     struct cli_element *el;
 
-    if (m->keysize != keysize) {
+    if (!m || !key || m->keysize != keysize) {
         return CL_EARG;
     }
 
-    el = cli_hashtab_find(&m->htab, key, keysize);
+    el = cli_hashtab_find(&m->htab, key, (size_t)keysize);
     if (!el) {
         // not found, can't remove
         return CL_EUNLINK;
@@ -953,23 +1140,26 @@ cl_error_t cli_map_removekey(struct cli_map *m, const void *key, int32_t keysize
         v->valuesize = 0;
     } else {
         char *v = (char *)m->u.sized_values + (int32_t)el->data * m->valuesize;
-        memset(v, 0, m->valuesize);
+        memset(v, 0, (size_t)m->valuesize);
     }
 
-    cli_hashtab_delete(&m->htab, key, keysize);
+    cli_hashtab_delete(&m->htab, key, (size_t)keysize);
 
     return CL_SUCCESS;
 }
 
 cl_error_t cli_map_setvalue(struct cli_map *m, const void *value, int32_t valuesize)
 {
-    if ((m->valuesize && m->valuesize != valuesize) || (uint32_t)(m->last_insert) >= m->nvalues || m->last_insert < 0) {
+    if (!m || valuesize < 0 || (valuesize != 0 && !value) ||
+        (m->valuesize && m->valuesize != valuesize) ||
+        (uint32_t)(m->last_insert) >= m->nvalues || m->last_insert < 0) {
         return CL_EARG;
     }
 
     if (m->valuesize) {
-        memcpy((char *)m->u.sized_values + m->last_insert * m->valuesize,
-               value, valuesize);
+        memcpy((char *)m->u.sized_values +
+                   (size_t)m->last_insert * (size_t)m->valuesize,
+               value, (size_t)valuesize);
     } else {
         struct cli_map_value *v = &m->u.unsized_values[m->last_insert];
 
@@ -977,13 +1167,13 @@ cl_error_t cli_map_setvalue(struct cli_map *m, const void *value, int32_t values
             free(v->value);
         }
 
-        v->value = cli_max_malloc(valuesize);
+        v->value = cli_max_malloc((size_t)valuesize);
         if (!v->value) {
             cli_errmsg("hashtab.c: Unable to allocate  memory for v->value\n");
             return CL_EMEM;
         }
 
-        memcpy(v->value, value, valuesize);
+        memcpy(v->value, value, (size_t)valuesize);
         v->valuesize = valuesize;
     }
     return CL_SUCCESS;
@@ -992,11 +1182,11 @@ cl_error_t cli_map_setvalue(struct cli_map *m, const void *value, int32_t values
 cl_error_t cli_map_find(struct cli_map *m, const void *key, int32_t keysize)
 {
     struct cli_element *el;
-    if (m->keysize != keysize) {
+    if (!m || !key || m->keysize != keysize) {
         return CL_EARG;
     }
 
-    el = cli_hashtab_find(&m->htab, key, keysize);
+    el = cli_hashtab_find(&m->htab, key, (size_t)keysize);
     if (!el) {
         // not found
         return CL_EACCES;
@@ -1009,6 +1199,9 @@ cl_error_t cli_map_find(struct cli_map *m, const void *key, int32_t keysize)
 
 int cli_map_getvalue_size(struct cli_map *m)
 {
+    if (!m)
+        return -1;
+
     if (m->valuesize) {
         return m->valuesize;
     }
@@ -1022,6 +1215,9 @@ int cli_map_getvalue_size(struct cli_map *m)
 
 void *cli_map_getvalue(struct cli_map *m)
 {
+    if (!m)
+        return NULL;
+
     if (m->last_find < 0 || (uint32_t)(m->last_find) >= m->nvalues) {
         return NULL;
     }
@@ -1035,6 +1231,9 @@ void *cli_map_getvalue(struct cli_map *m)
 
 void cli_map_delete(struct cli_map *m)
 {
+    if (!m)
+        return;
+
     cli_hashtab_free(&m->htab);
 
     if (!m->valuesize) {

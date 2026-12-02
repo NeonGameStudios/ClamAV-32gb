@@ -22,6 +22,7 @@
  */
 #ifndef BYTECODE_H
 #define BYTECODE_H
+#include <stddef.h>
 #include "clamav-types.h"
 #include "clambc.h"
 #include <stdio.h>
@@ -95,6 +96,11 @@ cl_error_t cli_bytecode_context_setparam_int(struct cli_bc_ctx *ctx, unsigned i,
 cl_error_t cli_bytecode_context_setparam_ptr(struct cli_bc_ctx *ctx, unsigned i, void *data, unsigned datalen);
 cl_error_t cli_bytecode_context_setfile(struct cli_bc_ctx *ctx, fmap_t *map);
 int cli_bytecode_file_size_compatible(uint64_t file_size);
+cl_error_t cli_bytecode_table_size_check(size_t count, size_t element_size);
+cl_error_t cli_bytecode_layout_size_add(size_t current, size_t alignment,
+                                        size_t amount, size_t *next);
+int cli_bytecode_api_allowed_for_format(unsigned formatlevel, unsigned api_id);
+int cli_bytecode_global_allowed_for_format(unsigned formatlevel, unsigned global_id);
 cl_error_t cli_bytecode_context_setpe(struct cli_bc_ctx *ctx, const struct cli_pe_hook_data *data, const struct cli_exe_section *sections);
 cl_error_t cli_bytecode_context_setpdf(struct cli_bc_ctx *ctx, unsigned phase, unsigned nobjs, struct pdf_obj **objs, uint32_t *pdf_flags, size_t pdfsize, off_t pdfstartoff);
 
@@ -131,7 +137,9 @@ void cli_bytefunc_describe(const struct cli_bc *bc, unsigned funcid);
 struct cli_exe_info;
 struct cli_ctx_tag;
 struct cli_target_info;
-cl_error_t cli_bytecode_runlsig(struct cli_ctx_tag *ctx, struct cli_target_info *info, const struct cli_all_bc *bcs, unsigned bc_idx, const uint32_t *lsigcnt, const uint64_t *lsigsuboff, fmap_t *map);
+/* alert_anchor is the sole unique native logical-trigger coordinate, or
+ * CLI_OFF_NONE64 when attribution is ambiguous/unavailable. */
+cl_error_t cli_bytecode_runlsig(struct cli_ctx_tag *ctx, struct cli_target_info *info, const struct cli_all_bc *bcs, unsigned bc_idx, const uint32_t *lsigcnt, const uint64_t *lsigsuboff, fmap_t *map, uint64_t alert_anchor);
 cl_error_t cli_bytecode_runhook(struct cli_ctx_tag *cctx, const struct cl_engine *engine, struct cli_bc_ctx *ctx, unsigned id, fmap_t *map);
 
 #ifdef __cplusplus

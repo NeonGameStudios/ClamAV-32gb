@@ -1,0 +1,10 @@
+{
+  "case_name": "clean",
+  "clamonacc_event_id": 1,
+  "completion": "COMPLETE",
+  "event_id": 1,
+  "fixture_sha256": "e415b4890593939745d4c44de4f406904d0dc3866319109ba0842a9a28afa186",
+  "mode": "prevention",
+  "permission_response": "FAN_ALLOW",
+  "scan_exit_code": 0
+}

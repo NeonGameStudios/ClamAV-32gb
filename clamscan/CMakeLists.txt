@@ -18,6 +18,15 @@ target_sources( clamscan
         manager.c
         manager.h
         global.h )
+if(ENABLE_RAM_DB_LOAD_ATTESTATION)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "ENABLE_RAM_DB_LOAD_ATTESTATION is restricted to Linux")
+    endif()
+    target_sources(clamscan PRIVATE
+        ram_db_load_attestation.c
+        ram_db_load_attestation.h)
+    target_compile_definitions(clamscan PRIVATE CLAMAV_RAM_DB_LOAD_ATTESTATION=1)
+endif()
 if(WIN32)
     target_sources( clamscan
     PRIVATE

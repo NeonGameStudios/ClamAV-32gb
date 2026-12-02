@@ -49,12 +49,22 @@
 int cli_check_mydoom_log(cli_ctx *ctx)
 {
     uint32_t record[16];
-    const uint32_t *ptr;
+    const uint8_t *ptr;
     uint32_t check, key;
-    fmap_t *map         = ctx->fmap;
-    unsigned int blocks = map->len / (8 * 4);
+    fmap_t *map;
+    unsigned int blocks;
 
     cli_dbgmsg("in cli_check_mydoom_log()\n");
+    if (ctx == NULL) {
+        cli_dbgmsg("Mydoom log detector: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "Mydoom log detector input map is unavailable");
+        return CL_EPARSE;
+    }
+    blocks = map->len / (8 * 4);
     if (blocks < 2)
         return CL_CLEAN;
     if (blocks > 5)
@@ -74,7 +84,8 @@ int cli_check_mydoom_log(cli_ctx *ctx)
     while (blocks) { /* This wasn't probably intended but that's what the current code does anyway */
         const uint32_t marker_ff = 0xffffffff;
 
-        if (!memcmp(&ptr[--blocks], &marker_ff, sizeof(uint32_t)))
+        if (!memcmp(ptr + ((size_t)(--blocks) * sizeof(uint32_t)),
+                    &marker_ff, sizeof(uint32_t)))
             return CL_CLEAN;
     }
 
@@ -113,38 +124,80 @@ static uint32_t riff_endian_convert_32(uint32_t value, int big_endian)
         return le32_to_host(value);
 }
 
+static cl_error_t riff_checktimelimit(cli_ctx *ctx)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "RIFF inspection reached the configured time limit");
+
+    return status;
+}
+
+static int riff_reconcile_result(cli_ctx *ctx, int result)
+{
+    if (result == 0 && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return result;
+}
+
 /* fmap_need_off_once() uses NULL for both an unavailable range and a failed
  * backing read. Keep those cases distinct while the RIFF exploit detector
  * walks a structurally confirmed file. */
 static const void *riff_need_off(cli_ctx *ctx, off_t offset, size_t length, cl_error_t *read_status)
 {
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
     const void *ptr;
 
+    if (read_status != NULL)
+        *read_status = CL_EPARSE;
+    if (ctx == NULL || ctx->fmap == NULL || length == 0)
+        return NULL;
+
+    map = ctx->fmap;
     if (offset < 0 || (uint64_t)offset > (uint64_t)map->len ||
         length > map->len - (size_t)offset)
         return NULL;
 
     ptr = fmap_need_off_once(map, (size_t)offset, length);
-    if (NULL == ptr)
-        *read_status = CL_EREAD;
+    if (NULL == ptr) {
+        if (read_status != NULL)
+            *read_status = CL_EREAD;
+    } else if (read_status != NULL) {
+        *read_status = CL_SUCCESS;
+    }
 
     return ptr;
 }
 
-static int riff_read_chunk(cli_ctx *ctx, off_t *offset, int big_endian, int rec_level, cl_error_t *read_status)
+static int riff_read_chunk(cli_ctx *ctx, off_t *offset, int big_endian, int rec_level, uint64_t limit,
+                           cl_error_t *read_status)
 {
+    cl_error_t time_status;
     uint32_t cache_buf;
-    char *buffer;
-    const uint32_t *buf;
+    const char *buffer;
+    const uint8_t *buf;
     uint32_t chunk_size;
     uint64_t next_offset;
+    uint64_t list_end;
     off_t cur_offset = *offset;
     fmap_t *map      = ctx->fmap;
+
+    time_status = riff_checktimelimit(ctx);
+    if (time_status != CL_SUCCESS)
+        return time_status;
 
     if (rec_level > 1000) {
         cli_dbgmsg("riff_read_chunk: recursion level exceeded\n");
         cli_mark_scan_incomplete(ctx, "RIFF inspection exceeded the nested-list limit");
+        return CL_EPARSE;
+    }
+
+    if (cur_offset < 0 || (uint64_t)cur_offset > limit || 8 > limit - (uint64_t)cur_offset) {
+        cli_mark_scan_incomplete(ctx, "RIFF chunk header exceeded its containing range");
+        if (read_status != NULL)
+            *read_status = CL_EPARSE;
         return CL_EPARSE;
     }
 
@@ -154,22 +207,30 @@ static int riff_read_chunk(cli_ctx *ctx, off_t *offset, int big_endian, int rec_
     }
     cur_offset += 4 * 2;
 
-    buffer = (char *)buf;
+    buffer = (const char *)buf;
     memcpy(&cache_buf, buffer + sizeof(cache_buf),
            sizeof(cache_buf));
     chunk_size = riff_endian_convert_32(cache_buf, big_endian);
 
     next_offset = (uint64_t)cur_offset + chunk_size;
-    if (next_offset < (uint64_t)cur_offset || next_offset > map->len) {
+    if (next_offset < (uint64_t)cur_offset || next_offset > limit || next_offset > map->len) {
         cli_mark_scan_incomplete(ctx, "RIFF chunk data was truncated");
         return CL_EPARSE;
     }
     if (chunk_size & 1) {
+        if (next_offset == UINT64_MAX) {
+            cli_mark_scan_incomplete(ctx, "RIFF chunk padding coordinate overflowed");
+            return CL_EPARSE;
+        }
         next_offset++;
-        if (next_offset > map->len) {
+        if (next_offset > limit || next_offset > map->len) {
             cli_mark_scan_incomplete(ctx, "RIFF chunk padding was truncated");
             return CL_EPARSE;
         }
+    }
+    if (next_offset > (uint64_t)INT64_MAX) {
+        cli_mark_scan_incomplete(ctx, "RIFF chunk coordinate exceeded the supported range");
+        return CL_EPARSE;
     }
     *offset = (off_t)next_offset;
 
@@ -191,8 +252,20 @@ static int riff_read_chunk(cli_ctx *ctx, off_t *offset, int big_endian, int rec_
             cli_mark_scan_incomplete(ctx, "RIFF list type was truncated");
             return (*read_status == CL_EREAD) ? CL_EREAD : CL_EPARSE;
         }
+        list_end = (uint64_t)cur_offset + chunk_size;
         *offset = cur_offset + 4;
-        return riff_read_chunk(ctx, offset, big_endian, ++rec_level, read_status);
+        while ((uint64_t)*offset < list_end) {
+            int child_ret = riff_read_chunk(ctx, offset, big_endian, rec_level + 1, list_end, read_status);
+
+            if (child_ret != 1)
+                return child_ret;
+        }
+        if ((uint64_t)*offset != list_end) {
+            cli_mark_scan_incomplete(ctx, "RIFF list contents did not end at the declared boundary");
+            return CL_EPARSE;
+        }
+        *offset = (off_t)next_offset;
+        return 1;
     }
 
     /* FIXME: WTF!?
@@ -205,19 +278,34 @@ static int riff_read_chunk(cli_ctx *ctx, off_t *offset, int big_endian, int rec_
 
 int cli_check_riff_exploit(cli_ctx *ctx)
 {
-    const uint32_t *buf;
+    cl_error_t time_status;
+    const uint8_t *buf;
     int big_endian, retval;
     cl_error_t read_status = CL_SUCCESS;
     off_t offset;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
+    uint32_t riff_size_raw;
+    uint64_t riff_end;
 
     cli_dbgmsg("in cli_check_riff_exploit()\n");
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "RIFF input map is unavailable");
+        return CL_EPARSE;
+    }
+    map = ctx->fmap;
+
+    time_status = riff_checktimelimit(ctx);
+    if (time_status != CL_SUCCESS)
+        return time_status;
 
     /* A map shorter than the fixed RIFF/ACON probe is not a candidate. Once
      * the complete probe range exists, a failed fmap read is an operational
      * failure and must not be reduced to a clean non-RIFF result. */
     if (map->len < 4 * 3)
-        return 0;
+        return riff_reconcile_result(ctx, 0);
     if (!(buf = riff_need_off(ctx, 0, 4 * 3, &read_status))) {
         cli_mark_scan_incomplete(ctx, "RIFF header could not be read completely");
         return (read_status == CL_EREAD) ? CL_EREAD : CL_EPARSE;
@@ -229,21 +317,38 @@ int cli_check_riff_exploit(cli_ctx *ctx)
         big_endian = TRUE;
     } else {
         /* Not a RIFF file */
-        return 0;
+        return riff_reconcile_result(ctx, 0);
     }
 
-    if (memcmp(&buf[2], "ACON", 4) != 0) {
+    if (memcmp(buf + (2U * sizeof(uint32_t)), "ACON", 4) != 0) {
         /* Only scan MS animated icon files */
         /* There is a *lot* of broken software out there that produces bad RIFF files */
-        return 0;
+        return riff_reconcile_result(ctx, 0);
+    }
+
+    memcpy(&riff_size_raw, buf + sizeof(uint32_t), sizeof(riff_size_raw));
+    /* Promote before adding the fixed RIFF header size.  The format field is
+     * 32-bit, but a 64-bit fmap can represent the resulting end coordinate
+     * at the 4-GiB boundary without wrapping it back to zero. */
+    riff_end = (uint64_t)8U + riff_endian_convert_32(riff_size_raw, big_endian);
+    if (riff_end < 12U || riff_end > map->len) {
+        cli_mark_scan_incomplete(ctx, "RIFF container range was truncated");
+        return CL_EPARSE;
     }
 
     offset = 4 * 3;
-    do {
-        retval = riff_read_chunk(ctx, &offset, big_endian, 1, &read_status);
-    } while (retval == 1);
+    if ((uint64_t)offset < riff_end) {
+        do {
+            retval = riff_read_chunk(ctx, &offset, big_endian, 1, riff_end, &read_status);
+        } while (retval == 1 && (uint64_t)offset < riff_end);
 
-    return retval;
+        if (retval == 1 && (uint64_t)offset == riff_end)
+            retval = 0;
+    } else {
+        retval = 0;
+    }
+
+    return riff_reconcile_result(ctx, retval);
 }
 
 static inline int swizz_j48(const uint16_t n[])
@@ -269,6 +374,9 @@ void cli_detect_swizz_str(const unsigned char *str, uint32_t len, struct swizz_s
     uint16_t ngram_cnts[3];
     uint16_t words = 0;
     int ret;
+
+    if (str == NULL || stats == NULL || len < 2)
+        return;
 
     stats->entries++;
     for (i = 0; (i < (size_t)len - 1) && (j < sizeof(stri) - 2); i += 2) {

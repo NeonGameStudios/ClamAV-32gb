@@ -38,7 +38,7 @@
 #endif
 #include <time.h>
 
-#include "elf.h"
+#include "clamav_elf.h"
 #include "clamav.h"
 #include "execs.h"
 #include "matcher.h"
@@ -62,8 +62,11 @@ static size_t cli_elf_readn(fmap_t *map, void *dst, uint64_t at, size_t len)
 {
     /* fmap_readn() uses (size_t)-1 for both callback failures and an offset
      * beyond the map. Preserve an impossible ELF coordinate as short input;
-     * only an in-range callback failure is an operational read error. */
+     * only an in-range callback failure for a fully available structure is an
+     * operational read error. */
     if (at > (uint64_t)map->len)
+        return 0;
+    if (len > map->len - (size_t)at)
         return 0;
     return fmap_readn(map, dst, (size_t)at, len);
 }
@@ -97,10 +100,40 @@ static cl_error_t cli_elf_broken_result(cli_ctx *ctx, cl_error_t fallback)
     return ret;
 }
 
-static uint32_t cli_rawaddr32(uint32_t vaddr, struct elf_program_hdr32 *ph, uint16_t phnum, uint8_t conv, uint8_t *err)
+static cl_error_t cli_elf_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret = cli_checktimelimit(ctx);
+
+    if (ret != CL_SUCCESS && ctx) {
+        cli_mark_scan_incomplete(ctx, reason);
+
+        /* The common deadline helper records the generic limit name first so
+         * public scans remain fail-visible even when optional heuristics are
+         * disabled. Metadata callers also need the parser-specific cause for
+         * direct diagnostics, but do not replace an earlier non-timeout cause. */
+        if (ret == CL_ETIMEOUT && reason != NULL &&
+            strncmp(reason, "ELF metadata ", strlen("ELF metadata ")) == 0 &&
+            ctx->scan_incomplete_reason != NULL &&
+            strcmp(ctx->scan_incomplete_reason, "Heuristics.Limits.Exceeded.MaxScanTime") == 0)
+            ctx->scan_incomplete_reason = reason;
+    }
+
+    return ret;
+}
+
+static cl_error_t cli_elf_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static uint64_t cli_rawaddr32(uint32_t vaddr, struct elf_program_hdr32 *ph, uint16_t phnum, uint8_t conv, uint8_t *err)
 {
     uint16_t i, found = 0;
-    uint32_t start, memsz, delta, file_offset;
+    uint32_t start, memsz;
+    uint64_t delta, file_offset;
 
     for (i = 0; i < phnum; i++) {
         start = EC32(ph[i].p_vaddr, conv);
@@ -117,12 +150,8 @@ static uint32_t cli_rawaddr32(uint32_t vaddr, struct elf_program_hdr32 *ph, uint
     }
 
     *err = 0;
-    delta       = vaddr - start;
+    delta       = (uint64_t)(vaddr - start);
     file_offset = EC32(ph[i].p_offset, conv);
-    if (delta > UINT32_MAX - file_offset) {
-        *err = 1;
-        return 0;
-    }
     return file_offset + delta;
 }
 
@@ -160,6 +189,8 @@ static cl_error_t cli_elf_fileheader(cli_ctx *ctx, fmap_t *map, union elf_file_h
                                      uint8_t *do_convert, uint8_t *is64)
 {
     uint8_t format64, conv;
+    uint16_t ehsize;
+    size_t minimum_ehsize;
     cl_error_t read_status;
     size_t bytes_read;
 
@@ -203,7 +234,7 @@ static cl_error_t cli_elf_fileheader(cli_ctx *ctx, fmap_t *map, union elf_file_h
             cli_dbgmsg("ELF: File is little-endian - data conversion enabled\n");
         conv = 1;
 #endif
-    } else {
+    } else if (file_hdr->hdr64.e_ident[5] == 2) {
 #if WORDS_BIGENDIAN == 0
         if (ctx)
             cli_dbgmsg("ELF: File is big-endian - data conversion enabled\n");
@@ -213,6 +244,9 @@ static cl_error_t cli_elf_fileheader(cli_ctx *ctx, fmap_t *map, union elf_file_h
             cli_dbgmsg("ELF: File is big-endian - conversion not required\n");
         conv = 0;
 #endif
+    } else {
+        cli_dbgmsg("ELF: Unknown data encoding (%u)\n", file_hdr->hdr64.e_ident[5]);
+        return cli_elf_broken_result(ctx, CL_BREAK);
     }
 
     *do_convert = conv;
@@ -222,6 +256,17 @@ static cl_error_t cli_elf_fileheader(cli_ctx *ctx, fmap_t *map, union elf_file_h
     file_hdr->hdr64.e_type    = EC16(file_hdr->hdr64.e_type, conv);
     file_hdr->hdr64.e_machine = EC16(file_hdr->hdr64.e_machine, conv);
     file_hdr->hdr64.e_version = EC32(file_hdr->hdr64.e_version, conv);
+
+    /* Both the identification-byte version and the object-header version
+     * must describe the current ELF format before any table metadata is
+     * trusted. Reserved or invalid versions are confirmed malformed input,
+     * not a reason to continue with partial structural assumptions. */
+    if (file_hdr->hdr64.e_ident[6] != 1 || file_hdr->hdr64.e_version != 1) {
+        cli_dbgmsg("ELF: Unsupported or invalid file version\n");
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "ELF file version is invalid");
+        return CL_EFORMAT;
+    }
 
     if (format64) {
         /* Read rest of 64-bit header */
@@ -264,6 +309,31 @@ static cl_error_t cli_elf_fileheader(cli_ctx *ctx, fmap_t *map, union elf_file_h
         memset(file_hdr->hdr32.pad, 0, ELF_HDR_SIZEDIFF);
     }
 
+    if (format64) {
+        ehsize         = file_hdr->hdr64.e_ehsize;
+        minimum_ehsize = sizeof(struct elf_file_hdr64);
+    } else {
+        ehsize         = file_hdr->hdr32.hdr.e_ehsize;
+        minimum_ehsize = sizeof(struct elf_file_hdr32);
+    }
+
+    /* The ELF ABI permits future header extensions, but the declared header
+     * cannot omit fields understood by this parser or extend beyond the
+     * containing map. Ignore any in-map extension bytes as permitted by the
+     * format and keep all known fields range-safe. */
+    if ((size_t)ehsize < minimum_ehsize) {
+        cli_dbgmsg("ELF: File header size is smaller than the ELF class header\n");
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "ELF file header size is invalid");
+        return CL_EFORMAT;
+    }
+    if ((size_t)ehsize > map->len) {
+        cli_dbgmsg("ELF: File header extends beyond the input map\n");
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "ELF file header extends beyond the input map");
+        return CL_BREAK;
+    }
+
     return CL_CLEAN;
 }
 
@@ -273,7 +343,9 @@ static int cli_elf_ph32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
 {
     struct elf_program_hdr32 *program_hdr = NULL;
     uint16_t phnum, phentsize;
-    uint32_t entry, fentry = 0, phoff;
+    uint32_t entry;
+    uint64_t fentry = 0;
+    uint64_t phoff;
     uint32_t i;
     uint8_t err;
 
@@ -286,7 +358,7 @@ static int cli_elf_ph32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
     }
     entry = file_hdr->e_entry;
 
-    if (phnum && entry) {
+    if (phnum) {
         phentsize = file_hdr->e_phentsize;
         /* Sanity check */
         if (phentsize != sizeof(struct elf_program_hdr32)) {
@@ -296,13 +368,15 @@ static int cli_elf_ph32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
 
         phoff = file_hdr->e_phoff;
         if (ctx) {
-            cli_dbgmsg("ELF: Program header table offset: %u\n", phoff);
+            cli_dbgmsg("ELF: Program header table offset: " STDu64 "\n", phoff);
         }
 
         if (phnum) {
             program_hdr = (struct elf_program_hdr32 *)cli_max_calloc(phnum, sizeof(struct elf_program_hdr32));
             if (!program_hdr) {
                 cli_errmsg("ELF: Can't allocate memory for program headers\n");
+                if (ctx)
+                    cli_mark_scan_incomplete(ctx, "ELF program header table could not be allocated");
                 return CL_EMEM;
             }
             if (ctx) {
@@ -312,6 +386,12 @@ static int cli_elf_ph32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
 
         for (i = 0; i < phnum; i++) {
             cl_error_t read_status;
+
+            read_status = cli_elf_checktimelimit(ctx, "ELF program-header traversal reached the configured time limit");
+            if (read_status != CL_SUCCESS) {
+                free(program_hdr);
+                return read_status;
+            }
 
             err = 0;
             read_status = cli_elf_read_status(ctx,
@@ -346,16 +426,19 @@ static int cli_elf_ph32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
             }
         }
 
-        fentry = cli_rawaddr32(entry, program_hdr, phnum, conv, &err);
+        if (entry) {
+            fentry = cli_rawaddr32(entry, program_hdr, phnum, conv, &err);
+            if (err) {
+                cli_dbgmsg("ELF: Can't calculate file offset of entry point\n");
+                free(program_hdr);
+                return cli_elf_broken_result(ctx, CL_EFORMAT);
+            }
+            if (ctx) {
+                cli_dbgmsg("ELF: Entry point address: 0x%.8x\n", entry);
+                cli_dbgmsg("ELF: Entry point offset: 0x" STDx64 " (" STDu64 ")\n", fentry, fentry);
+            }
+        }
         free(program_hdr);
-        if (err) {
-            cli_dbgmsg("ELF: Can't calculate file offset of entry point\n");
-            return cli_elf_broken_result(ctx, CL_EFORMAT);
-        }
-        if (ctx) {
-            cli_dbgmsg("ELF: Entry point address: 0x%.8x\n", entry);
-            cli_dbgmsg("ELF: Entry point offset: 0x%.8x (%d)\n", fentry, fentry);
-        }
     }
 
     if (elfinfo) {
@@ -391,7 +474,7 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
     }
     entry = file_hdr->e_entry;
 
-    if (phnum && entry) {
+    if (phnum) {
         phentsize = file_hdr->e_phentsize;
         /* Sanity check */
         if (phentsize != sizeof(struct elf_program_hdr64)) {
@@ -408,6 +491,8 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
             program_hdr = (struct elf_program_hdr64 *)cli_max_calloc(phnum, sizeof(struct elf_program_hdr64));
             if (!program_hdr) {
                 cli_errmsg("ELF: Can't allocate memory for program headers\n");
+                if (ctx)
+                    cli_mark_scan_incomplete(ctx, "ELF program header table could not be allocated");
                 return CL_EMEM;
             }
             if (ctx) {
@@ -417,6 +502,18 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
 
         for (i = 0; i < phnum; i++) {
             cl_error_t read_status;
+
+            read_status = cli_elf_checktimelimit(ctx, "ELF program-header traversal reached the configured time limit");
+            if (read_status != CL_SUCCESS) {
+                free(program_hdr);
+                return read_status;
+            }
+
+            if (i + 1 < phnum && phoff > UINT64_MAX - sizeof(struct elf_program_hdr64)) {
+                cli_dbgmsg("ELF: Program header table coordinate overflow\n");
+                free(program_hdr);
+                return cli_elf_broken_result(ctx, CL_EFORMAT);
+            }
 
             err = 0;
             read_status = cli_elf_read_status(ctx,
@@ -429,7 +526,6 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
             }
             if (read_status != CL_SUCCESS)
                 err = 1;
-            phoff += sizeof(struct elf_program_hdr64);
 
             if (err) {
                 cli_dbgmsg("ELF: Can't read segment #%d\n", i);
@@ -439,6 +535,8 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
                 free(program_hdr);
                 return cli_elf_broken_result(ctx, CL_BREAK);
             }
+
+            phoff += sizeof(struct elf_program_hdr64);
 
             if (ctx) {
                 cli_dbgmsg("ELF: Segment #%d\n", i);
@@ -451,16 +549,19 @@ static cl_error_t cli_elf_ph64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *e
             }
         }
 
-        fentry = cli_rawaddr64(entry, program_hdr, phnum, conv, &err);
+        if (entry) {
+            fentry = cli_rawaddr64(entry, program_hdr, phnum, conv, &err);
+            if (err) {
+                cli_dbgmsg("ELF: Can't calculate file offset of entry point\n");
+                free(program_hdr);
+                return cli_elf_broken_result(ctx, CL_EFORMAT);
+            }
+            if (ctx) {
+                cli_dbgmsg("ELF: Entry point address: 0x%.16" PRIx64 "\n", entry);
+                cli_dbgmsg("ELF: Entry point offset: 0x%.16" PRIx64 " (" STDi64 ")\n", fentry, fentry);
+            }
+        }
         free(program_hdr);
-        if (err) {
-            cli_dbgmsg("ELF: Can't calculate file offset of entry point\n");
-            return cli_elf_broken_result(ctx, CL_EFORMAT);
-        }
-        if (ctx) {
-            cli_dbgmsg("ELF: Entry point address: 0x%.16" PRIx64 "\n", entry);
-            cli_dbgmsg("ELF: Entry point offset: 0x%.16" PRIx64 " (" STDi64 ")\n", fentry, fentry);
-        }
     }
 
     if (elfinfo) {
@@ -483,7 +584,8 @@ static int cli_elf_sh32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
 {
     struct elf_section_hdr32 *section_hdr = NULL;
     uint16_t shnum, shentsize;
-    uint32_t shoff, i;
+    uint64_t shoff;
+    uint32_t i;
 
     shnum = file_hdr->e_shnum;
     cli_dbgmsg("ELF: Number of sections: %d\n", shnum);
@@ -511,17 +613,21 @@ static int cli_elf_sh32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
 
     shoff = file_hdr->e_shoff;
     if (ctx)
-        cli_dbgmsg("ELF: Section header table offset: %d\n", shoff);
+        cli_dbgmsg("ELF: Section header table offset: " STDu64 "\n", shoff);
 
     if (elfinfo) {
         elfinfo->sections = (struct cli_exe_section *)cli_max_calloc(shnum, sizeof(struct cli_exe_section));
         if (!elfinfo->sections) {
             cli_dbgmsg("ELF: Can't allocate memory for section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF section metadata table could not be allocated");
             return CL_EMEM;
         }
         elfinfo->sections64 = (struct cli_exe_section64 *)cli_max_calloc(shnum, sizeof(struct cli_exe_section64));
         if (!elfinfo->sections64) {
             cli_dbgmsg("ELF: Can't allocate memory for native-width section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF native-width section metadata table could not be allocated");
             return CL_EMEM;
         }
     }
@@ -530,6 +636,8 @@ static int cli_elf_sh32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
         section_hdr = (struct elf_section_hdr32 *)cli_max_calloc(shnum, shentsize);
         if (!section_hdr) {
             cli_errmsg("ELF: Can't allocate memory for section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF section header table could not be allocated");
             return CL_EMEM;
         }
         if (ctx) {
@@ -541,6 +649,12 @@ static int cli_elf_sh32(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
     for (i = 0; i < shnum; i++) {
         uint32_t sh_type, sh_flags;
         cl_error_t read_status;
+
+        read_status = cli_elf_checktimelimit(ctx, "ELF section-header traversal reached the configured time limit");
+        if (read_status != CL_SUCCESS) {
+            free(section_hdr);
+            return read_status;
+        }
 
         read_status = cli_elf_read_status(ctx,
                                            cli_elf_readn(map, &section_hdr[i], shoff, sizeof(struct elf_section_hdr32)),
@@ -632,11 +746,15 @@ static int cli_elf_sh64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
         elfinfo->sections = (struct cli_exe_section *)cli_max_calloc(shnum, sizeof(struct cli_exe_section));
         if (!elfinfo->sections) {
             cli_dbgmsg("ELF: Can't allocate memory for section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF section metadata table could not be allocated");
             return CL_EMEM;
         }
         elfinfo->sections64 = (struct cli_exe_section64 *)cli_max_calloc(shnum, sizeof(struct cli_exe_section64));
         if (!elfinfo->sections64) {
             cli_dbgmsg("ELF: Can't allocate memory for native-width section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF native-width section metadata table could not be allocated");
             return CL_EMEM;
         }
     }
@@ -645,6 +763,8 @@ static int cli_elf_sh64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
         section_hdr = (struct elf_section_hdr64 *)cli_max_calloc(shnum, shentsize);
         if (!section_hdr) {
             cli_errmsg("ELF: Can't allocate memory for section headers\n");
+            if (ctx)
+                cli_mark_scan_incomplete(ctx, "ELF section header table could not be allocated");
             return CL_EMEM;
         }
         if (ctx) {
@@ -657,6 +777,18 @@ static int cli_elf_sh64(cli_ctx *ctx, fmap_t *map, struct cli_exe_info *elfinfo,
         uint32_t sh_type, sh_flags;
         uint64_t section_addr, section_offset, section_size;
         cl_error_t read_status;
+
+        read_status = cli_elf_checktimelimit(ctx, "ELF section-header traversal reached the configured time limit");
+        if (read_status != CL_SUCCESS) {
+            free(section_hdr);
+            return read_status;
+        }
+
+        if (i + 1 < shnum && shoff > UINT64_MAX - sizeof(struct elf_section_hdr64)) {
+            cli_dbgmsg("ELF: Section header table coordinate overflow\n");
+            free(section_hdr);
+            return cli_elf_broken_result(ctx, CL_EFORMAT);
+        }
 
         read_status = cli_elf_read_status(ctx,
                                            cli_elf_readn(map, &section_hdr[i], shoff, sizeof(struct elf_section_hdr64)),
@@ -792,11 +924,29 @@ static void cli_elf_sectionlog(uint32_t sh_type, uint32_t sh_flags)
 cl_error_t cli_scanelf(cli_ctx *ctx)
 {
     union elf_file_hdr file_hdr;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
     cl_error_t ret;
     uint8_t conv = 0, is64 = 0;
 
     cli_dbgmsg("in cli_scanelf\n");
+
+    if (ctx == NULL) {
+        cli_dbgmsg("ELF: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "ELF input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
+    ret = cli_elf_checktimelimit(ctx, "ELF inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     /* Load header to determine size and class */
     ret = cli_elf_fileheader(ctx, map, &file_hdr, &conv, &is64);
@@ -880,6 +1030,10 @@ cl_error_t cli_scanelf(cli_ctx *ctx)
     }
 
     /* Program headers and Entry */
+    ret = cli_elf_checktimelimit(ctx, "ELF program-header inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     if (is64) {
         ret = cli_elf_ph64(ctx, map, NULL, &(file_hdr.hdr64), conv);
     } else {
@@ -894,6 +1048,10 @@ cl_error_t cli_scanelf(cli_ctx *ctx)
     }
 
     /* Sections */
+    ret = cli_elf_checktimelimit(ctx, "ELF section-header inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     if (is64) {
         ret = cli_elf_sh64(ctx, map, NULL, &(file_hdr.hdr64), conv);
     } else {
@@ -906,6 +1064,9 @@ cl_error_t cli_scanelf(cli_ctx *ctx)
         cli_mark_scan_incomplete(ctx, "ELF section-header parsing failed before inspection completed");
         return ret;
     }
+
+    if (ctx->scan_incomplete)
+        return CL_EPARSE;
 
     return CL_CLEAN;
 }
@@ -921,10 +1082,24 @@ cl_error_t cli_elfheader(cli_ctx *ctx, struct cli_exe_info *elfinfo)
 
     cli_dbgmsg("in cli_elfheader\n");
 
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (elfinfo == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "ELF input map is unavailable");
+        return CL_EPARSE;
+    }
+
     // TODO This code assumes elfinfo->offset == 0, which might not always
     // be the case.  For now just print this debug message and continue on
     if (0 != elfinfo->offset) {
         cli_dbgmsg("cli_elfheader: Assumption Violated: elfinfo->offset != 0\n");
+    }
+
+    ret = cli_elf_checktimelimit(ctx, "ELF metadata inspection reached the configured time limit");
+    if (ret != CL_SUCCESS) {
+        goto done;
     }
 
     ret = cli_elf_fileheader(NULL, ctx->fmap, &file_hdr, &conv, &is64);
@@ -933,6 +1108,11 @@ cl_error_t cli_elfheader(cli_ctx *ctx, struct cli_exe_info *elfinfo)
     }
 
     /* Program headers and Entry */
+    ret = cli_elf_checktimelimit(ctx, "ELF metadata program-header inspection reached the configured time limit");
+    if (ret != CL_SUCCESS) {
+        goto done;
+    }
+
     if (is64) {
         ret = cli_elf_ph64(NULL, ctx->fmap, elfinfo, &(file_hdr.hdr64), conv);
     } else {
@@ -943,6 +1123,11 @@ cl_error_t cli_elfheader(cli_ctx *ctx, struct cli_exe_info *elfinfo)
     }
 
     /* Section Headers */
+    ret = cli_elf_checktimelimit(ctx, "ELF metadata section-header inspection reached the configured time limit");
+    if (ret != CL_SUCCESS) {
+        goto done;
+    }
+
     if (is64) {
         ret = cli_elf_sh64(NULL, ctx->fmap, elfinfo, &(file_hdr.hdr64), conv);
     } else {
@@ -961,7 +1146,7 @@ done:
     if (ctx && ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_VERIFIED)
         cli_mark_scan_incomplete(ctx, "ELF metadata parsing ended before inspection completed");
 
-    return ret;
+    return cli_elf_reconcile_status(ctx, ret);
 }
 
 /*
@@ -973,12 +1158,22 @@ cl_error_t cli_unpackelf(cli_ctx *ctx)
     char *tempfile = NULL;
     int ndesc      = -1;
     uint64_t temporary_reserved = 0;
-    struct cli_bc_ctx *bc_ctx;
+    struct cli_bc_ctx *bc_ctx = NULL;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "ELF input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
 
     /* Bytecode BC_ELF_UNPACKER hook */
     bc_ctx = cli_bytecode_context_alloc();
     if (!bc_ctx) {
         cli_errmsg("cli_scanelf: can't allocate memory for bc_ctx\n");
+        cli_mark_scan_incomplete(ctx, "ELF bytecode unpacker context could not be allocated");
         ret = CL_EMEM;
         goto done;
     }
@@ -1012,16 +1207,14 @@ done:
     if (-1 != ndesc) {
         if (close(ndesc) != 0) {
             cli_mark_scan_incomplete(ctx, "ELF unpacked output could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-                ret = CL_EWRITE;
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
         }
     }
     if (NULL != tempfile) {
         if (!ctx->engine->keeptmp) {
             if (cli_unlink(tempfile) != 0) {
                 cli_mark_scan_incomplete(ctx, "ELF unpacked output could not be removed");
-                if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-                    ret = CL_EUNLINK;
+                ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
             }
         }
         free(tempfile);
@@ -1034,5 +1227,5 @@ done:
         cli_bytecode_context_destroy(bc_ctx);
     }
 
-    return ret;
+    return cli_elf_reconcile_status(ctx, ret);
 }

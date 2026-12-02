@@ -26,6 +26,11 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef HAVE_UNISTD_H
@@ -39,16 +44,20 @@
 #include "matcher-ac.h"
 #include "matcher-bm.h"
 #include "matcher-pcre.h"
+#include "r89-pcre-trace.h"
 #include "filetypes.h"
 #include "matcher.h"
+#include "deferred-root.h"
 #include "pe.h"
-#include "elf.h"
+#include "clamav_elf.h"
 #include "execs.h"
 #include "special.h"
 #include "scanners.h"
 #include "str.h"
 #include "default.h"
+
 #include "macho.h"
+#include "readdb.h"
 #include "fmap.h"
 #include "pe_icons.h"
 #include "regex/regex.h"
@@ -60,6 +69,287 @@
 #include "yara_clam.h"
 #include "yara_exec.h"
 #endif
+
+uint64_t cli_pcre_subject_budget_for_context(const fmap_t *map, const cli_ctx *ctx)
+{
+    const char *virtual_mode = getenv("CLAMAV_RAM_VIRTUAL_SCRIPT");
+    bool ram_mode = virtual_mode != NULL && strcmp(virtual_mode, "1") == 0;
+    uint64_t budget;
+
+    /* The fixed profile is attached to the scan context by the dedicated
+     * consumed-RAM entrypoint and follows its descendants. Use it directly
+     * so normalized/owned child maps retain the bounded subject policy even
+     * when their fmap is not itself the consumed root. */
+    if ((ctx != NULL && ctx->consumed_ram_profile != NULL) ||
+        fmap_has_consumed_ram(map))
+        ram_mode = true;
+    else if (ctx != NULL && ctx->recursion_stack != NULL &&
+             ctx->recursion_stack_size != 0 &&
+             ctx->recursion_level < ctx->recursion_stack_size &&
+             fmap_has_consumed_ram(ctx->recursion_stack[0].fmap))
+        ram_mode = true;
+    budget = fmap_pcre_subject_budget(map, ram_mode);
+#ifdef CLAMAV_TEST_RAM_PCRE_BUDGET_OVERRIDE
+    if (fmap_has_consumed_ram(map)) {
+        const char *setting = getenv("CLAMAV_TEST_RAM_PCRE_SUBJECT_BUDGET_BYTES");
+        if (setting != NULL) {
+            const unsigned char *cursor = (const unsigned char *)setting;
+            uint64_t requested = 0;
+            bool valid = *cursor != '\0';
+            while (valid && *cursor != '\0') {
+                unsigned digit;
+                if (*cursor < '0' || *cursor > '9') {
+                    valid = false;
+                    break;
+                }
+                digit = (unsigned)(*cursor - '0');
+                if (requested > (UINT64_MAX - digit) / 10U) {
+                    valid = false;
+                    break;
+                }
+                requested = requested * 10U + digit;
+                ++cursor;
+            }
+            if (valid && requested > 0 && requested < budget) {
+                cli_dbgmsg("RAM_PCRE_TEST_SUBJECT_BUDGET enabled=1 effective_bytes=%" PRIu64
+                           " production_bytes=%" PRIu64 "\n", requested, budget);
+                budget = requested;
+            } else {
+                cli_warnmsg("RAM_PCRE_TEST_SUBJECT_BUDGET rejected=1 value=%s production_bytes=%" PRIu64
+                            "\n", setting, budget);
+                budget = 0; /* Invalid qualification input fails closed in the matcher. */
+            }
+        }
+    }
+#endif
+    return budget;
+}
+
+/* Emit qualification-only boundaries for the exceptional full-subject PCRE
+ * path. These are debug events rather than accounting shortcuts: the
+ * external qualification runner samples the process tree independently at
+ * these boundaries and retains the actual log. */
+#ifndef _WIN32
+/* The collector may request a subset of the boundaries. A missing protocol
+ * preserves the legacy all-boundaries behavior; an explicitly configured
+ * malformed protocol is a qualification failure, not a request to ignore
+ * boundaries. "complete" is written by the collector after the scan. */
+static int largefile_pcre_phase_requested(const char *event)
+{
+    static const char *const names[] = {
+        "scan-start", "subject-map-start", "pcre-start", "post-pcre",
+        "deep-parse", "complete"
+    };
+    const char *protocol = getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL");
+    const char *part;
+    unsigned seen = 0;
+    bool selected = false;
+
+    if (!protocol)
+        return 1;
+    if (!protocol[0])
+        return -1;
+
+    part = protocol;
+    for (;;) {
+        const char *end = strchr(part, ',');
+        size_t len = end ? (size_t)(end - part) : strlen(part);
+        size_t i;
+
+        if (len == 0)
+            return -1;
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            if (strlen(names[i]) == len && memcmp(names[i], part, len) == 0)
+                break;
+        }
+        if (i == sizeof(names) / sizeof(names[0]) || (seen & (1U << i)))
+            return -1;
+        seen |= 1U << i;
+        if (event && strcmp(names[i], event) == 0)
+            selected = true;
+        if (!end)
+            break;
+        part = end + 1;
+    }
+
+    /* A collector-only completion token cannot sample a scanner boundary. */
+    if ((seen & ((1U << 5) - 1U)) == 0)
+        return -1;
+    return selected ? 1 : 0;
+}
+
+static bool largefile_pcre_phase_wait_for_ack(const char *event)
+{
+    const char *ack_path = getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE");
+    size_t event_len;
+    unsigned attempt;
+
+    /* A phase file without an ACK remains the legacy observation-only mode.
+     * Once ACK is configured, an empty path or malformed event is a failure. */
+    if (!ack_path)
+        return true;
+    if (!ack_path[0] || !event || !event[0])
+        return false;
+
+    event_len = strlen(event);
+    for (attempt = 0; attempt < 30000U; attempt++) {
+        int fd = open(ack_path, O_RDONLY
+#ifdef O_NONBLOCK
+                      | O_NONBLOCK
+#endif
+#ifdef O_CLOEXEC
+                      | O_CLOEXEC
+#endif
+#ifdef O_NOFOLLOW
+                      | O_NOFOLLOW
+#endif
+        );
+        if (fd >= 0) {
+            char buffer[128];
+            ssize_t count;
+            struct stat st;
+
+            /* An unexpected FIFO must never hold a scanner in open/read. */
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                (void)close(fd);
+                return false;
+            }
+
+            do {
+                count = read(fd, buffer, sizeof(buffer));
+            } while (count < 0 && errno == EINTR);
+            if (close(fd) != 0)
+                return false;
+            if (count < 0)
+                return false;
+            if (count == (ssize_t)(event_len + 1U) &&
+                memcmp(buffer, event, event_len) == 0 &&
+                buffer[event_len] == '\n') {
+                return unlink(ack_path) == 0;
+            }
+        } else if (errno != ENOENT && errno != EINTR) {
+            return false;
+        }
+        usleep(1000);
+    }
+
+    cli_dbgmsg("largefile_pcre_phase: phase ack timeout for %s\n", event);
+    return false;
+}
+
+static bool largefile_pcre_phase_rendezvous(const cli_ctx *ctx,
+                                            const char *event,
+                                            size_t subject_bytes)
+{
+    const char *path = getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE");
+    char record[128];
+    int record_len;
+    int fd;
+    struct stat st;
+    size_t payload_len;
+    size_t written = 0;
+
+    if (!path || !path[0] || !ctx || !ctx->recursion_stack ||
+        ctx->recursion_level >= ctx->recursion_stack_size)
+        return false;
+
+    record_len = snprintf(record, sizeof(record), "%s\t%zu\t%u\t%zu",
+                          event,
+                          ctx->recursion_stack[ctx->recursion_level].object_id,
+                          ctx->recursion_level, subject_bytes);
+    if (record_len <= 0 || (size_t)record_len >= sizeof(record) - 2U) {
+        cli_dbgmsg("largefile_pcre_phase: invalid rendezvous record for %s\n", event);
+        return false;
+    }
+    record[record_len] = '\n';
+    record[record_len + 1] = '\0';
+    payload_len = (size_t)record_len + 1U;
+
+    fd = open(path,
+              O_WRONLY | O_APPEND
+#ifdef O_NONBLOCK
+                  | O_NONBLOCK
+#endif
+#ifdef O_CLOEXEC
+                  | O_CLOEXEC
+#endif
+#ifdef O_NOFOLLOW
+                  | O_NOFOLLOW
+#endif
+    );
+    if (fd < 0)
+        return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return false;
+    }
+    while (written < payload_len) {
+        ssize_t count = write(fd, record + written, payload_len - written);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            break;
+        written += (size_t)count;
+    }
+    if (close(fd) != 0 || written != payload_len)
+        return false;
+    record[record_len] = '\0';
+    return largefile_pcre_phase_wait_for_ack(record);
+}
+#endif
+
+void largefile_pcre_phase_dbg(cli_ctx *ctx, const char *phase, size_t subject_bytes, bool subject_released)
+{
+    if (!ctx || !phase || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+#ifndef _WIN32
+        if (ctx && (getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE") ||
+                    getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL")))
+            cli_mark_scan_incomplete(ctx, "qualification phase acknowledgement failed");
+#endif
+        return;
+    }
+
+    /* Keep capture opt-in and independent of debug logging. Emit every
+     * full-subject transition with its object identity; a process-wide first
+     * transition cannot attribute later nested or root-object RSS peaks. */
+#ifndef _WIN32
+    {
+        const char *event = NULL;
+        bool phase_ok = true;
+        int requested;
+        if (strcmp(phase, "scan-start") == 0)
+            event = "scan-start";
+        else if (strcmp(phase, "subject-map-start") == 0)
+            event = "subject-map-start";
+        else if (strcmp(phase, "pcre") == 0)
+            event = "pcre-start";
+        else if (strcmp(phase, "post-pcre-before-deep-parse") == 0)
+            event = "post-pcre";
+        else if (strcmp(phase, "deep-parse") == 0)
+            event = "deep-parse";
+        requested = largefile_pcre_phase_requested(event);
+        if (requested < 0)
+            phase_ok = false;
+        else if (event && requested > 0 &&
+                 getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL") &&
+                 !getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE"))
+            phase_ok = false;
+        else if (event && requested > 0)
+            phase_ok = largefile_pcre_phase_rendezvous(ctx, event, subject_bytes);
+        /* Preserve observation-only and ordinary scans. An explicitly
+         * requested ACK is part of qualification evidence, so failure must
+         * not be reported as a complete clean scan. */
+        if (!phase_ok && (getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE") ||
+                          getenv("CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL")))
+            cli_mark_scan_incomplete(ctx, "qualification phase acknowledgement failed");
+    }
+#endif
+
+    cli_dbgmsg("largefile_pcre_phase: phase=%s object_id=%zu recursion_level=%u subject_bytes=%zu subject_released=%u\n",
+               phase, ctx->recursion_stack[ctx->recursion_level].object_id,
+               ctx->recursion_level, subject_bytes, subject_released ? 1U : 0U);
+}
 
 #ifdef CLI_PERF_LOGGING
 
@@ -156,14 +446,14 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     if (root->filter) {
         if (filter_search_ext(root->filter, buffer, length, &info) == -1) {
             /*  for safety always scan last maxpatlen bytes */
-            pos = length - root->maxpatlen - 1;
-            if (pos < 0) pos = 0;
+            if (length > (uint32_t)root->maxpatlen + 1U)
+                pos = (int32_t)(length - (uint32_t)root->maxpatlen - 1U);
             perf_log_filter(pos, length, root->type);
         } else {
             /* must not cut buffer for 64[4-4]6161, because we must be able to check
              * 64! */
-            pos = info.first_match - root->maxpatlen - 1;
-            if (pos < 0) pos = 0;
+            if (info.first_match > (unsigned long)root->maxpatlen + 1UL)
+                pos = (int32_t)(info.first_match - (unsigned long)root->maxpatlen - 1UL);
             perf_log_filter(pos, length, root->type);
         }
     } else {
@@ -253,6 +543,10 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
             const bool scanned_to_map_end = cli_matcher_window_reaches_map_end(offset, length, map->len);
 
             if (scanned_to_map_end) {
+                fmap_t *page_owner = map->aging_owner != NULL ? map->aging_owner : map;
+                const uint64_t subject_budget = cli_pcre_subject_budget_for_context(map, ctx);
+                struct r89_pcre_trace trace;
+                uint64_t trace_contiguous_before;
                 /* check that scanned map does not exceed pcre maxfilesize limit */
                 maxfilesize = (uint64_t)cl_engine_get_num(ctx->engine, CL_ENGINE_PCRE_MAX_FILESIZE, &rc);
                 if (rc != CL_SUCCESS)
@@ -264,22 +558,98 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
                 ret = cli_scan_reserve_contiguous(ctx, map->len);
                 if (ret != CL_SUCCESS)
                     return ret;
+                ret = cli_checktimelimit(ctx);
+                if (ret != CL_SUCCESS) {
+                    cli_scan_release_contiguous(ctx, map->len);
+                    cli_mark_scan_incomplete(ctx, "PCRE subject mapping reached the configured time limit");
+                    return ret;
+                }
 
                 cli_dbgmsg("matcher_run: performing regex matching on full map after window at " STDu64 "+%u (map length %zu)\n",
                            offset, length, map->len);
 
-                buffer = fmap_need_off_once(map, 0, map->len);
+                if (ctx && ctx->recursion_stack &&
+                    ctx->recursion_level < ctx->recursion_stack_size)
+                    r89_pcre_begin(&trace,map,
+                        ctx->recursion_stack[ctx->recursion_level].object_id,
+                        ctx->recursion_level,subject_budget,1);
+                else
+                    r89_pcre_begin(&trace,map,0,0,subject_budget,0);
+                /* object/depth zero with validity0 are unavailable, not root0. */
+                largefile_pcre_phase_dbg(ctx, "subject-map-start", map->len, false);
+                cli_dbgmsg("matcher_run: PCRE subject residency budget=" STDu64 " bytes\n", subject_budget);
+                if ((uint64_t)map->len > subject_budget) {
+                    if (!fmap_pcre_subject_pager_eligible(map)) {
+                        r89_pcre_note(&trace,"map-failed",CL_EREAD,"reason=pager-ineligible");
+                        cli_scan_release_contiguous(ctx, map->len);
+                        fmap_release_unlocked(map);
+                        cli_mark_scan_incomplete(ctx, "Oversized PCRE subject has no bounded paging path");
+                        return CL_EREAD;
+                    }
+                    ret = fmap_pcre_subject_pager_begin(map,
+                                                        subject_budget,
+                                                        &buffer);
+                    if (ret != CL_SUCCESS) {
+                        r89_pcre_note(&trace,"map-failed",ret,"reason=pager-begin");
+                        cli_scan_release_contiguous(ctx, map->len);
+                        cli_mark_scan_incomplete(ctx, "PCRE subject pager could not provide bounded stable access");
+                        return ret;
+                    }
+                } else {
+                    buffer = fmap_need_off_once(map, 0, map->len);
+                }
                 if (!buffer) {
+                    r89_pcre_note(&trace,"map-failed",CL_EREAD,"reason=null-subject");
                     cli_scan_release_contiguous(ctx, map->len);
                     fmap_release_unlocked(map);
                     cli_mark_scan_incomplete(ctx, "PCRE subject could not be mapped completely");
                     return CL_EREAD;
                 }
 
+                r89_pcre_ready(&trace,map,buffer);
+                largefile_pcre_phase_dbg(ctx, "before-pcre", map->len, false);
+
                 /* scan the full buffer */
-                ret = cli_pcre_scanbuf(buffer, map->len, virname, acres, root, mdata, poffdata, ctx);
+                largefile_pcre_phase_dbg(ctx, "pcre", map->len, false);
+                ret = cli_pcre_scanbuf_trace(buffer, map->len, virname, acres, root, mdata, poffdata, ctx, &trace);
+                r89_pcre_note(&trace,"scanbuf-return",ret,"calls=%llu",(unsigned long long)trace.call);
+                if (map->pcre_pager != NULL &&
+                    fmap_pcre_subject_pager_end_trace(map, &trace) != CL_SUCCESS) {
+                    cli_mark_scan_incomplete(ctx, "PCRE subject source changed or bounded paging failed");
+                    ret = CL_EREAD;
+                }
+                if (map->pcre_pager != NULL) {
+                    r89_pcre_note(&trace,"release-failed",CL_EREAD,"reason=pager-still-live");
+                    cli_mark_scan_incomplete(ctx, "PCRE subject pager could not be joined safely");
+                    return CL_EREAD;
+                }
+                /* Pager teardown must finish before its bounded subject
+                 * reservation is recorded as released. */
+                trace_contiguous_before=ctx->contiguous_bytes;
                 cli_scan_release_contiguous(ctx, map->len);
+                r89_pcre_note(&trace,"reservation-release",
+                    trace_contiguous_before>=map->len && ctx->contiguous_bytes==trace_contiguous_before-map->len ? 0 : -1,
+                    "requested_release=%zu before=%llu after=%llu",map->len,
+                    (unsigned long long)trace_contiguous_before,(unsigned long long)ctx->contiguous_bytes);
                 fmap_release_unlocked(map);
+                /* The resident-page count belongs to the canonical aging
+                 * owner. A duplicate fmap snapshots paged by value, so make
+                 * the owner authoritative after the whole-subject release. */
+                map->paged = page_owner->paged;
+                r89_pcre_note(&trace,"pages-release",page_owner->paged ? CL_EREAD : CL_SUCCESS,
+                              "remaining_paged=%llu view_paged=%llu pager_live=%u history_failed=%u",
+                              (unsigned long long)page_owner->paged,
+                              (unsigned long long)map->paged,map->pcre_pager!=NULL,
+                              trace.enabled ? fmap_consumed_history_failed() : 0);
+                if (page_owner->paged != 0) {
+                    cli_mark_scan_incomplete(ctx, "PCRE subject pages could not be released before deep parsing");
+                    return CL_EREAD;
+                }
+                r89_pcre_note(&trace,"release-complete",ret,"calls=%llu diagnostic_failed=%u",
+                              (unsigned long long)trace.call,(unsigned)trace.failed);
+                ctx->largefile_pcre_subject_released = true;
+                r97_pcre_observer_post(&trace,ctx,map,trace_contiguous_before);
+                largefile_pcre_phase_dbg(ctx, "post-pcre-before-deep-parse", map->len, true);
             }
         } else if (pcremode == PCRE_SCAN_BUFF) {
             /* check that scanned buffer does not exceed pcre maxfilesize limit */
@@ -293,6 +663,12 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
             ret = cli_scan_reserve_contiguous(ctx, length);
             if (ret != CL_SUCCESS)
                 return ret;
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_scan_release_contiguous(ctx, length);
+                cli_mark_scan_incomplete(ctx, "PCRE subject scan reached the configured time limit");
+                return ret;
+            }
 
             cli_dbgmsg("matcher_run: performing regex matching on buffer with no map: " STDu64 "+%u(" STDu64 ")\n", offset, length, offset + length);
             /* scan the specified buffer */
@@ -316,14 +692,37 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     return ret;
 }
 
+static cl_error_t cli_matcher_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
 cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint64_t offset, cli_ctx *ctx, cli_file_t ftype, struct cli_ac_data **acdata)
 {
     cl_error_t ret = CL_CLEAN;
+    cl_error_t status = CL_CLEAN;
+    cl_error_t current;
     unsigned int i = 0, j = 0;
     struct cli_ac_data matcher_data;
     struct cli_matcher *generic_ac_root, *target_ac_root = NULL;
+    bool target_match_ready = false;
+    bool generic_match_ready = false;
     const char *virname            = NULL;
-    const struct cl_engine *engine = ctx->engine;
+    const struct cl_engine *engine;
+
+    if (!ctx) {
+        cli_errmsg("cli_scan_buff: context == NULL\n");
+        return CL_ENULLARG;
+    }
+    if (length != 0 && !buffer) {
+        cli_errmsg("cli_scan_buff: buffer == NULL for non-empty input\n");
+        return CL_ENULLARG;
+    }
+
+    engine = ctx->engine;
 
     if (!engine) {
         cli_errmsg("cli_scan_buff: engine == NULL\n");
@@ -356,27 +755,40 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint64_t 
 
         if (!acdata) {
             // no ac matcher data was provided, so we need to initialize our own.
-            ret = cli_ac_initdata(&matcher_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs, target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
-            if (CL_SUCCESS != ret) {
-                return ret;
+            current = cli_ac_initdata(&matcher_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs,
+                                      target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+            if (CL_SUCCESS != current) {
+                if (current == CL_EMEM)
+                    cli_mark_scan_incomplete(ctx, "AC matcher state could not be allocated");
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current))
+                    return status;
+            } else {
+                target_match_ready = true;
             }
+        } else {
+            target_match_ready = true;
         }
 
-        ret = matcher_run(target_ac_root, buffer, length, &virname,
-                          acdata ? (acdata[0]) : (&matcher_data),
-                          offset, NULL, ftype, NULL, AC_SCAN_VIR, PCRE_SCAN_BUFF, NULL, ctx->fmap, NULL, NULL, ctx);
+        if (target_match_ready) {
+            ret = matcher_run(target_ac_root, buffer, length, &virname,
+                              acdata ? (acdata[0]) : (&matcher_data),
+                              offset, NULL, ftype, NULL, AC_SCAN_VIR, PCRE_SCAN_BUFF, NULL, ctx->fmap, NULL, NULL, ctx);
 
-        if (!acdata) {
-            // no longer need our AC local matcher data (if using)
-            cli_ac_freedata(&matcher_data);
-        }
+            if (!acdata) {
+                // no longer need our AC local matcher data (if using)
+                cli_ac_freedata(&matcher_data);
+            }
 
-        /* Preserve matcher failures instead of allowing the generic root to
-         * turn a target-root resource, callback, timeout, or read failure
-         * into a clean buffer result. File-type results are not errors and
-         * may continue to the generic root. */
-        if (ret != CL_SUCCESS && ret < CL_TYPENO) {
-            return ret;
+            /* Preserve matcher failures instead of allowing the generic root to
+             * turn a target-root failure into a clean buffer result. A
+             * non-critical target-root failure must not suppress the independent
+             * generic raw matcher; detections and critical failures still halt. */
+            if (ret != CL_SUCCESS && ret < CL_TYPENO) {
+                status = cli_merge_scan_status(status, ret);
+                if (cli_scan_status_is_critical(ret))
+                    return status;
+            }
         }
 
         // reset virname back to NULL for matching with the generic AC root.
@@ -386,25 +798,39 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint64_t 
     if (generic_ac_root) {
         if (!acdata) {
             // no ac matcher data was provided, so we need to initialize our own.
-            ret = cli_ac_initdata(&matcher_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
-            if (CL_SUCCESS != ret) {
-                return ret;
+            current = cli_ac_initdata(&matcher_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs,
+                                      generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+            if (CL_SUCCESS != current) {
+                if (current == CL_EMEM)
+                    cli_mark_scan_incomplete(ctx, "AC matcher state could not be allocated");
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current))
+                    return status;
+            } else {
+                generic_match_ready = true;
             }
+        } else {
+            generic_match_ready = true;
         }
 
-        ret = matcher_run(generic_ac_root, buffer, length, &virname,
-                          acdata ? (acdata[1]) : (&matcher_data),
-                          offset, NULL, ftype, NULL, AC_SCAN_VIR, PCRE_SCAN_BUFF, NULL, ctx->fmap, NULL, NULL, ctx);
+        if (generic_match_ready) {
+            ret = matcher_run(generic_ac_root, buffer, length, &virname,
+                              acdata ? (acdata[1]) : (&matcher_data),
+                              offset, NULL, ftype, NULL, AC_SCAN_VIR, PCRE_SCAN_BUFF, NULL, ctx->fmap, NULL, NULL, ctx);
 
-        if (!acdata) {
-            // no longer need our AC local matcher data (if using)
-            cli_ac_freedata(&matcher_data);
+            if (!acdata) {
+                // no longer need our AC local matcher data (if using)
+                cli_ac_freedata(&matcher_data);
+            }
+
+            if (ret != CL_SUCCESS && ret < CL_TYPENO)
+                status = cli_merge_scan_status(status, ret);
         }
     } else {
         ret = CL_SUCCESS;
     }
 
-    return ret;
+    return cli_matcher_reconcile_status(ctx, status);
 }
 
 /*
@@ -691,6 +1117,15 @@ void cli_targetinfo(struct cli_target_info *info, cli_target_t target, cli_ctx *
     cl_error_t (*einfo)(cli_ctx *, struct cli_exe_info *) = NULL;
     cl_error_t ret;
 
+    if (info == NULL)
+        return;
+    if (ctx == NULL || ctx->fmap == NULL) {
+        info->status = -1;
+        if (ctx != NULL)
+            cli_mark_scan_incomplete(ctx, "Executable metadata context is unavailable");
+        return;
+    }
+
     info->fsize = ctx->fmap->len;
 
     switch (target) {
@@ -701,6 +1136,16 @@ void cli_targetinfo(struct cli_target_info *info, cli_target_t target, cli_ctx *
             einfo = cli_elfheader;
             break;
         case TARGET_MACHO:
+            /* A universal-binary wrapper has no thin-image entry point or
+             * section table of its own.  Its members are scanned as separate
+             * thin Mach-O layers and provide their own executable metadata.
+             * Treat the wrapper's empty executable metadata as valid instead
+             * of feeding the FAT header to the thin-image parser. */
+            if (ctx->recursion_stack &&
+                cli_recursion_stack_get_type(ctx, -1) == CL_TYPE_MACHO_UNIBIN) {
+                info->status = 1;
+                return;
+            }
             einfo = cli_machoheader;
             break;
         default:
@@ -740,7 +1185,9 @@ static cl_error_t cli_check_fp_trust_layers(cli_ctx *ctx, uint32_t start_layer, 
     return ret;
 }
 
-cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
+static cl_error_t cli_check_fp_internal(cli_ctx *ctx, const char *vname,
+                                         bool defer_trust,
+                                         struct cli_deferred_root *original_stage)
 {
     cl_error_t status = CL_VIRUS;
     cl_error_t ret;
@@ -755,14 +1202,51 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
     char hash_string[SHA256_HASH_SIZE * 2 + 1];
 
     bool need_hash[CLI_HASH_AVAIL_TYPES] = {false};
+    struct cli_deferred_original_metadata original;
+    struct cli_deferred_root *ancestor_stage = NULL;
+
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_errmsg("cli_check_fp: invalid scan context or recursion stack\n");
+        return CL_ENULLARG;
+    }
 
     stack_index = (int32_t)ctx->recursion_level;
 
     char *source = NULL;
     size_t source_len;
 
+    if (original_stage) {
+        /* Both ORIGINAL routes are root-only. Publication is authorized by
+         * the actual COMMITTING record, not this pointer or a digest copy. */
+        if (ctx->recursion_level != 0)
+            return CL_EARG;
+        ret = defer_trust ?
+            cli_deferred_root_fp_original_snapshot(original_stage, ctx, &original) :
+            cli_deferred_root_publication_fp_snapshot(original_stage, ctx, vname, &original);
+        if (ret != CL_SUCCESS)
+            return ret;
+    }
+
     while (stack_index >= 0) {
         map = ctx->recursion_stack[stack_index].fmap;
+
+        if (!map) {
+            cli_errmsg("cli_check_fp: fmap is unavailable for a recursion layer\n");
+            cli_mark_scan_incomplete(ctx, "false-positive hash layer fmap is unavailable");
+            status = CL_EPARSE;
+            goto done;
+        }
+
+        ancestor_stage = NULL;
+        if (!defer_trust && !original_stage && stack_index == 0 && ctx->recursion_level > 0) {
+            ret = cli_deferred_root_ancestor_fp_snapshot(ctx, 0, &original, &ancestor_stage);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "prepared original ancestor FP metadata unavailable");
+                status = ret; goto done;
+            }
+        }
 
         need_hash[CLI_HASH_MD5] = cli_hm_have_size(ctx->engine->hm_fp, CLI_HASH_MD5, map->len) ||
                                   cli_hm_have_wild(ctx->engine->hm_fp, CLI_HASH_MD5);
@@ -781,7 +1265,7 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
         /* Set fmap to need hash later if required.
          * This is an optimization so we can calculate all needed hashes in one pass. */
         for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
-            if (need_hash[hash_type]) {
+            if (need_hash[hash_type] && !original_stage && !ancestor_stage) {
                 ret = fmap_will_need_hash_later(map, hash_type);
                 if (CL_SUCCESS != ret) {
                     cli_dbgmsg("cli_check_fp: Failed to set fmap to need MD5 hash later\n");
@@ -797,7 +1281,33 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
                 size_t hash_len = cli_hash_len(hash_type);
 
                 /* If we need a hash, we will calculate it now */
-                ret = fmap_get_hash(map, &hash, hash_type);
+                if (original_stage || ancestor_stage) {
+                    /* Recheck real context/health/deadline for each requested
+                     * digest. This copies fixed immutable original values,
+                     * NEVER asks fmap/ROI to read/hash bytes or fills a cache. */
+                    if (ancestor_stage) {
+                        struct cli_deferred_root *current = NULL;
+                        ret = cli_deferred_root_ancestor_fp_snapshot(ctx, 0, &original, &current);
+                        if (ret == CL_SUCCESS && current != ancestor_stage) ret = CL_EARG;
+                    } else {
+                        ret = defer_trust ?
+                            cli_deferred_root_fp_original_snapshot(original_stage, ctx, &original) :
+                            cli_deferred_root_publication_fp_snapshot(original_stage, ctx, vname, &original);
+                    }
+                    hash = NULL;
+                    if (ret == CL_SUCCESS && original.root_bytes != (uint64_t)map->len)
+                        ret = CL_EARG;
+                    if (ret == CL_SUCCESS) {
+                        switch (hash_type) {
+                            case CLI_HASH_MD5: hash = original.md5; break;
+                            case CLI_HASH_SHA1: hash = original.sha1; break;
+                            case CLI_HASH_SHA2_256: hash = original.sha256; break;
+                            default: ret = CL_EARG; break;
+                        }
+                    }
+                } else {
+                    ret = fmap_get_hash_ctx(map, &hash, hash_type, ctx);
+                }
                 if (CL_SUCCESS != ret) {
                     cli_dbgmsg("cli_check_fp: Failed to get hash for the map at stack index # %u\n", stack_index);
                     cli_mark_scan_incomplete(ctx, "false-positive hash could not be read");
@@ -808,10 +1318,18 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
                 if (cli_debug_flag ||
                     ((CLI_HASH_MD5 == hash_type) && (ctx->engine->cb_hash))) {
                     /* Convert hash to string */
-                    for (i = 0; i < hash_len; i++) {
-                        sprintf(hash_string + i * 2, "%02x", hash[i]);
+                    static const char hex_digits[] = "0123456789abcdef";
+                    if (hash_len > (sizeof(hash_string) - 1U) / 2U) {
+                        cli_dbgmsg("cli_check_fp: hash length exceeds string buffer\n");
+                        cli_mark_scan_incomplete(ctx, "false-positive hash string buffer too small");
+                        status = CL_EREAD;
+                        goto done;
                     }
-                    hash_string[hash_len * 2] = 0;
+                    for (i = 0; i < hash_len; i++) {
+                        hash_string[i * 2U] = hex_digits[hash[i] >> 4];
+                        hash_string[i * 2U + 1U] = hex_digits[hash[i] & 0x0fU];
+                    }
+                    hash_string[hash_len * 2U] = '\0';
 
                     const char *name = ctx->recursion_stack[stack_index].fmap->name;
                     const char *type = cli_ftname(ctx->recursion_stack[stack_index].type);
@@ -847,6 +1365,11 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
                 }
 
                 if (cli_hm_scan(hash, map->len, &virname, ctx->engine->hm_fp, hash_type) == CL_VIRUS) {
+                    /* Decision only: no trust/evidence/metadata publication. */
+                    if (defer_trust) {
+                        status = CL_VERIFIED;
+                        goto done;
+                    }
                     cli_dbgmsg("cli_check_fp: Found false positive detection for %s (fp sig: %s)\n", cli_hash_name(hash_type), virname);
 
                     source_len = strlen(virname) + strlen("false positive signature match: ") + 1;
@@ -869,6 +1392,11 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
                     goto done;
                 }
                 if (cli_hm_scan_wild(hash, &virname, ctx->engine->hm_fp, hash_type) == CL_VIRUS) {
+                    /* Decision only: no trust/evidence/metadata publication. */
+                    if (defer_trust) {
+                        status = CL_VERIFIED;
+                        goto done;
+                    }
                     cli_dbgmsg("cli_check_fp: Found false positive detection for %s (fp sig: %s)\n", cli_hash_name(hash_type), virname);
 
                     source_len = strlen(virname) + strlen("false positive signature match: ") + 1;
@@ -895,6 +1423,11 @@ cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
                     /* See whether the hash matches those loaded in from .cat files
                      * (associated with the .CAB file type) */
                     if (cli_hm_scan(hash, 1, &virname, ctx->engine->hm_fp, hash_type) == CL_VIRUS) {
+                        /* Decision only: no trust/evidence/metadata publication. */
+                        if (defer_trust) {
+                            status = CL_VERIFIED;
+                            goto done;
+                        }
                         cli_dbgmsg("cli_check_fp: Found .CAB false positive detection for %s via catalog file\n", cli_hash_name(hash_type));
 
                         source_len = strlen(virname) + strlen("false positive signature match: ") + 1;
@@ -932,16 +1465,107 @@ done:
     return status;
 }
 
+
+/* Ordinary calls stay on the existing provider. Only the actual deferred
+ * commit's exact current finding selects the sealed-original provider; both
+ * then execute THIS SAME publishing FP algorithm at its original callsite. */
+cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname)
+{
+    struct cli_deferred_root *original = NULL;
+    cl_error_t status;
+    status = cli_deferred_root_publication_fp_provider(ctx, vname, &original);
+    if (status != CL_SUCCESS) return status; /* No raw hash fallback on refusal. */
+    return cli_check_fp_internal(ctx, vname, false, original);
+}
+
+/* FIRST PREREQUISITE ONLY, with no caller/dispatch activation. The fixed
+ * engine and loaded signatures must remain immutable and all involved maps
+ * alive under the caller's existing scan-lifetime serialization. Rechecking
+ * fields detects ordinary drift; it cannot make concurrent engine mutation
+ * safe. This eligibility gate grants no final-reader/retirement authority. */
+bool cli_deferred_root_engine_programs_absent(const struct cl_engine *engine)
+{
+    const struct cli_matcher *root;
+    unsigned int target, index;
+    if (!engine)
+        return false;
+    /* Reject loaded executable programs; do not alter flags, DBs or hooks.
+     * bcs.count alone would miss malformed references and YARA bytecode. */
+    if (!(engine->dboptions & CL_DB_COMPILED) || engine->sdb ||
+        engine->bcs.count != 0 || engine->bcs.all_bcs != NULL || engine->hook_lsig_ids != 0 ||
+        engine->test_root != NULL || engine->root == NULL)
+        return false;
+    for (index = 0; index < _BC_LAST_HOOK - _BC_START_HOOKS; ++index) {
+        if (engine->hooks_cnt[index] != 0)
+            return false;
+    }
+    for (target = 0; target < CLI_MTARGETS; ++target) {
+        root = engine->root[target];
+        if (!root)
+            continue;
+        if (root->ac_lsigs && !root->ac_lsigtable)
+            return false;
+        for (index = 0; index < root->ac_lsigs; ++index) {
+            if (!root->ac_lsigtable[index] ||
+                root->ac_lsigtable[index]->type != CLI_LSIG_NORMAL ||
+                (root->ac_lsigtable[index]->flag & CLI_LSIG_FLAG_PRIVATE) != 0 ||
+                root->ac_lsigtable[index]->bc_idx != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+cl_error_t cli_deferred_root_reader_gate(const cli_ctx *ctx)
+{
+    if (!ctx || !ctx->engine || !ctx->options || !ctx->fmap)
+        return CL_ENULLARG;
+    /* Configured limits publish through the actual-helper scoped ordinary
+     * append route. Arbitrary metadata/preclass readers remain unsupported;
+     * no option is disabled and no configured budget is relaxed. */
+    if (ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA)
+        return CL_ERESOURCE;
+    if (!cli_consumed_zip_member_eligible(ctx) || ctx->options->parse != 8191U ||
+        !cli_deferred_root_engine_programs_absent(ctx->engine))
+        return CL_ERESOURCE;
+    return CL_SUCCESS;
+}
+
+/* Explicit operation eligibility, not a scan verdict or final-reader proof. */
+cl_error_t cli_probe_deferred_root_fp(cli_ctx *ctx, const char *vname)
+{
+    cl_error_t status = cli_deferred_root_reader_gate(ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    return cli_check_fp_internal(ctx, vname, true, NULL);
+}
+
+/* R15 commit preflight uses this decision-only original provider. It grants
+ * no trust, publication, original-reader closure or post-mutation authority. */
+cl_error_t cli_probe_deferred_original_root_fp(struct cli_deferred_root *stage,
+    cli_ctx *ctx, const char *vname)
+{
+    if (!stage)
+        return CL_ENULLARG;
+    return cli_check_fp_internal(ctx, vname, true, stage);
+}
+
 static cl_error_t matchicon(cli_ctx *ctx, struct cli_exe_info *exeinfo, const char *grp1, const char *grp2)
 {
     icon_groupset iconset;
 
-    if (!ctx ||
-        !ctx->engine ||
+    if (!ctx || !exeinfo)
+        return CL_ENULLARG;
+
+    if (!ctx->engine || !ctx->dconf)
+        return CL_ENULLARG;
+
+    if (
         !ctx->engine->iconcheck ||
         !ctx->engine->iconcheck->group_counts[0] ||
         !ctx->engine->iconcheck->group_counts[1] ||
-        !exeinfo->res_addr) return CL_CLEAN;
+        !exeinfo->res_addr)
+        return CL_CLEAN;
 
     if (!(ctx->dconf->pe & PE_CONF_MATCHICON))
         return CL_CLEAN;
@@ -958,6 +1582,12 @@ int32_t cli_bcapi_matchicon(struct cli_bc_ctx *ctx, const uint8_t *grp1, int32_t
     cl_error_t ret;
     char group1[128], group2[128];
     struct cli_exe_info info;
+
+    if (!ctx || !ctx->hooks.pedata || !ctx->bc || !ctx->ctx ||
+        (ctx->hooks.pedata->nsections && !ctx->sections) ||
+        grp1len < 0 || grp2len < 0 ||
+        (grp1len && !grp1) || (grp2len && !grp2))
+        return -1;
 
     // TODO This isn't a good check, since EP will be zero for DLLs and
     // (assuming pedata->ep is populated from exeinfo->pe) non-zero for
@@ -998,6 +1628,15 @@ cl_error_t cli_scan_desc(int desc, cli_ctx *ctx, cli_file_t ftype, bool filetype
     cl_error_t status = CL_CLEAN;
     int empty;
     fmap_t *new_map = NULL;
+
+    if (!ctx) {
+        cli_errmsg("cli_scan_desc: context == NULL\n");
+        return CL_ENULLARG;
+    }
+    if (!ctx->engine) {
+        cli_errmsg("cli_scan_desc: engine == NULL\n");
+        return CL_ENULLARG;
+    }
 
     new_map = fmap_check_empty(desc, 0, 0, &empty, name, path);
     if (NULL == new_map) {
@@ -1072,22 +1711,143 @@ int cli_lsig_bytecode_compatible(uint64_t file_size, const uint64_t *offsets, ui
     return 1;
 }
 
+/* A PCRE subsignature records its match in the logical matcher, but unlike
+ * direct AC/BM alerts it does not append the virus until lsig_eval(). Only a
+ * bare, sole subsignature expression can attribute the logical alert to one
+ * PCRE match. A compound expression may also be satisfied by an AC branch,
+ * so it deliberately gets no positional claim. This fast reject also avoids
+ * walking the PCRE metatable for the usual compound logical signatures. */
+static bool lsig_unique_pcre_alert_offset(const struct cli_matcher *root,
+                                          const struct cli_ac_data *acdata,
+                                          uint32_t lsid,
+                                          uint64_t evalids,
+                                          uint64_t *offset_out)
+{
+    uint32_t i;
+    char *exp_end;
+    unsigned long subsig;
+    bool found = false;
+    uint64_t offset = 0;
+
+    if (!root || !root->pcre_metas || !root->pcre_metatable || !root->ac_lsigtable ||
+        lsid >= root->ac_lsigs || !root->ac_lsigtable[lsid] ||
+        !acdata || !acdata->lsigcnt || !acdata->lsigsuboff_first ||
+        !acdata->lsigsuboff_last || !acdata->lsigcnt[lsid] ||
+        !acdata->lsigsuboff_first[lsid] || !acdata->lsigsuboff_last[lsid] ||
+        !offset_out)
+        return false;
+
+    subsig = strtoul(root->ac_lsigtable[lsid]->u.logic, &exp_end, 10);
+    if (exp_end == root->ac_lsigtable[lsid]->u.logic || *exp_end != '\0' ||
+        subsig >= root->ac_lsigtable[lsid]->tdb.subsigs ||
+        subsig >= MAX_LDB_SUBSIGS ||
+        evalids != (UINT64_C(1) << subsig) ||
+        acdata->lsigcnt[lsid][subsig] != 1)
+        return false;
+
+    for (i = 0; i < root->pcre_metas; i++) {
+        const struct cli_pcre_meta *pm = root->pcre_metatable[i];
+        uint64_t first;
+
+        if (!pm || !pm->lsigid[0] || pm->lsigid[1] != lsid ||
+            pm->lsigid[2] != subsig)
+            continue;
+        first = acdata->lsigsuboff_first[lsid][subsig];
+        if (found || first == CLI_OFF_NONE64 ||
+            first != acdata->lsigsuboff_last[lsid][subsig])
+            return false;
+        found = true;
+        offset = first;
+    }
+
+    if (found)
+        *offset_out = offset;
+    return found;
+}
+
+bool cli_lsig_unique_alert_anchor(const char *expression, uint32_t subsigs,
+                                  uint64_t evalids, const uint32_t *counts,
+                                  const uint64_t *first, const uint64_t *last,
+                                  uint64_t map_size, uint64_t *offset_out)
+{
+    char *end;
+    unsigned long index;
+
+    if (!expression || expression[0] < '0' || expression[0] > '9' ||
+        !counts || !first || !last || !offset_out)
+        return false;
+    index = strtoul(expression, &end, 10);
+    if (*end != '\0' || index >= subsigs || index >= MAX_LDB_SUBSIGS ||
+        index >= 64 || evalids != (UINT64_C(1) << index) || counts[index] != 1 ||
+        first[index] == CLI_OFF_NONE64 || first[index] != last[index] ||
+        first[index] >= map_size)
+        return false;
+    *offset_out = first[index];
+    return true;
+}
+
 static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info, uint32_t lsid)
 {
     cl_error_t status           = CL_CLEAN;
     unsigned evalcnt            = 0;
     uint64_t evalids            = 0;
+    int expression_status;
     fmap_t *new_map             = NULL;
-    struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsid];
-    char *exp                   = ac_lsig->u.logic;
-    char *exp_end               = exp + strlen(exp);
+    struct cli_ac_lsig *ac_lsig;
+    char *exp;
+    char *exp_end;
 
-    status = cli_ac_chkmacro(root, acdata, lsid);
+    if (!ctx || !root || !root->ac_lsigtable || lsid >= root->ac_lsigs ||
+        !acdata || !ctx->fmap) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "logical signature evaluation context is unavailable");
+        if (ctx && ctx->fmap)
+            ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+
+    ac_lsig = root->ac_lsigtable[lsid];
+    if (!ac_lsig || !ac_lsig->u.logic) {
+        cli_mark_scan_incomplete(ctx, "logical signature expression is unavailable");
+        ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+
+    exp     = ac_lsig->u.logic;
+    exp_end = exp + strlen(exp);
+
+    /* The runtime match arrays have one fixed slot for each of the 64
+     * supported logical subsignatures. Signature loading normally enforces
+     * this, but keep a malformed or externally constructed matcher from
+     * indexing beyond those arrays. Validate the expression against the
+     * declared count before evaluating it with the match counters. */
+    if (ac_lsig->tdb.subsigs == 0 || ac_lsig->tdb.subsigs > MAX_LDB_SUBSIGS) {
+        cli_mark_scan_incomplete(ctx, "logical signature definition is malformed");
+        ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+
+    expression_status = cli_ac_chklsig(exp, exp_end, NULL, NULL, NULL, 1);
+    if (expression_status < 0 || (uint32_t)expression_status >= ac_lsig->tdb.subsigs) {
+        cli_mark_scan_incomplete(ctx, "logical signature definition is malformed");
+        ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+
+    status = cli_ac_chkmacro(root, acdata, lsid, ctx);
     if (status != CL_SUCCESS)
         return status;
 
-    if (cli_ac_chklsig(exp, exp_end, acdata->lsigcnt[lsid], &evalcnt, &evalids, 0) != 1) {
+    expression_status = cli_ac_chklsig(exp, exp_end, acdata->lsigcnt[lsid], &evalcnt, &evalids, 0);
+    if (expression_status < 0) {
+        cli_mark_scan_incomplete(ctx, "logical signature expression is malformed");
+        ctx->fmap->dont_cache_flag = 1;
+        status = CL_EPARSE;
+        goto done;
+    }
+    if (expression_status != 1) {
         // Logical expression did not match.
+        status = CL_CLEAN;
         goto done;
     }
 
@@ -1135,6 +1895,14 @@ static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
         // Instead of alerting, we'll make a duplicate fmap (add recursion depth, to prevent infinite loops) and
         // scan the file with the handler type.
 
+        if (!ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+            ctx->recursion_level >= ctx->recursion_stack_size) {
+            cli_mark_scan_incomplete(ctx, "logical signature HandlerType recursion stack is unavailable");
+            ctx->fmap->dont_cache_flag = 1;
+            status = CL_EPARSE;
+            goto done;
+        }
+
         /*
          * If the current layer was re-typed already, then prevent HandlerType from being applied again.
          */
@@ -1178,14 +1946,26 @@ static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
             goto done;
         }
 
-        if (CL_VIRUS != matchicon(ctx, &target_info->exeinfo, ac_lsig->tdb.icongrp1, ac_lsig->tdb.icongrp2)) {
-            // No icon match!
+        cl_error_t icon_status = matchicon(ctx, &target_info->exeinfo,
+                                           ac_lsig->tdb.icongrp1,
+                                           ac_lsig->tdb.icongrp2);
+        if (CL_VIRUS != icon_status) {
+            if (CL_CLEAN != icon_status) {
+                cli_mark_scan_incomplete(ctx, "logical signature icon matching did not complete");
+                ctx->fmap->dont_cache_flag = 1;
+                status = icon_status;
+            }
+            // No icon match, or icon matching failed.
             goto done;
         }
     }
 
     if (!ac_lsig->bc_idx) {
         // Logical sig does not depend on bytecode match. Report the virus.
+        uint64_t pcre_offset;
+
+        if (lsig_unique_pcre_alert_offset(root, acdata, lsid, evalids, &pcre_offset))
+            cli_set_match_offset(ctx, pcre_offset);
         status = cli_append_virus(ctx, ac_lsig->virname);
         if (status != CL_SUCCESS) {
             goto done;
@@ -1216,8 +1996,15 @@ static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
             }
         }
 
+        uint64_t alert_anchor = CLI_OFF_NONE64;
+        (void)cli_lsig_unique_alert_anchor(ac_lsig->u.logic, ac_lsig->tdb.subsigs,
+                                           evalids, acdata->lsigcnt[lsid],
+                                           acdata->lsigsuboff_first[lsid],
+                                           acdata->lsigsuboff_last[lsid],
+                                           (uint64_t)ctx->fmap->len, &alert_anchor);
         status = cli_bytecode_runlsig(ctx, target_info, &ctx->engine->bcs, ac_lsig->bc_idx,
-                                      acdata->lsigcnt[lsid], acdata->lsigsuboff_first[lsid], ctx->fmap);
+                                      acdata->lsigcnt[lsid], acdata->lsigsuboff_first[lsid], ctx->fmap,
+                                      alert_anchor);
         if (CL_SUCCESS != status) {
             goto done;
         }
@@ -1238,11 +2025,228 @@ done:
 }
 
 #ifdef HAVE_YARA
+static cl_error_t yara_normalize_execution_status(int result)
+{
+#if REAL_YARA
+    switch (result) {
+        case ERROR_SUCCESS:
+            return CL_SUCCESS;
+        case ERROR_SCAN_TIMEOUT:
+            return CL_ETIMEOUT;
+        case ERROR_INSUFICIENT_MEMORY:
+            return CL_EMEM;
+        case ERROR_TOO_MANY_SCAN_THREADS:
+        case ERROR_TOO_MANY_MATCHES:
+            return CL_ERESOURCE;
+        default:
+            return CL_EPARSE;
+    }
+#else
+    /* The bundled interpreter returns selected ClamAV statuses directly.
+     * Other YARA error numbers must not be cast to cl_error_t: for example,
+     * ERROR_EXEC_STACK_OVERFLOW is 25, which collides with CL_EMAXFILES. */
+    switch ((cl_error_t)result) {
+        case CL_SUCCESS:
+        case CL_VIRUS:
+        case CL_EREAD:
+        case CL_ETIMEOUT:
+        case CL_EMEM:
+        case CL_ERESOURCE:
+        case CL_EPARSE:
+            return (cl_error_t)result;
+        default:
+            return CL_EPARSE;
+    }
+#endif
+}
+
+#if !REAL_YARA
+static cl_error_t yara_instruction_stream_error(cli_ctx *ctx, const char *reason)
+{
+    cli_mark_scan_incomplete(ctx, reason);
+    if (ctx != NULL && ctx->fmap != NULL)
+        ctx->fmap->dont_cache_flag = 1;
+    return CL_EPARSE;
+}
+
+static size_t yara_instruction_operand_size(uint8_t opcode)
+{
+    switch (opcode) {
+        case OP_PUSH:
+        case OP_CLEAR_M:
+        case OP_ADD_M:
+        case OP_INCR_M:
+        case OP_PUSH_M:
+        case OP_POP_M:
+        case OP_SWAPUNDEF:
+        case OP_JNUNDEF:
+        case OP_JLE:
+        case OP_PUSH_RULE:
+        case OP_MATCH_RULE:
+        case OP_OBJ_LOAD:
+        case OP_CALL:
+            return sizeof(uint64_t);
+        case OP_HALT:
+        case OP_AND:
+        case OP_OR:
+        case OP_XOR:
+        case OP_NOT:
+        case OP_LT:
+        case OP_GT:
+        case OP_LE:
+        case OP_GE:
+        case OP_EQ:
+        case OP_NEQ:
+        case OP_SZ_EQ:
+        case OP_SZ_NEQ:
+        case OP_SZ_TO_BOOL:
+        case OP_ADD:
+        case OP_SUB:
+        case OP_MUL:
+        case OP_DIV:
+        case OP_MOD:
+        case OP_NEG:
+        case OP_SHL:
+        case OP_SHR:
+        case OP_POP:
+        case OP_OF:
+        case OP_STR_COUNT:
+        case OP_STR_FOUND:
+        case OP_STR_FOUND_AT:
+        case OP_STR_FOUND_IN:
+        case OP_STR_OFFSET:
+        case OP_MATCHES:
+        case OP_FILESIZE:
+        case OP_ENTRYPOINT:
+        case OP_INT8:
+        case OP_INT16:
+        case OP_INT32:
+        case OP_UINT8:
+        case OP_UINT16:
+        case OP_UINT32:
+            return 0;
+        default:
+            return SIZE_MAX;
+    }
+}
+
+static cl_error_t yara_validate_instruction_stream(cli_ctx *ctx, const struct cli_ac_lsig *ac_lsig)
+{
+    const uint8_t *code;
+    uintptr_t code_start;
+    uintptr_t code_end;
+    uint8_t *flags;
+    size_t pc = 0;
+    bool saw_halt = false;
+    cl_error_t status = CL_SUCCESS;
+
+    if (ac_lsig == NULL || ac_lsig->u.code_start == NULL || ac_lsig->code_size == 0)
+        return yara_instruction_stream_error(ctx, "YARA matcher instruction stream is unavailable");
+    if (ac_lsig->code_size > YARA_MAX_INSTRUCTION_STREAM_SIZE)
+        return yara_instruction_stream_error(ctx, "YARA matcher instruction stream exceeds the bounded code size");
+
+    code       = ac_lsig->u.code_start;
+    code_start = (uintptr_t)code;
+    if ((uint64_t)ac_lsig->code_size > (uint64_t)(UINTPTR_MAX - code_start))
+        return yara_instruction_stream_error(ctx, "YARA matcher instruction stream range is not representable");
+    code_end = code_start + (uintptr_t)ac_lsig->code_size;
+
+    flags = cli_max_calloc(ac_lsig->code_size, sizeof(*flags));
+    if (flags == NULL) {
+        cli_mark_scan_incomplete(ctx, "YARA matcher instruction stream could not be validated");
+        if (ctx != NULL && ctx->fmap != NULL)
+            ctx->fmap->dont_cache_flag = 1;
+        return CL_EMEM;
+    }
+
+    while (pc < ac_lsig->code_size) {
+        uint8_t opcode;
+        size_t operand_size;
+
+        flags[pc] |= 0x01;
+        opcode       = code[pc++];
+        operand_size = yara_instruction_operand_size(opcode);
+        if (operand_size == SIZE_MAX) {
+            status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream contains an unknown opcode");
+            goto done;
+        }
+        if (operand_size > ac_lsig->code_size - pc) {
+            status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream has a truncated operand");
+            goto done;
+        }
+
+        if (opcode == OP_JNUNDEF || opcode == OP_JLE) {
+            uint64_t target_value;
+            uintptr_t target;
+            size_t target_offset;
+
+            memcpy(&target_value, code + pc, sizeof(target_value));
+            if (target_value > (uint64_t)UINTPTR_MAX) {
+                status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream has an invalid jump target");
+                goto done;
+            }
+            target = (uintptr_t)target_value;
+            if (target < code_start || target >= code_end) {
+                status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream has an invalid jump target");
+                goto done;
+            }
+            target_offset = (size_t)(target - code_start);
+            flags[target_offset] |= 0x02;
+        }
+
+        pc += operand_size;
+        if (opcode == OP_HALT) {
+            if (pc != ac_lsig->code_size) {
+                status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream has data after halt");
+                goto done;
+            }
+            saw_halt = true;
+            break;
+        }
+    }
+
+    if (!saw_halt) {
+        status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream has no halt instruction");
+        goto done;
+    }
+
+    for (pc = 0; pc < ac_lsig->code_size; pc++) {
+        if ((flags[pc] & 0x02) != 0 && (flags[pc] & 0x01) == 0) {
+            status = yara_instruction_stream_error(ctx, "YARA matcher instruction stream jumps into an operand");
+            goto done;
+        }
+    }
+
+done:
+    free(flags);
+    return status;
+}
+#endif
+
 static cl_error_t yara_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info, uint32_t lsid)
 {
     struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsid];
     cl_error_t rc;
+    int execution_result;
     YR_SCAN_CONTEXT context;
+
+    if (!ac_lsig || !ac_lsig->u.code_start) {
+        cli_mark_scan_incomplete(ctx, "YARA matcher instruction stream is unavailable");
+        if (ctx && ctx->fmap)
+            ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+#if !REAL_YARA
+    rc = yara_validate_instruction_stream(ctx, ac_lsig);
+    if (rc != CL_SUCCESS)
+        return rc;
+#endif
+    if (!acdata) {
+        cli_mark_scan_incomplete(ctx, "YARA matcher state is unavailable");
+        if (ctx && ctx->fmap)
+            ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
 
     memset(&context, 0, sizeof(YR_SCAN_CONTEXT));
     context.fmap      = ctx->fmap;
@@ -1253,13 +2257,8 @@ static cl_error_t yara_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
             context.entry_point = cli_exe_entrypoint(&target_info->exeinfo);
     }
 
-    rc = yr_execute_code(ac_lsig, acdata, &context, 0, 0);
-
-    if (rc == CL_EREAD) {
-        cli_mark_scan_incomplete(ctx, "YARA matcher fmap read failed");
-        if (ctx->fmap != NULL)
-            ctx->fmap->dont_cache_flag = 1;
-    }
+    execution_result = yr_execute_code(ac_lsig, acdata, &context, 0, 0);
+    rc                = yara_normalize_execution_status(execution_result);
 
     if (rc == CL_VIRUS) {
         if (ac_lsig->flag & CLI_LSIG_FLAG_PRIVATE) {
@@ -1267,6 +2266,19 @@ static cl_error_t yara_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
         } else {
             rc = cli_append_virus(ctx, ac_lsig->virname);
         }
+    }
+
+    if (rc != CL_SUCCESS && rc != CL_VIRUS) {
+        if (rc == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "YARA matcher fmap read failed");
+        else if (rc == CL_ETIMEOUT)
+            cli_mark_scan_incomplete(ctx, "YARA matcher execution reached the configured time limit");
+        else if (rc == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "YARA matcher execution ran out of memory");
+        else
+            cli_mark_scan_incomplete(ctx, "YARA matcher execution failed");
+        if (ctx->fmap != NULL)
+            ctx->fmap->dont_cache_flag = 1;
     }
     return rc;
 }
@@ -1276,11 +2288,30 @@ cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_da
 {
     uint32_t i;
     cl_error_t status = CL_SUCCESS;
+    cl_error_t current;
     bool yara_work_accounted = false;
 
+    if (!ctx || !root || !ctx->fmap) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "logical matcher evaluation context is unavailable");
+        if (ctx && ctx->fmap)
+            ctx->fmap->dont_cache_flag = 1;
+        return CL_ENULLARG;
+    }
+
+    if (root->ac_lsigs && !root->ac_lsigtable) {
+        cli_mark_scan_incomplete(ctx, "logical signature table is unavailable");
+        ctx->fmap->dont_cache_flag = 1;
+        return CL_EPARSE;
+    }
+
     for (i = 0; i < root->ac_lsigs; i++) {
-        if (root->ac_lsigtable[i]->type == CLI_LSIG_NORMAL) {
-            status = lsig_eval(ctx, root, acdata, target_info, i);
+        if (!root->ac_lsigtable[i]) {
+            cli_mark_scan_incomplete(ctx, "logical signature entry is unavailable");
+            ctx->fmap->dont_cache_flag = 1;
+            current = CL_EPARSE;
+        } else if (root->ac_lsigtable[i]->type == CLI_LSIG_NORMAL) {
+            current = lsig_eval(ctx, root, acdata, target_info, i);
         }
 #ifdef HAVE_YARA
         else if (root->ac_lsigtable[i]->type == CLI_YARA_NORMAL || root->ac_lsigtable[i]->type == CLI_YARA_OFFSET) {
@@ -1290,19 +2321,29 @@ cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_da
              * than allowing those reads to bypass MaxMatcherWork. */
             if (!yara_work_accounted) {
                 if (!ctx || !ctx->fmap) {
-                    status = CL_ENULLARG;
+                    current = CL_ENULLARG;
                 } else {
-                    status = cli_scan_account_matcher_work(ctx, (uint64_t)ctx->fmap->len);
+                    current = cli_scan_account_matcher_work(ctx, (uint64_t)ctx->fmap->len);
                 }
-                if (status != CL_SUCCESS)
+                if (current != CL_SUCCESS) {
+                    status = cli_merge_scan_status(status, current);
                     break;
+                }
                 yara_work_accounted = true;
             }
-            status = yara_eval(ctx, root, acdata, target_info, i);
+            current = yara_eval(ctx, root, acdata, target_info, i);
         }
 #endif
+        else {
+            cli_dbgmsg("lsig_eval: logical signature has an unsupported type %u\n", root->ac_lsigtable[i]->type);
+            cli_mark_scan_incomplete(ctx, "logical signature type is unsupported");
+            if (ctx && ctx->fmap)
+                ctx->fmap->dont_cache_flag = 1;
+            current = CL_EPARSE;
+        }
 
-        if (CL_SUCCESS != status) {
+        status = cli_merge_scan_status(status, current);
+        if (current == CL_VIRUS || cli_scan_status_is_critical(current)) {
             break;
         }
 
@@ -1310,8 +2351,9 @@ cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_da
             // Check the time limit every n'th lsig.
             // In testing with a large signature set, we found n = 10 to be just as fast as 100 or
             // 1000 and has a significant performance improvement over checking with every lsig.
-            status = cli_checktimelimit(ctx);
-            if (CL_SUCCESS != status) {
+            current = cli_checktimelimit(ctx);
+            if (CL_SUCCESS != current) {
+                status = cli_merge_scan_status(status, current);
                 cli_dbgmsg("Exceeded scan time limit while evaluating logical and yara signatures (max: %u)\n", ctx->engine->maxscantime);
                 break;
             }
@@ -1325,6 +2367,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
 {
     const unsigned char *buff;
     cl_error_t ret = CL_CLEAN, type = CL_CLEAN;
+    cl_error_t status = CL_CLEAN;
+    cl_error_t current;
 
     cli_hash_type_t hash_type;
     bool need_hash[CLI_HASH_AVAIL_TYPES] = {false};
@@ -1351,6 +2395,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
     bool target_pcre_offsets_table_initialized = false;
 
     struct cli_matcher *generic_ac_root = NULL, *target_ac_root = NULL;
+    bool generic_match_ready = false;
+    bool target_match_ready  = false;
 
     struct cli_target_info info;
     bool info_initialized = false;
@@ -1358,9 +2404,24 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
     struct cli_matcher *hdb, *fp;
     bool scan_viruses;
 
+    if (!ctx) {
+        cli_errmsg("cli_scan_fmap: context == NULL\n");
+        return CL_ENULLARG;
+    }
     if (!ctx->engine) {
         cli_errmsg("cli_scan_fmap: engine == NULL\n");
         ret = CL_ENULLARG;
+        goto done;
+    }
+    if (!ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_mark_scan_incomplete(ctx, "matcher recursion stack is unavailable");
+        ret = CL_ENULLARG;
+        goto done;
+    }
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "matcher fmap is unavailable");
+        ret = CL_EPARSE;
         goto done;
     }
 
@@ -1391,17 +2452,6 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
             // Nothing to do!
             ret = CL_CLEAN;
             goto done;
-        }
-
-        // Only have a matcher root for target-specific signatures.
-        maxpatlen = target_ac_root->maxpatlen;
-    } else {
-        if (target_ac_root) {
-            // Have both generic and target-specific signatures.
-            maxpatlen = MAX(target_ac_root->maxpatlen, generic_ac_root->maxpatlen);
-        } else {
-            // Only have generic signatures.
-            maxpatlen = generic_ac_root->maxpatlen;
         }
     }
 
@@ -1458,25 +2508,43 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
            So initialize the ac data for the generic signatures root. */
 
         if (generic_ac_root) {
-            ret = cli_ac_initdata(&generic_ac_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
-            if (CL_SUCCESS != ret) {
-                goto done;
-            }
-            gdata_initialized = true;
+            current = cli_ac_initdata(&generic_ac_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs,
+                                      generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+            if (CL_SUCCESS != current) {
+                if (current == CL_EMEM)
+                    cli_mark_scan_incomplete(ctx, "AC matcher state could not be allocated");
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current)) {
+                    ret = current;
+                    goto done;
+                }
+            } else {
+                gdata_initialized = true;
 
-            /* Recalculate the relative offsets in ac sigs (e.g. those that are based on pe/elf/macho section start/end). */
-            ret = cli_ac_caloff(generic_ac_root, &generic_ac_data, &info);
-            if (CL_SUCCESS != ret) {
-                goto done;
+                /* Recalculate the relative offsets in ac sigs (e.g. those that are based on pe/elf/macho section start/end). */
+                current = cli_ac_caloff(generic_ac_root, &generic_ac_data, &info);
+                if (CL_SUCCESS != current) {
+                    status = cli_merge_scan_status(status, current);
+                    if (cli_scan_status_is_critical(current)) {
+                        ret = current;
+                        goto done;
+                    }
+                } else {
+                    /* Recalculate the pcre offsets.
+                       This does an allocation, that we will need to free later. */
+                    current = cli_pcre_recaloff(generic_ac_root, &generic_pcre_offsets_table, &info, ctx);
+                    if (CL_SUCCESS != current) {
+                        status = cli_merge_scan_status(status, current);
+                        if (cli_scan_status_is_critical(current)) {
+                            ret = current;
+                            goto done;
+                        }
+                    } else {
+                        generic_pcre_offsets_table_initialized = true;
+                        generic_match_ready                      = true;
+                    }
+                }
             }
-
-            /* Recalculate the pcre offsets.
-               This does an allocation, that we will need to free later. */
-            ret = cli_pcre_recaloff(generic_ac_root, &generic_pcre_offsets_table, &info, ctx);
-            if (CL_SUCCESS != ret) {
-                goto done;
-            }
-            generic_pcre_offsets_table_initialized = true;
         }
     }
 
@@ -1484,37 +2552,73 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         /* We have to match against target-specific signatures.
            So initialize the ac data for the target-specific signatures root. */
 
-        ret = cli_ac_initdata(&target_ac_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs, target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
-        if (CL_SUCCESS != ret) {
-            goto done;
-        }
-        tdata_initialized = true;
+        current = cli_ac_initdata(&target_ac_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs,
+                                  target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+        if (CL_SUCCESS != current) {
+            if (current == CL_EMEM)
+                cli_mark_scan_incomplete(ctx, "AC matcher state could not be allocated");
+            status = cli_merge_scan_status(status, current);
+            if (cli_scan_status_is_critical(current)) {
+                ret = current;
+                goto done;
+            }
+        } else {
+            tdata_initialized = true;
 
-        /* Recalculate the relative offsets in ac sigs (e.g. those that are based on pe/elf/macho section start/end). */
-        ret = cli_ac_caloff(target_ac_root, &target_ac_data, &info);
-        if (CL_SUCCESS != ret) {
-            goto done;
-        }
-
-        if (target_ac_root->bm_offmode) {
-            if (ctx->fmap->len >= CLI_DEFAULT_BM_OFFMODE_FSIZE) {
-                /* Recalculate the relative offsets in boyer-moore signatures (e.g. those that are based on pe/elf/macho section start/end). */
-                ret = cli_bm_initoff(target_ac_root, &bm_offsets_table, &info);
-                if (CL_SUCCESS != ret) {
+            /* Recalculate the relative offsets in ac sigs (e.g. those that are based on pe/elf/macho section start/end). */
+            current = cli_ac_caloff(target_ac_root, &target_ac_data, &info);
+            if (CL_SUCCESS != current) {
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current)) {
+                    ret = current;
                     goto done;
                 }
-                bm_offsets_table_initialized = true;
+            } else {
+                if (target_ac_root->bm_offmode) {
+                    if (ctx->fmap->len >= CLI_DEFAULT_BM_OFFMODE_FSIZE) {
+                        /* Recalculate the relative offsets in boyer-moore signatures (e.g. those that are based on pe/elf/macho section start/end). */
+                        current = cli_bm_initoff(target_ac_root, &bm_offsets_table, &info);
+                        if (CL_SUCCESS != current) {
+                            if (current == CL_EMEM)
+                                cli_mark_scan_incomplete(ctx, "BM offset state could not be allocated");
+                            status = cli_merge_scan_status(status, current);
+                            if (cli_scan_status_is_critical(current)) {
+                                ret = current;
+                                goto done;
+                            }
+                        } else {
+                            bm_offsets_table_initialized = true;
+                        }
+                    }
+                }
+
+                /* Recalculate the pcre offsets.
+                   This does an allocation, that we will need to free later. */
+                if (current == CL_SUCCESS) {
+                    current = cli_pcre_recaloff(target_ac_root, &target_pcre_offsets_table, &info, ctx);
+                    if (CL_SUCCESS != current) {
+                        status = cli_merge_scan_status(status, current);
+                        if (cli_scan_status_is_critical(current)) {
+                            ret = current;
+                            goto done;
+                        }
+                    } else {
+                        target_pcre_offsets_table_initialized = true;
+                        target_match_ready                      = true;
+                    }
+                }
             }
         }
-
-        /* Recalculate the pcre offsets.
-           This does an allocation, that we will need to free later. */
-        ret = cli_pcre_recaloff(target_ac_root, &target_pcre_offsets_table, &info, ctx);
-        if (CL_SUCCESS != ret) {
-            goto done;
-        }
-        target_pcre_offsets_table_initialized = true;
     }
+
+    /* A non-critical setup failure disables only that matcher root. Recompute
+     * the overlap window from roots that are actually ready so an unavailable
+     * root cannot alter the independent root's scan coordinates. */
+    maxpatlen = 0;
+    if (generic_match_ready)
+        maxpatlen = generic_ac_root->maxpatlen;
+    if (target_match_ready)
+        maxpatlen = MAX(maxpatlen, target_ac_root->maxpatlen);
 
     hdb = ctx->engine->hm_hdb;
     fp  = ctx->engine->hm_fp;
@@ -1552,6 +2656,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
                 hashctx[hash_type] = cl_hash_init(hash_name);
                 if (NULL == hashctx[hash_type]) {
                     cli_errmsg("cli_scan_fmap: Error initializing %s hash context\n", hash_name);
+                    cli_mark_scan_incomplete(ctx, "raw matcher hash context could not be initialized");
+                    ctx->fmap->dont_cache_flag = 1;
                     ret = CL_EARG;
                     goto done;
                 }
@@ -1579,56 +2685,77 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         if (ctx->scanned)
             *ctx->scanned += bytes;
 
-        if (target_ac_root) {
-            const char *virname = NULL;
+        /* Hash-signature accumulation is independent of AC/BM/PCRE root
+         * readiness. Consume the borrowed window before either matcher can enter a
+         * full-subject PCRE pass and release its unlocked fmap pages. Hashing
+         * afterwards can silently cache a digest of zero-filled replacement
+         * pages instead of the scanned bytes. */
+        if (!filetype_only && scan_viruses && hdb && (bytes > (maxpatlen * (offset != 0)))) {
+            const void *data  = buff + maxpatlen * (offset != 0);
+            uint32_t data_len = bytes - maxpatlen * (offset != 0);
 
-            ret = matcher_run(target_ac_root, buff, bytes, &virname, &target_ac_data, offset,
-                              &info, ftype, ftoffset, acmode, PCRE_SCAN_FMAP, acres, ctx->fmap,
-                              bm_offsets_table_initialized ? &bm_offsets_table : NULL,
-                              &target_pcre_offsets_table, ctx);
-            /* Matcher failures must remain visible; only file-type results
-             * are allowed to continue to the next matcher root. */
-            if (ret != CL_SUCCESS && ret < CL_TYPENO) {
-                goto done;
+            for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
+                if (need_hash[hash_type] && !ctx->fmap->have_hash[hash_type]) {
+                    if (cl_update_hash(hashctx[hash_type], data, data_len)) {
+                        const char *hash_name = cli_hash_name(hash_type);
+                        cli_errmsg("cli_scan_fmap: Error calculating %s hash!\n", hash_name);
+                        ret = CL_EREAD;
+                        goto done;
+                    }
+                }
             }
         }
 
-        if (!filetype_only && generic_ac_root) {
+        if (target_match_ready) {
             const char *virname = NULL;
 
-            ret = matcher_run(generic_ac_root, buff, bytes, &virname, &generic_ac_data, offset,
+            current = matcher_run(target_ac_root, buff, bytes, &virname, &target_ac_data, offset,
+                              &info, ftype, ftoffset, acmode, PCRE_SCAN_FMAP, acres, ctx->fmap,
+                              bm_offsets_table_initialized ? &bm_offsets_table : NULL,
+                              &target_pcre_offsets_table, ctx);
+            /* Preserve target-root failures while allowing the independent
+             * generic raw matcher to run after non-critical errors. */
+            if (current != CL_SUCCESS && current < CL_TYPENO) {
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current)) {
+                    ret = current;
+                    goto done;
+                }
+            }
+        }
+
+        if (!filetype_only && generic_match_ready) {
+            const char *virname = NULL;
+
+            /* The target root may have completed PCRE and discarded this
+             * window. Reacquire it before the independent generic root reads
+             * it; never carry an unlocked pointer across that consumer. */
+            if (target_match_ready) {
+                buff = fmap_need_off_once(ctx->fmap, offset, bytes);
+                if (buff == NULL) {
+                    cli_mark_scan_incomplete(ctx, "generic matcher window could not be reacquired after target matching");
+                    ret = CL_EREAD;
+                    goto done;
+                }
+            }
+
+            current = matcher_run(generic_ac_root, buff, bytes, &virname, &generic_ac_data, offset,
                               &info, ftype, ftoffset, acmode, PCRE_SCAN_FMAP, acres, ctx->fmap,
                               NULL,
                               &generic_pcre_offsets_table, ctx);
             /* Do not let a resource, callback, timeout, or parser failure
              * disappear after the generic matcher has returned it. */
-            if (ret != CL_SUCCESS && ret < CL_TYPENO) {
-                goto done;
-            } else if ((acmode & AC_SCAN_FT) && ((cli_file_t)ret >= CL_TYPENO)) {
-                if (ret > type)
-                    type = ret;
-            }
-
-            /* if (bytes <= (maxpatlen * (offset!=0))), it means the last window finished the file hashing *
-             *   since the last window is responsible for adding intersection between windows (maxpatlen)  */
-            if (scan_viruses && hdb && (bytes > (maxpatlen * (offset != 0)))) {
-                const void *data  = buff + maxpatlen * (offset != 0);
-                uint32_t data_len = bytes - maxpatlen * (offset != 0);
-
-                for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
-                    /*
-                     * Compute the hash for the current data chunk, if we need to.
-                     */
-                    if (need_hash[hash_type] && !ctx->fmap->have_hash[hash_type]) {
-                        if (cl_update_hash(hashctx[hash_type], data, data_len)) {
-                            const char *hash_name = cli_hash_name(hash_type);
-                            cli_errmsg("cli_scan_fmap: Error calculating %s hash!\n", hash_name);
-                            ret = CL_EREAD;
-                            goto done;
-                        }
-                    }
+            if (current != CL_SUCCESS && current < CL_TYPENO) {
+                status = cli_merge_scan_status(status, current);
+                if (cli_scan_status_is_critical(current)) {
+                    ret = current;
+                    goto done;
                 }
+            } else if ((acmode & AC_SCAN_FT) && ((cli_file_t)current >= CL_TYPENO)) {
+                if (current > type)
+                    type = current;
             }
+
         }
 
         if (bytes < SCANBUFF)
@@ -1645,7 +2772,12 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
              * Compute the hash for the current data chunk, if we need to.
              */
             if (need_hash[hash_type] && !ctx->fmap->have_hash[hash_type]) {
-                cl_finish_hash(hashctx[hash_type], digest[hash_type]);
+                if (cl_finish_hash(hashctx[hash_type], digest[hash_type]) != 0) {
+                    hashctx[hash_type] = NULL;
+                    cli_mark_scan_incomplete(ctx, "raw matcher hash could not be finalized completely");
+                    ret = CL_EREAD;
+                    goto done;
+                }
                 hashctx[hash_type] = NULL;
 
                 ret = fmap_set_hash(ctx->fmap, digest[hash_type], hash_type);
@@ -1669,7 +2801,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
             /* Get the hash for the current type.
              * We already calculated all the needed ones, so this is a simple lookup.
              * Yes, I know there is the digest[] array, but that one may be hashes calculated before this function. */
-            ret = fmap_get_hash(ctx->fmap, &hash, hash_type);
+            ret = fmap_get_hash_ctx(ctx->fmap, &hash, hash_type, ctx);
             if (CL_SUCCESS != ret) {
                 cli_dbgmsg("cli_scan_fmap: Error getting hash for type %d\n", hash_type);
                 goto done;
@@ -1699,20 +2831,27 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         }
     }
 
+    ret = cli_merge_scan_status(status, ret);
+
     /*
      * Evaluate the logical expressions for clamav logical signatures and YARA rules.
      */
     // Evaluate for the target-specific signature AC matches.
-    if (scan_viruses && NULL != target_ac_root) {
+    if (scan_viruses && target_match_ready) {
         if (ret != CL_VIRUS) {
-            ret = cli_exp_eval(ctx, target_ac_root, &target_ac_data, &info);
+            /* A target-root evaluation may be incomplete even when the
+             * generic root still has useful work to do. Preserve that status
+             * across the second root; a later clean result must never turn a
+             * partially evaluated layer into a clean scan. Detections remain
+             * stronger than all non-detection statuses. */
+            ret = cli_merge_scan_status(ret, cli_exp_eval(ctx, target_ac_root, &target_ac_data, &info));
         }
     }
 
     // Evaluate for the generic signature AC matches.
-    if (scan_viruses && NULL != generic_ac_root) {
+    if (scan_viruses && generic_match_ready) {
         if (ret != CL_VIRUS) {
-            ret = cli_exp_eval(ctx, generic_ac_root, &generic_ac_data, &info);
+            ret = cli_merge_scan_status(ret, cli_exp_eval(ctx, generic_ac_root, &generic_ac_data, &info));
         }
     }
 
@@ -1745,14 +2884,15 @@ done:
         cli_bm_freeoff(&bm_offsets_table);
     }
 
-    if ((ret == CL_SUCCESS || ret >= CL_TYPENO) && ctx->report)
+    if ((ret == CL_SUCCESS || ret == CL_VIRUS || ret >= CL_TYPENO) && ctx->report)
         cli_scan_report_note_detector_operation(ctx->report);
 
     if (ret != CL_SUCCESS) {
         return ret;
     }
 
-    return (acmode & AC_SCAN_FT) ? type : CL_SUCCESS;
+    ret = (acmode & AC_SCAN_FT) ? type : CL_SUCCESS;
+    return cli_matcher_reconcile_status(ctx, ret);
 }
 
 #define CDBRANGE(field, val)                                              \
@@ -1769,11 +2909,21 @@ cl_error_t cli_matchmeta(cli_ctx *ctx, const char *fname, size_t fsizec, size_t 
     const struct cli_cdb *cdb;
     cl_error_t ret = CL_SUCCESS;
 
+    if (!ctx || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_errmsg("cli_matchmeta: invalid scan context or recursion stack\n");
+        return CL_ENULLARG;
+    }
+    if (!ctx->engine) {
+        cli_errmsg("cli_matchmeta: engine == NULL\n");
+        return CL_ENULLARG;
+    }
+
     cli_dbgmsg("CDBNAME:%s:%llu:%s:%llu:%llu:%d:%u:%u\n",
-               cli_ftname(cli_recursion_stack_get_type(ctx, -1)), (long long unsigned)fsizec, fname, (long long unsigned)fsizec, (long long unsigned)fsizer,
+               cli_ftname(cli_recursion_stack_get_type(ctx, -1)), (long long unsigned)fsizec, fname ? fname : "n/a", (long long unsigned)fsizec, (long long unsigned)fsizer,
                encrypted, filepos, res1);
 
-    if (ctx->engine && ctx->engine->cb_meta) {
+    if (ctx->engine->cb_meta) {
         if (ctx->engine->cb_meta(cli_ftname(cli_recursion_stack_get_type(ctx, -1)), fsizec, fname, fsizer, encrypted, filepos, ctx->cb_ctx) == CL_VIRUS) {
             cli_dbgmsg("inner file blocked by callback: %s\n", fname);
 
@@ -1784,7 +2934,7 @@ cl_error_t cli_matchmeta(cli_ctx *ctx, const char *fname, size_t fsizec, size_t 
         }
     }
 
-    if (NULL == ctx->engine || (NULL == (cdb = ctx->engine->cdb))) {
+    if (NULL == (cdb = ctx->engine->cdb)) {
         return CL_CLEAN;
     }
 

@@ -36,22 +36,53 @@
 
 #include <libxml/xmlreader.h>
 
+#define OPENIOC_MAX_INDICATOR_DEPTH 128U
+
 struct openioc_hash {
     uint8_t *hash;
     void *next;
 };
 
-static const xmlChar *openioc_read(xmlTextReaderPtr reader)
+static void openioc_free_hash(struct openioc_hash *elem)
 {
+    if (elem == NULL)
+        return;
+
+    if (elem->hash)
+        xmlFree(elem->hash);
+    free(elem);
+}
+
+static void openioc_free_hashes(struct openioc_hash *elems)
+{
+    while (elems != NULL) {
+        struct openioc_hash *next = (struct openioc_hash *)elems->next;
+
+        openioc_free_hash(elems);
+        elems = next;
+    }
+}
+
+static int openioc_read(xmlTextReaderPtr reader, const xmlChar **name_out)
+{
+    int rc;
     const xmlChar *name;
-    if (xmlTextReaderRead(reader) != 1)
-        return NULL;
+
+    if (name_out == NULL)
+        return -1;
+
+    *name_out = NULL;
+    rc         = xmlTextReaderRead(reader);
+    if (rc != 1)
+        return rc;
+
     name = xmlTextReaderConstLocalName(reader);
     if (name != NULL) {
         cli_dbgmsg("openioc_parse: xmlTextReaderRead read %s%s\n", name,
                    xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT ? " end tag" : "");
     }
-    return name;
+    *name_out = name;
+    return 1;
 }
 
 static int openioc_is_context_hash(xmlTextReaderPtr reader)
@@ -77,6 +108,7 @@ static int openioc_parse_content(xmlTextReaderPtr reader, struct openioc_hash **
 {
     const xmlChar *xmlval;
     struct openioc_hash *elem;
+    int read_rc;
     int rc = CL_SUCCESS;
 
     if (context_hash == 0) {
@@ -96,15 +128,29 @@ static int openioc_parse_content(xmlTextReaderPtr reader, struct openioc_hash **
         xmlFree(type);
     }
 
-    if (xmlTextReaderRead(reader) == 1 && xmlTextReaderNodeType(reader) == XML_READER_TYPE_TEXT) {
+    read_rc = xmlTextReaderRead(reader);
+    if (read_rc < 0)
+        return CL_EPARSE;
+
+    if (read_rc == 1 && xmlTextReaderNodeType(reader) == XML_READER_TYPE_TEXT) {
         xmlval = xmlTextReaderConstValue(reader);
         if (xmlval) {
-            elem = calloc(1, sizeof(struct openioc_hash));
+            if (strlen((const char *)xmlval) > (size_t)CLI_MAX_ALLOCATION) {
+                cli_dbgmsg("openioc_parse: Content value exceeds allocation limit.\n");
+                return CL_ERESOURCE;
+            }
+
+            elem = cli_max_calloc(1, sizeof(struct openioc_hash));
             if (NULL == elem) {
-                cli_dbgmsg("openioc_parse: calloc fails for openioc_hash.\n");
+                cli_dbgmsg("openioc_parse: allocation fails for openioc_hash.\n");
                 return CL_EMEM;
             }
             elem->hash = xmlStrdup(xmlval);
+            if (elem->hash == NULL) {
+                cli_dbgmsg("openioc_parse: xmlStrdup fails for Content value.\n");
+                openioc_free_hash(elem);
+                return CL_EMEM;
+            }
             elem->next = *elems;
             *elems     = elem;
         } else {
@@ -119,13 +165,14 @@ static int openioc_parse_content(xmlTextReaderPtr reader, struct openioc_hash **
 static int openioc_parse_indicatoritem(xmlTextReaderPtr reader, struct openioc_hash **elems)
 {
     const xmlChar *name;
+    int read_rc;
     int rc           = CL_SUCCESS;
     int context_hash = 0;
 
     while (1) {
-        name = openioc_read(reader);
-        if (name == NULL)
-            break;
+        read_rc = openioc_read(reader, &name);
+        if (read_rc <= 0)
+            return read_rc < 0 ? CL_EPARSE : CL_SUCCESS;
         if (xmlStrEqual(name, (const xmlChar *)"Context") &&
             xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
             context_hash = openioc_is_context_hash(reader);
@@ -143,18 +190,25 @@ static int openioc_parse_indicatoritem(xmlTextReaderPtr reader, struct openioc_h
     return rc;
 }
 
-static int openioc_parse_indicator(xmlTextReaderPtr reader, struct openioc_hash **elems)
+static int openioc_parse_indicator(xmlTextReaderPtr reader, struct openioc_hash **elems,
+                                   unsigned int depth)
 {
     const xmlChar *name;
+    int read_rc;
     int rc = CL_SUCCESS;
 
+    if (depth >= OPENIOC_MAX_INDICATOR_DEPTH) {
+        cli_dbgmsg("openioc_parse: Indicator nesting exceeds the configured depth limit.\n");
+        return CL_ERESOURCE;
+    }
+
     while (1) {
-        name = openioc_read(reader);
-        if (name == NULL)
-            return rc;
+        read_rc = openioc_read(reader, &name);
+        if (read_rc <= 0)
+            return read_rc < 0 ? CL_EPARSE : rc;
         if (xmlStrEqual(name, (const xmlChar *)"Indicator") &&
             xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
-            rc = openioc_parse_indicator(reader, elems);
+            rc = openioc_parse_indicator(reader, elems, depth + 1U);
             if (rc != CL_SUCCESS) {
                 cli_dbgmsg("openioc_parse: openioc_parse_indicator recursion error.\n");
                 break;
@@ -179,16 +233,20 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
     xmlTextReaderPtr reader = NULL;
     const xmlChar *name;
     struct openioc_hash *elems = NULL, *elem = NULL;
-    const char *iocp = NULL;
-    uint16_t ioclen;
+    size_t ioclen;
     char *virusname;
-    int hash_count = 0;
+    size_t hash_count = 0;
+    int saw_ioc_root = 0;
+    int saw_ioc_root_end = 0;
 
     if (fname == NULL)
         return CL_ENULLARG;
 
     if (fd < 0)
         return CL_EARG;
+
+    if (engine == NULL)
+        return CL_ENULLARG;
 
     cli_dbgmsg("openioc_parse: XML parsing file %s\n", fname);
 
@@ -200,11 +258,41 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
     rc = xmlTextReaderRead(reader);
     while (rc == 1) {
         name = xmlTextReaderConstLocalName(reader);
-        cli_dbgmsg("openioc_parse: xmlTextReaderRead read %s\n", name);
+        cli_dbgmsg("openioc_parse: xmlTextReaderRead read %s\n",
+                   name ? (const char *)name : "(null)");
+
+        if (xmlTextReaderDepth(reader) == 0 &&
+            xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
+            if (saw_ioc_root || !xmlStrEqual(name, (const xmlChar *)"ioc")) {
+                cli_dbgmsg("openioc_parse: XML document root is not <ioc>.\n");
+                openioc_free_hashes(elems);
+                xmlTextReaderClose(reader);
+                xmlFreeTextReader(reader);
+                return CL_EPARSE;
+            }
+            saw_ioc_root = 1;
+            if (xmlTextReaderIsEmptyElement(reader) == 1) {
+                saw_ioc_root_end = 1;
+                break;
+            }
+        } else if (xmlTextReaderDepth(reader) == 0 &&
+                   xmlTextReaderNodeType(reader) == XML_READER_TYPE_END_ELEMENT) {
+            if (!saw_ioc_root || !xmlStrEqual(name, (const xmlChar *)"ioc")) {
+                cli_dbgmsg("openioc_parse: XML document has an invalid <ioc> root closure.\n");
+                openioc_free_hashes(elems);
+                xmlTextReaderClose(reader);
+                xmlFreeTextReader(reader);
+                return CL_EPARSE;
+            }
+            saw_ioc_root_end = 1;
+            break;
+        }
+
         if (xmlStrEqual(name, (const xmlChar *)"Indicator") &&
             xmlTextReaderNodeType(reader) == XML_READER_TYPE_ELEMENT) {
-            rc = openioc_parse_indicator(reader, &elems);
+            rc = openioc_parse_indicator(reader, &elems, 0);
             if (rc != CL_SUCCESS) {
+                openioc_free_hashes(elems);
                 xmlTextReaderClose(reader);
                 xmlFreeTextReader(reader);
                 return rc;
@@ -217,19 +305,21 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
         rc = xmlTextReaderRead(reader);
     }
 
-    iocp = strrchr(fname, *PATHSEP);
+    if (rc < 0 || !saw_ioc_root || !saw_ioc_root_end) {
+        cli_dbgmsg("openioc_parse: XML reader reported a parse error.\n");
+        openioc_free_hashes(elems);
+        xmlTextReaderClose(reader);
+        xmlFreeTextReader(reader);
+        return CL_EPARSE;
+    }
 
-    if (NULL == iocp)
-        iocp = fname;
-    else
-        iocp++;
-
-    ioclen = (uint16_t)strlen(fname);
+    ioclen = strlen(fname);
 
     if (elems != NULL) {
         if (NULL == engine->hm_hdb) {
             engine->hm_hdb = MPOOL_CALLOC(engine->mempool, 1, sizeof(struct cli_matcher));
             if (NULL == engine->hm_hdb) {
+                openioc_free_hashes(elems);
                 xmlTextReaderClose(reader);
                 xmlFreeTextReader(reader);
                 return CL_EMEM;
@@ -243,27 +333,38 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
     while (elems != NULL) {
         const char *sp;
         char *hash, *vp;
-        int i, hashlen;
+        size_t i, hashlen, virusname_size;
 
         elem  = elems;
-        elems = elems->next;
+        elems = (struct openioc_hash *)elems->next;
         hash  = (char *)(elem->hash);
-        while (isspace(*hash))
+        while (isspace((unsigned char)*hash))
             hash++;
         hashlen = strlen(hash);
         if (hashlen == 0) {
-            xmlFree(elem->hash);
-            free(elem);
+            openioc_free_hash(elem);
             continue;
         }
         vp = hash + hashlen - 1;
-        while (isspace(*vp) && vp > hash) {
+        while (isspace((unsigned char)*vp) && vp > hash) {
             *vp-- = '\0';
             hashlen--;
         }
-        virusname = calloc(1, ioclen + hashlen + 2);
+        if (ioclen > (size_t)CLI_MAX_ALLOCATION - 2U ||
+            hashlen > (size_t)CLI_MAX_ALLOCATION - ioclen - 2U) {
+            cli_dbgmsg("openioc_parse: virus name exceeds allocation limits.\n");
+            openioc_free_hash(elem);
+            openioc_free_hashes(elems);
+            xmlTextReaderClose(reader);
+            xmlFreeTextReader(reader);
+            return CL_ERESOURCE;
+        }
+        virusname_size = ioclen + hashlen + 2U;
+        virusname      = cli_max_calloc(1, virusname_size);
         if (NULL == virusname) {
-            cli_dbgmsg("openioc_parse: calloc for virname memory failed.\n");
+            cli_dbgmsg("openioc_parse: allocation for virname memory failed.\n");
+            openioc_free_hash(elem);
+            openioc_free_hashes(elems);
             xmlTextReaderClose(reader);
             xmlFreeTextReader(reader);
             return CL_EMEM;
@@ -303,6 +404,8 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
         virusname = CLI_MPOOL_VIRNAME(engine->mempool, virusname, options & CL_DB_OFFICIAL);
         if (!(virusname)) {
             cli_dbgmsg("openioc_parse: MPOOL_MALLOC for virname memory failed.\n");
+            openioc_free_hash(elem);
+            openioc_free_hashes(elems);
             xmlTextReaderClose(reader);
             xmlFreeTextReader(reader);
             free(vp);
@@ -313,19 +416,18 @@ int openioc_parse(const char *fname, int fd, struct cl_engine *engine, unsigned 
 
         rc = hm_addhash_str(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, hash, 0, virusname);
         if (rc != CL_SUCCESS)
-            cli_dbgmsg("openioc_parse: hm_addhash_str failed with %i hash len %i for %s.\n",
+            cli_dbgmsg("openioc_parse: hm_addhash_str failed with %i hash len %zu for %s.\n",
                        rc, hashlen, virusname);
         else
             hash_count++;
 
-        xmlFree(elem->hash);
-        free(elem);
+        openioc_free_hash(elem);
     }
 
     if (hash_count == 0)
         cli_warnmsg("openioc_parse: No hash signatures extracted from %s.\n", fname);
     else
-        cli_dbgmsg("openioc_parse: %i hash signature%s extracted from %s.\n",
+        cli_dbgmsg("openioc_parse: %zu hash signature%s extracted from %s.\n",
                    hash_count, hash_count == 1 ? "" : "s", fname);
 
     xmlTextReaderClose(reader);

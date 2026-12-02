@@ -55,6 +55,7 @@
 #include "clamav.h"
 #include "str.h"
 #include "others.h"
+#include "scan_report.h"
 
 // common
 #include "optparser.h"
@@ -68,7 +69,7 @@
 #include "thrmgr.h"
 #include "clamdcom.h"
 
-#ifndef HAVE_FDPASSING
+#ifndef HAVE_FD_PASSING
 #define FEATURE_FDPASSING 0
 #else
 #define FEATURE_FDPASSING 1
@@ -118,11 +119,16 @@ enum commands parse_command(const char *cmd, const char **argument, int oldstyle
         if (!strncmp(cmd, commands[i].cmd, len)) {
             const char *arg = cmd + len;
             if (commands[i].need_arg) {
+                if (*arg != ' ') { /* missing argument separator */
+                    logg(LOGG_DEBUG_NV, "Command %s is missing its argument separator!\n", commands[i].cmd);
+                    return COMMAND_UNKNOWN;
+                }
+                arg++;
                 if (!*arg) { /* missing argument */
                     logg(LOGG_DEBUG_NV, "Command %s missing argument!\n", commands[i].cmd);
                     return COMMAND_UNKNOWN;
                 }
-                *argument = arg + 1;
+                *argument = arg;
             } else {
                 if (*arg) { /* extra stuff after command */
                     logg(LOGG_DEBUG_NV, "Command %s has trailing garbage!\n", commands[i].cmd);
@@ -222,6 +228,22 @@ int conn_reply_scan_report(const client_conn_t *conn, cl_error_t status, int inf
 
     if (!conn)
         return -1;
+
+    /* The scanner can finish its report before a daemon-side close,
+     * aggregation, or transport step reports an error. Do not serialize a
+     * clean COMPLETE report after that later failure. Detection remains
+     * authoritative, and cli_scan_report_note_post_scan_failure() preserves
+     * an already non-complete or detection-terminated report. */
+    if (conn->structured_scan_report) {
+        cl_error_t report_status = status;
+
+        if (infected && report_status == CL_SUCCESS)
+            report_status = CL_VIRUS;
+        if (report_status != CL_SUCCESS && report_status != CL_VERIFIED)
+            cli_scan_report_note_post_scan_failure(conn->structured_scan_report,
+                                                   report_status,
+                                                   "daemon scan completion reported a non-success status");
+    }
 
     /* Prefer the same versioned report emitted by the public *_ex2 API.  The
      * clamd protocol adds the request id at the front because the library
@@ -416,7 +438,7 @@ int command(client_conn_t *conn, int *virus)
             }
             conn->filename         = NULL;
             conn->display_filename = NULL;
-            *virus                 = scandata.infected;
+            *virus                 = scandata.infected_files;
             if (ret == CL_EMEM && optget(opts, "ExitOnOOM")->enabled)
                 return -1;
             if (ret == CL_BREAK) {
@@ -465,13 +487,17 @@ int command(client_conn_t *conn, int *virus)
 #else
             conn_reply_error(conn, "FILDES support not compiled in.");
             close(conn->scanfd);
-            return 0;
+            /* The wire error is not a successful scan. Keep the worker and
+             * IDSESSION aggregate fail-visible when this optional ingress is
+             * unavailable in the build. */
+            return 1;
 #endif
         case COMMAND_STATS:
             thrmgr_setactivetask(NULL, "STATS");
-            if (conn->group)
-                mdprintf(desc, "%u: ", conn->id);
-            thrmgr_printstats(desc, conn->term);
+            if (conn->group && mdprintf(desc, "%u: ", conn->id) < 0)
+                return 1;
+            if (thrmgr_printstats(desc, conn->term) < 0)
+                return 1;
             return 0;
         case COMMAND_INSTREAMSCAN:
             thrmgr_setactivetask(NULL, "INSTREAM");
@@ -534,6 +560,14 @@ int command(client_conn_t *conn, int *virus)
         else
             return 1;
     }
+    /* cli_ftw() can fail before scan_callback() has a chance to record the
+     * failure in scandata.errors. Preserve that status so a path or directory
+     * request cannot be reduced to a clean result with no scanned object. */
+    if (ret != CL_SUCCESS && ret != CL_VIRUS && scandata.errors == 0) {
+        scandata.errors++;
+        if (conn->structured_report && conn->structured_status == CL_SUCCESS)
+            conn->structured_status = ret;
+    }
     if (scandata.group && type == TYPE_MULTISCAN) {
         thrmgr_group_waitforall(group, &ok, &error, &total);
         conn->structured_report_group = NULL;
@@ -543,8 +577,16 @@ int command(client_conn_t *conn, int *virus)
     } else {
         error = scandata.errors;
         total = scandata.total;
-        ok    = total - error - scandata.infected;
+        ok    = total - error - scandata.infected_files;
     }
+    /* A directory containing no scannable files has no per-file callback to
+     * create a library report.  Wait for MULTISCAN children before deciding
+     * this, otherwise a still-running child would be mistaken for an empty
+     * walk. Give a successful zero-file walk an explicit clean report instead
+     * of the report-unavailable resource fallback. */
+    if (ret == CL_SUCCESS && error == 0 && conn->structured_report &&
+        conn->structured_scan_report == NULL)
+        clamd_record_structured_empty_scan(&scandata, conn->filename);
 
     if (ok + error == total && (error != total)) {
         if (conn_reply_single(conn, conn->filename, "OK") == -1)
@@ -552,14 +594,40 @@ int command(client_conn_t *conn, int *virus)
     }
     *virus = total - (ok + error);
 
-    if (ret == CL_ETIMEOUT)
+    if (ret == CL_ETIMEOUT) {
         thrmgr_group_terminate(conn->group);
+        /* A failed final completion response is itself a command error. Keep
+         * the callback-derived counts unchanged for virus accounting, but do
+         * not let the worker report a clean result after transport failure. */
+        return (error == 0) ? 1 : error;
+    }
     return error;
+}
+
+static void dispatch_failed_resources(client_conn_t *conn)
+{
+    if (conn == NULL)
+        return;
+
+    if (conn->scanfd != -1) {
+        if (close(conn->scanfd) != 0)
+            logg(LOGG_WARNING, "Failed to close a descriptor after command dispatch failure: %s\n", strerror(errno));
+        conn->scanfd = -1;
+    }
+
+    if (conn->filename != NULL) {
+        if (conn->cmdtype == COMMAND_INSTREAMSCAN && cli_unlink(conn->filename) != CL_SUCCESS)
+            logg(LOGG_WARNING, "Failed to remove staged INSTREAM input after command dispatch failure\n");
+        free(conn->filename);
+        conn->filename = NULL;
+    }
 }
 
 static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *argument)
 {
     int ret = 0;
+    int reserved = 0;
+    int dispatch_attempted = 0;
     int bulk;
     client_conn_t *dup_conn = (client_conn_t *)malloc(sizeof(struct client_conn_tag));
 
@@ -569,12 +637,17 @@ static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *
     }
     memcpy(dup_conn, conn, sizeof(*conn));
     dup_conn->cmdtype = cmd;
+    reserved = dup_conn->stream_admission_reserved;
+    conn->stream_admission_reserved = 0;
     if (cl_engine_addref(dup_conn->engine)) {
         logg(LOGG_ERROR, "cl_engine_addref() failed\n");
+        if (reserved)
+            thrmgr_release_reservation(dup_conn->thrpool);
         free(dup_conn);
         return -1;
     }
-    dup_conn->scanfd = -1;
+    dup_conn->scanfd   = -1;
+    dup_conn->filename = NULL;
     bulk             = 1;
     switch (cmd) {
         case COMMAND_FILDES:
@@ -600,8 +673,10 @@ static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *
             }
             break;
         case COMMAND_INSTREAMSCAN:
-            dup_conn->scanfd = conn->scanfd;
-            conn->scanfd     = -1;
+            dup_conn->scanfd  = conn->scanfd;
+            conn->scanfd      = -1;
+            dup_conn->filename = conn->filename;
+            conn->filename     = NULL;
             break;
         case COMMAND_STATS:
             /* not a scan command, don't queue to bulk */
@@ -615,11 +690,18 @@ static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *
     }
     if (!dup_conn->group)
         bulk = 0;
-    if (!ret && !thrmgr_group_dispatch(dup_conn->thrpool, dup_conn->group, dup_conn, bulk)) {
-        logg(LOGG_ERROR, "thread dispatch failed\n");
-        ret = -2;
+    if (!ret) {
+        dispatch_attempted = 1;
+        if (!(reserved ? thrmgr_group_dispatch_reserved(dup_conn->thrpool, dup_conn->group, dup_conn, bulk)
+                       : thrmgr_group_dispatch(dup_conn->thrpool, dup_conn->group, dup_conn, bulk))) {
+            logg(LOGG_ERROR, "thread dispatch failed\n");
+            ret = -2;
+        }
     }
     if (ret) {
+        if (reserved && !dispatch_attempted)
+            thrmgr_release_reservation(dup_conn->thrpool);
+        dispatch_failed_resources(dup_conn);
         cl_engine_free(dup_conn->engine);
         free(dup_conn);
     }
@@ -644,23 +726,24 @@ static int print_ver(int desc, char term, const struct cl_engine *engine)
     return mdprintf(desc, "ClamAV %s%c", get_version(), term);
 }
 
-static void print_commands(int desc, char term, const struct cl_engine *engine)
+static int print_commands(int desc, char term, const struct cl_engine *engine)
 {
     unsigned i, n;
     const char *engine_ver = cl_retver();
     const char *clamd_ver  = get_version();
     if (strcmp(engine_ver, clamd_ver)) {
-        mdprintf(desc, "ENGINE VERSION MISMATCH: %s != %s. ERROR%c",
-                 engine_ver, clamd_ver, term);
-        return;
+        return mdprintf(desc, "ENGINE VERSION MISMATCH: %s != %s. ERROR%c",
+                        engine_ver, clamd_ver, term) < 0
+                   ? -1
+                   : 0;
     }
-    print_ver(desc, '|', engine);
-    mdprintf(desc, " COMMANDS:");
+    if (print_ver(desc, '|', engine) < 0 || mdprintf(desc, " COMMANDS:") < 0)
+        return -1;
     n = sizeof(commands) / sizeof(commands[0]);
-    for (i = 0; i < n; i++) {
-        mdprintf(desc, " %s", commands[i].cmd);
-    }
-    mdprintf(desc, "%c", term);
+    for (i = 0; i < n; i++)
+        if (mdprintf(desc, " %s", commands[i].cmd) < 0)
+            return -1;
+    return mdprintf(desc, "%c", term) < 0 ? -1 : 0;
 }
 
 /* returns:
@@ -743,23 +826,25 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
                 pthread_mutex_lock(&reload_mutex);
                 reload = 1;
                 pthread_mutex_unlock(&reload_mutex);
-                mdprintf(desc, "RELOADING%c", term);
+                if (mdprintf(desc, "RELOADING%c", term) < 0)
+                    return 1;
                 /* we set reload flag, and we'll reload before closing the connection */
             } else {
                 conn_reply_single(conn, NULL, "COMMAND UNAVAILABLE");
             }
             return 1;
         case COMMAND_PING:
-            if (conn->group)
-                mdprintf(desc, "%u: PONG%c", conn->id, term);
-            else
-                mdprintf(desc, "PONG%c", term);
+            if (conn->group) {
+                if (mdprintf(desc, "%u: PONG%c", conn->id, term) < 0)
+                    return 1;
+            } else if (mdprintf(desc, "PONG%c", term) < 0)
+                return 1;
             return conn->group ? 0 : 1;
         case COMMAND_VERSION: {
             if (optget(conn->opts, "EnableVersionCommand")->enabled) {
-                if (conn->group)
-                    mdprintf(desc, "%u: ", conn->id);
-                print_ver(desc, conn->term, engine);
+                if ((conn->group && mdprintf(desc, "%u: ", conn->id) < 0) ||
+                    print_ver(desc, conn->term, engine) < 0)
+                    return 1;
                 return conn->group ? 0 : 1;
             } else {
                 conn_reply_single(conn, NULL, "COMMAND UNAVAILABLE");
@@ -767,9 +852,9 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
             }
         }
         case COMMAND_COMMANDS: {
-            if (conn->group)
-                mdprintf(desc, "%u: ", conn->id);
-            print_commands(desc, conn->term, engine);
+            if ((conn->group && mdprintf(desc, "%u: ", conn->id) < 0) ||
+                print_commands(desc, conn->term, engine) < 0)
+                return 1;
             return conn->group ? 0 : 1;
         }
         case COMMAND_DETSTATSCLEAR: {
@@ -789,6 +874,10 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
                 conn->structured_report = 1;
             rc = cli_gentempfd(optget(conn->opts, "TemporaryDirectory")->strarg, &conn->filename, &conn->scanfd);
             if (rc != CL_SUCCESS) {
+                if (conn->stream_admission_reserved) {
+                    thrmgr_release_reservation(conn->thrpool);
+                    conn->stream_admission_reserved = 0;
+                }
                 if (conn->structured_report)
                     (void)conn_reply_scan_report(conn, CL_ETMPFILE, 0);
                 return 1;

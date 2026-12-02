@@ -81,6 +81,7 @@ static cl_error_t decompress_and_callback(cli_ctx *ctx, fmap_t *input, size_t at
     size_t count, remain = 1, outsize = 0;
     uint64_t temporary_reserved = 0;
     z_stream zstrm;
+    bool z_initialized = false;
     char *tmpname;
     unsigned char inbuf[FILEBUFF], outbuf[FILEBUFF];
 
@@ -93,6 +94,7 @@ static cl_error_t decompress_and_callback(cli_ctx *ctx, fmap_t *input, size_t at
     /* reserve tempfile for output and callback */
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &ofd)) != CL_SUCCESS) {
         cli_errmsg("%s: Can't generate temporary file\n", parent);
+        cli_mark_scan_incomplete(ctx, "HWP decompression temporary output could not be created");
         return ret;
     }
 
@@ -109,35 +111,60 @@ static cl_error_t decompress_and_callback(cli_ctx *ctx, fmap_t *input, size_t at
     zret = inflateInit2(&zstrm, -15);
     if (zret != Z_OK) {
         cli_errmsg("%s: Can't initialize zlib inflation stream\n", parent);
+        cli_mark_scan_incomplete(ctx, "HWP decompressor could not be initialized");
         ret = CL_EUNPACK;
         goto dc_end;
     }
+    z_initialized = true;
 
     /* inflation loop */
     do {
         if (zstrm.avail_in == 0) {
+            size_t requested = FILEBUFF;
+            bool request_in_range;
+
             zstrm.next_in = inbuf;
 
-            in = fmap_readn(input, inbuf, off_in, FILEBUFF);
+            /* Do not read past a declared compressed stream into the next
+             * OLE2 stream. A request that is fully contained in the fmap can
+             * still fail at the backing callback, which must remain distinct
+             * from truncation. */
+            if (len && remain < requested)
+                requested = remain;
+            request_in_range = off_in <= input->len && requested <= input->len - off_in;
+            if (!request_in_range) {
+                if (off_in > input->len)
+                    break;
+                requested = input->len - off_in;
+            }
+            if (!requested)
+                break;
+
+            in = fmap_readn(input, inbuf, off_in, requested);
             if (in == (size_t)-1) {
                 cli_errmsg("%s: Error reading stream\n", parent);
-                ret = CL_EUNPACK;
+                cli_mark_scan_incomplete(ctx, request_in_range
+                                                    ? "HWP compressed input could not be read completely"
+                                                    : "HWP compressed input is truncated");
+                ret = request_in_range ? CL_EREAD : CL_EPARSE;
                 goto dc_end;
             }
             if (!in)
                 break;
 
-            if (len) {
-                if (remain < in)
-                    in = remain;
+            if (len)
                 remain -= in;
-            }
             zstrm.avail_in = in;
             off_in += in;
         }
         zret  = inflate(&zstrm, Z_SYNC_FLUSH);
         count = FILEBUFF - zstrm.avail_out;
         if (count) {
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "HWP decompressed output reached the configured time limit");
+                goto dc_end;
+            }
             if (outsize > SIZE_MAX - count) {
                 cli_mark_scan_incomplete(ctx, "HWP decompressed output size overflowed");
                 ret = CL_ERESOURCE;
@@ -153,6 +180,13 @@ static cl_error_t decompress_and_callback(cli_ctx *ctx, fmap_t *input, size_t at
                 goto dc_end;
             }
             temporary_reserved += (uint64_t)count;
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_scan_release_temporary(ctx, (uint64_t)count);
+                temporary_reserved -= (uint64_t)count;
+                cli_mark_scan_incomplete(ctx, "HWP decompressed output reached the configured time limit");
+                goto dc_end;
+            }
             if (cli_writen(ofd, outbuf, count) != count) {
                 cli_errmsg("%s: Can't write to file %s\n", parent, tmpname);
                 cli_mark_scan_incomplete(ctx, "HWP decompressed temporary output could not be written completely");
@@ -183,22 +217,23 @@ static cl_error_t decompress_and_callback(cli_ctx *ctx, fmap_t *input, size_t at
 
     /* clean-up */
 dc_end:
-    zret = inflateEnd(&zstrm);
-    if (zret != Z_OK) {
-        cli_errmsg("%s: Error closing zlib inflation stream\n", parent);
-        if (ret == CL_SUCCESS)
-            ret = CL_EUNPACK;
+    if (z_initialized) {
+        zret = inflateEnd(&zstrm);
+        if (zret != Z_OK) {
+            cli_errmsg("%s: Error closing zlib inflation stream\n", parent);
+            cli_mark_scan_incomplete(ctx, "HWP compressed stream decoder could not be finalized");
+            if (ret == CL_SUCCESS)
+                ret = CL_EUNPACK;
+        }
     }
     if (close(ofd) != 0) {
         cli_mark_scan_incomplete(ctx, "HWP decompressed temporary output could not be closed");
-        if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-            ret = CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
     if (!ctx->engine->keeptmp) {
         if (cli_unlink(tmpname)) {
             cli_mark_scan_incomplete(ctx, "HWP decompressed temporary output could not be removed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EUNLINK;
+            ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
         }
     }
     free(tmpname);
@@ -292,17 +327,22 @@ static char *convert_hstr_to_utf8(const char *begin, size_t sz, const char *pare
 cl_error_t cli_scanhwpole2(cli_ctx *ctx)
 {
     fmap_t *map;
+    cl_error_t ret;
     uint32_t usize, asize;
     size_t payload_size;
 
-    if (!ctx || !ctx->fmap)
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "HWPOLE2 input map is unavailable");
+        return CL_EPARSE;
+    }
 
     map = ctx->fmap;
 
     if (map->len < sizeof(usize)) {
         cli_mark_scan_incomplete(ctx, "HWPOLE2 header is truncated");
-        return CL_EREAD;
+        return CL_EPARSE;
     }
 
     /* The wrapper's payload-size field is only 32 bits. Do not narrow a
@@ -317,10 +357,14 @@ cl_error_t cli_scanhwpole2(cli_ctx *ctx)
 
     asize = (uint32_t)payload_size;
 
-    if (fmap_readn(map, &usize, 0, sizeof(usize)) != sizeof(usize)) {
-        cli_errmsg("HWPOLE2: Failed to read uncompressed ole2 filesize\n");
-        cli_mark_scan_incomplete(ctx, "HWPOLE2 size prefix could not be read completely");
-        return CL_EREAD;
+    {
+        size_t nread = fmap_readn_full(map, &usize, 0, sizeof(usize));
+
+        if (nread != sizeof(usize)) {
+            cli_errmsg("HWPOLE2: Failed to read uncompressed ole2 filesize\n");
+            cli_mark_scan_incomplete(ctx, "HWPOLE2 size prefix could not be read completely");
+            return nread == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+        }
     }
 
     if (usize != asize) {
@@ -330,73 +374,160 @@ cl_error_t cli_scanhwpole2(cli_ctx *ctx)
     }
     cli_dbgmsg("HWPOLE2: Matched uncompressed prefix and size: %u == %u\n", usize, asize);
 
-    return cli_magic_scan_nested_fmap_type(map, 4, 0, ctx,
-                                           CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+
+    ret = cli_magic_scan_nested_fmap_type(map, 4, 0, ctx,
+                                          CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+    if ((ret == CL_SUCCESS || ret == CL_CLEAN) && ctx->scan_incomplete)
+        ret = CL_EPARSE;
+
+    return ret;
 }
 
 /*** HWP5 ***/
+
+static cl_error_t hwp5_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static inline cl_error_t hwp5_record_metadata(cli_ctx *ctx, cl_error_t ret, const char *reason)
+{
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
 
 cl_error_t cli_hwp5header(cli_ctx *ctx, hwp5_header_t *hwp5)
 {
     if (!ctx || !hwp5)
         return CL_ENULLARG;
 
+    if (!ctx->options)
+        return CL_ENULLARG;
+
     if (SCAN_COLLECT_METADATA) {
         json_object *header, *flags;
+        cl_error_t metadata_ret;
 
         header = cli_jsonobj(ctx->this_layer_metadata_json, "Hwp5Header");
         if (!header) {
             cli_errmsg("HWP5.x: No memory for Hwp5Header object\n");
+            cli_mark_scan_incomplete(ctx, "HWP5 header metadata could not be allocated");
             return CL_EMEM;
         }
 
         /* version */
-        cli_jsonint(header, "RawVersion", hwp5->version);
+        metadata_ret = hwp5_record_metadata(
+            ctx, cli_jsonint(header, "RawVersion", hwp5->version),
+            "HWP5 header metadata could not be recorded");
+        if (metadata_ret != CL_SUCCESS)
+            return metadata_ret;
 
         /* flags */
-        cli_jsonint(header, "RawFlags", hwp5->flags);
+        metadata_ret = hwp5_record_metadata(
+            ctx, cli_jsonint(header, "RawFlags", hwp5->flags),
+            "HWP5 header metadata could not be recorded");
+        if (metadata_ret != CL_SUCCESS)
+            return metadata_ret;
 
         flags = cli_jsonarray(header, "Flags");
         if (!flags) {
             cli_errmsg("HWP5.x: No memory for Hwp5Header/Flags array\n");
+            cli_mark_scan_incomplete(ctx, "HWP5 header flags metadata could not be allocated");
             return CL_EMEM;
         }
 
         if (hwp5->flags & HWP5_COMPRESSED) {
-            cli_jsonstr(flags, NULL, "HWP5_COMPRESSED");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_COMPRESSED"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_PASSWORD) {
-            cli_jsonstr(flags, NULL, "HWP5_PASSWORD");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_PASSWORD"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_DISTRIBUTABLE) {
-            cli_jsonstr(flags, NULL, "HWP5_DISTRIBUTABLE");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_DISTRIBUTABLE"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_SCRIPT) {
-            cli_jsonstr(flags, NULL, "HWP5_SCRIPT");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_SCRIPT"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_DRM) {
-            cli_jsonstr(flags, NULL, "HWP5_DRM");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_DRM"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_XMLTEMPLATE) {
-            cli_jsonstr(flags, NULL, "HWP5_XMLTEMPLATE");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_XMLTEMPLATE"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_HISTORY) {
-            cli_jsonstr(flags, NULL, "HWP5_HISTORY");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_HISTORY"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_CERT_SIGNED) {
-            cli_jsonstr(flags, NULL, "HWP5_CERT_SIGNED");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_CERT_SIGNED"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_CERT_ENCRYPTED) {
-            cli_jsonstr(flags, NULL, "HWP5_CERT_ENCRYPTED");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_CERT_ENCRYPTED"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_CERT_EXTRA) {
-            cli_jsonstr(flags, NULL, "HWP5_CERT_EXTRA");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_CERT_EXTRA"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_CERT_DRM) {
-            cli_jsonstr(flags, NULL, "HWP5_CERT_DRM");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_CERT_DRM"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (hwp5->flags & HWP5_CCL) {
-            cli_jsonstr(flags, NULL, "HWP5_CCL");
+            metadata_ret = hwp5_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP5_CCL"),
+                "HWP5 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
     }
 
@@ -418,6 +549,14 @@ cl_error_t cli_scanhwp5_stream(cli_ctx *ctx, hwp5_header_t *hwp5, char *name, in
 {
     hwp5_debug("HWP5.x: NAME: %s\n", name ? name : "(NULL)");
 
+    if (!ctx || !hwp5 || !ctx->engine) {
+        cli_errmsg("HWP5.x: Invalid scan context or header argument\n");
+        return CL_ENULLARG;
+    }
+
+    if (!ctx->options)
+        return CL_ENULLARG;
+
     if (fd < 0) {
         cli_errmsg("HWP5.x: Invalid file descriptor argument\n");
         return CL_ENULLARG;
@@ -431,7 +570,8 @@ cl_error_t cli_scanhwp5_stream(cli_ctx *ctx, hwp5_header_t *hwp5, char *name, in
 
             if (hwp5->flags & HWP5_PASSWORD) {
                 cli_dbgmsg("HWP5.x: Password encrypted stream, scanning as-is\n");
-                return cli_magic_scan_desc(fd, filepath, ctx, name, LAYER_ATTRIBUTES_NONE);
+                return hwp5_reconcile_status(ctx,
+                                             cli_magic_scan_desc(fd, filepath, ctx, name, LAYER_ATTRIBUTES_NONE));
             }
 
             if (hwp5->flags & HWP5_COMPRESSED) {
@@ -455,7 +595,7 @@ cl_error_t cli_scanhwp5_stream(cli_ctx *ctx, hwp5_header_t *hwp5, char *name, in
                 }
                 ret = decompress_and_callback(ctx, input, 0, 0, "HWP5.x", hwp5_cb, NULL);
                 fmap_free(input);
-                return ret;
+                return hwp5_reconcile_status(ctx, ret);
             }
         }
 
@@ -475,7 +615,7 @@ cl_error_t cli_scanhwp5_stream(cli_ctx *ctx, hwp5_header_t *hwp5, char *name, in
     }
 
     /* normal streams */
-    return cli_magic_scan_desc(fd, filepath, ctx, name, LAYER_ATTRIBUTES_NONE);
+    return hwp5_reconcile_status(ctx, cli_magic_scan_desc(fd, filepath, ctx, name, LAYER_ATTRIBUTES_NONE));
 }
 
 /*** HWP3 ***/
@@ -505,6 +645,35 @@ struct hwp3_docinfo {
 
 // Document Summary - (1008 total bytes)
 #define HWP3_DOCSUMMARY_SIZE 1008
+
+static size_t hwp3_readn(fmap_t *map, void *dst, size_t at, size_t len)
+{
+    /* fmap_readn() truncates a request that crosses EOF. Use the shared
+     * full-range helper so only a fully in-range callback failure is CL_EREAD. */
+    return fmap_readn_full(map, dst, at, len);
+}
+
+static cl_error_t hwp3_read_fixed(cli_ctx *ctx, fmap_t *map, void *dst, size_t at, size_t len,
+                                  const char *reason)
+{
+    size_t nread = hwp3_readn(map, dst, at, len);
+
+    if (nread == len)
+        return CL_SUCCESS;
+
+    cli_mark_scan_incomplete(ctx, reason);
+    return nread == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+}
+
+static int hwp3_checked_add(size_t base, size_t extra, size_t *sum)
+{
+    if (sum == NULL || extra > SIZE_MAX - base)
+        return 0;
+
+    *sum = base + extra;
+    return 1;
+}
+
 struct hwp3_docsummary_entry {
     size_t offset;
     const char *name;
@@ -545,10 +714,37 @@ struct hwp3_docsummary_entry {
 #define PCSD_SIZE 0  /* offset 0 (2 bytes) - size of characters */
 #define PCSD_PROP 26 /* offset 26 (1 byte) - properties */
 
+static inline cl_error_t hwp3_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret = cli_checktimelimit(ctx);
+
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
+static inline cl_error_t hwp3_record_metadata(cli_ctx *ctx, cl_error_t ret, const char *reason)
+{
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
 static inline cl_error_t parsehwp3_docinfo(cli_ctx *ctx, size_t offset, struct hwp3_docinfo *docinfo)
 {
     const uint8_t *hwp3_ptr;
     cl_error_t iret;
+    cl_error_t metadata_ret;
+
+    if (hwp3_checktimelimit(ctx, "HWP3 document-info inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
+    if (offset > ctx->fmap->len || HWP3_DOCINFO_SIZE > ctx->fmap->len - offset) {
+        cli_mark_scan_incomplete(ctx, "HWP3 document-info could not be read completely");
+        return CL_EPARSE;
+    }
 
     // TODO: use fmap_readn?
     if (!(hwp3_ptr = fmap_need_off_once(ctx->fmap, offset, HWP3_DOCINFO_SIZE))) {
@@ -581,51 +777,91 @@ static inline cl_error_t parsehwp3_docinfo(cli_ctx *ctx, size_t offset, struct h
         header = cli_jsonobj(ctx->this_layer_metadata_json, "Hwp3Header");
         if (!header) {
             cli_errmsg("HWP3.x: No memory for Hwp3Header object\n");
+            cli_mark_scan_incomplete(ctx, "HWP3 header metadata could not be allocated");
             return CL_EMEM;
         }
 
         flags = cli_jsonarray(header, "Flags");
         if (!flags) {
             cli_errmsg("HWP5.x: No memory for Hwp5Header/Flags array\n");
+            cli_mark_scan_incomplete(ctx, "HWP3 header flags metadata could not be allocated");
             return CL_EMEM;
         }
 
         if (docinfo->di_writeprot) {
-            cli_jsonstr(flags, NULL, "HWP3_WRITEPROTECTED"); /* HWP3_DISTRIBUTABLE */
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP3_WRITEPROTECTED"),
+                "HWP3 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (docinfo->di_externapp) {
-            cli_jsonstr(flags, NULL, "HWP3_EXTERNALAPPLICATION");
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP3_EXTERNALAPPLICATION"),
+                "HWP3 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (docinfo->di_passwd) {
-            cli_jsonstr(flags, NULL, "HWP3_PASSWORD");
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP3_PASSWORD"),
+                "HWP3 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
         if (docinfo->di_compressed) {
-            cli_jsonstr(flags, NULL, "HWP3_COMPRESSED");
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonstr(flags, NULL, "HWP3_COMPRESSED"),
+                "HWP3 header flag metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
         }
 
         /* Printed File Name */
         str = convert_hstr_to_utf8((char *)(hwp3_ptr + DI_PNAME), 40, "HWP3.x", &iret);
-        if (!str)
+        if (!str) {
+            cli_mark_scan_incomplete(ctx, "HWP3 document-info name metadata could not be allocated");
             return CL_EMEM;
+        }
 
-        if (iret == CL_VIRUS)
-            cli_jsonbool(header, "PrintName_base64", 1);
+        if (iret == CL_VIRUS) {
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonbool(header, "PrintName_base64", 1),
+                "HWP3 document-info name metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
+        }
 
         hwp3_debug("HWP3.x: di_pname:   %s\n", str);
-        cli_jsonstr(header, "PrintName", str);
+        metadata_ret = hwp3_record_metadata(
+            ctx, cli_jsonstr(header, "PrintName", str),
+            "HWP3 document-info name metadata could not be recorded");
         free(str);
+        if (metadata_ret != CL_SUCCESS)
+            return metadata_ret;
 
         /* Annotation */
         str = convert_hstr_to_utf8((char *)(hwp3_ptr + DI_ANNOTE), 24, "HWP3.x", &iret);
-        if (!str)
+        if (!str) {
+            cli_mark_scan_incomplete(ctx, "HWP3 document-info annotation metadata could not be allocated");
             return CL_EMEM;
+        }
 
-        if (iret == CL_VIRUS)
-            cli_jsonbool(header, "Annotation_base64", 1);
+        if (iret == CL_VIRUS) {
+            metadata_ret = hwp3_record_metadata(
+                ctx, cli_jsonbool(header, "Annotation_base64", 1),
+                "HWP3 document-info annotation metadata could not be recorded");
+            if (metadata_ret != CL_SUCCESS)
+                return metadata_ret;
+        }
 
         hwp3_debug("HWP3.x: di_annote:  %s\n", str);
-        cli_jsonstr(header, "Annotation", str);
+        metadata_ret = hwp3_record_metadata(
+            ctx, cli_jsonstr(header, "Annotation", str),
+            "HWP3 document-info annotation metadata could not be recorded");
         free(str);
+        if (metadata_ret != CL_SUCCESS)
+            return metadata_ret;
     }
 
     return CL_SUCCESS;
@@ -643,6 +879,14 @@ static inline cl_error_t parsehwp3_docsummary(cli_ctx *ctx, size_t offset)
     if (!SCAN_COLLECT_METADATA)
         return CL_SUCCESS;
 
+    if (hwp3_checktimelimit(ctx, "HWP3 document-summary inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
+    if (offset > ctx->fmap->len || HWP3_DOCSUMMARY_SIZE > ctx->fmap->len - offset) {
+        cli_mark_scan_incomplete(ctx, "HWP3 document-summary could not be read completely");
+        return CL_EPARSE;
+    }
+
     if (!(hwp3_ptr = fmap_need_off_once(ctx->fmap, offset, HWP3_DOCSUMMARY_SIZE))) {
         cli_errmsg("HWP3.x: Failed to read fmap for hwp docsummary\n");
         cli_mark_scan_incomplete(ctx, "HWP3 document-summary could not be read completely");
@@ -652,13 +896,16 @@ static inline cl_error_t parsehwp3_docsummary(cli_ctx *ctx, size_t offset)
     summary = cli_jsonobj(ctx->this_layer_metadata_json, "Hwp3SummaryInfo");
     if (!summary) {
         cli_errmsg("HWP3.x: No memory for json object\n");
+        cli_mark_scan_incomplete(ctx, "HWP3 document-summary metadata could not be allocated");
         return CL_EMEM;
     }
 
     for (i = 0; i < NUM_DOCSUMMARY_FIELDS; i++) {
         str = convert_hstr_to_utf8((char *)(hwp3_ptr + hwp3_docsummary_fields[i].offset), 112, "HWP3.x", &iret);
-        if (!str)
+        if (!str) {
+            cli_mark_scan_incomplete(ctx, "HWP3 document-summary field could not be allocated");
             return CL_EMEM;
+        }
 
         if (iret == CL_VIRUS) {
             char *b64;
@@ -667,18 +914,27 @@ static inline cl_error_t parsehwp3_docsummary(cli_ctx *ctx, size_t offset)
             if (!b64) {
                 cli_errmsg("HWP3.x: Failed to allocate memory for b64 boolean\n");
                 free(str);
+                cli_mark_scan_incomplete(ctx, "HWP3 document-summary base64 metadata could not be allocated");
                 return CL_EMEM;
             }
             snprintf(b64, b64len, "%s_base64", hwp3_docsummary_fields[i].name);
-            cli_jsonbool(summary, b64, 1);
+            ret = hwp3_record_metadata(
+                ctx, cli_jsonbool(summary, b64, 1),
+                "HWP3 document-summary base64 metadata could not be recorded");
             free(b64);
+            if (ret != CL_SUCCESS) {
+                free(str);
+                return ret;
+            }
         }
 
         hwp3_debug("HWP3.x: %s, %s\n", hwp3_docsummary_fields[i].name, str);
         ret = cli_jsonstr(summary, hwp3_docsummary_fields[i].name, str);
         free(str);
-        if (ret != CL_SUCCESS)
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "HWP3 document-summary field could not be recorded");
             return ret;
+        }
     }
 
     return CL_SUCCESS;
@@ -705,6 +961,7 @@ static inline cl_error_t parsehwp3_docsummary(cli_ctx *ctx, size_t offset)
 static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, uint32_t level, size_t *roffset, int *last)
 {
     cl_error_t ret = CL_SUCCESS;
+    cl_error_t read_status;
 
     size_t offset = *roffset;
     size_t new_offset;
@@ -729,6 +986,9 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
     uint8_t pcsd_prop;
 #endif
 
+    if (hwp3_checktimelimit(ctx, "HWP3 paragraph inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
     hwp3_debug("HWP3.x: recursion level: %u\n", level);
     hwp3_debug("HWP3.x: Paragraph[%u, %d] starts @ offset %zu\n", level, p, offset);
 
@@ -737,21 +997,29 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
         return CL_EMAXREC;
     }
 
-    if (fmap_readn(map, &ppfs, offset + PI_PPFS, sizeof(ppfs)) != sizeof(ppfs))
-        return CL_EREAD;
+    read_status = hwp3_read_fixed(ctx, map, &ppfs, offset + PI_PPFS, sizeof(ppfs),
+                                   "HWP3 paragraph header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
 
-    if (fmap_readn(map, &nchars, offset + PI_NCHARS, sizeof(nchars)) != sizeof(nchars))
-        return CL_EREAD;
+    read_status = hwp3_read_fixed(ctx, map, &nchars, offset + PI_NCHARS, sizeof(nchars),
+                                  "HWP3 paragraph header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
 
     nchars = le16_to_host(nchars);
 
-    if (fmap_readn(map, &nlines, offset + PI_NLINES, sizeof(nlines)) != sizeof(nlines))
-        return CL_EREAD;
+    read_status = hwp3_read_fixed(ctx, map, &nlines, offset + PI_NLINES, sizeof(nlines),
+                                  "HWP3 paragraph header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
 
     nlines = le16_to_host(nlines);
 
-    if (fmap_readn(map, &ifsc, offset + PI_IFSC, sizeof(ifsc)) != sizeof(ifsc))
-        return CL_EREAD;
+    read_status = hwp3_read_fixed(ctx, map, &ifsc, offset + PI_IFSC, sizeof(ifsc),
+                                  "HWP3 paragraph header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
 
     hwp3_debug("HWP3.x: Paragraph[%u, %d]: ppfs   %u\n", level, p, ppfs);
     hwp3_debug("HWP3.x: Paragraph[%u, %d]: nchars %u\n", level, p, nchars);
@@ -833,9 +1101,14 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
 
     if (ifsc) {
         for (i = 0, c = 0; i < nchars; i++) {
+            if (hwp3_checktimelimit(ctx, "HWP3 character-style traversal reached the configured time limit") != CL_SUCCESS)
+                return CL_ETIMEOUT;
+
             /* examine byte for cs data type */
-            if (fmap_readn(map, &cfsb, offset, sizeof(cfsb)) != sizeof(cfsb))
-                return CL_EREAD;
+            read_status = hwp3_read_fixed(ctx, map, &cfsb, offset, sizeof(cfsb),
+                                           "HWP3 character-style byte could not be read completely");
+            if (read_status != CL_SUCCESS)
+                return read_status;
 
             offset += sizeof(cfsb);
 
@@ -880,8 +1153,13 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
     while ((!term) &&
            (offset < map->len)) {
 
-        if (fmap_readn(map, &content, offset, sizeof(content)) != sizeof(content))
-            return CL_EREAD;
+        if (hwp3_checktimelimit(ctx, "HWP3 paragraph-content traversal reached the configured time limit") != CL_SUCCESS)
+            return CL_ETIMEOUT;
+
+        read_status = hwp3_read_fixed(ctx, map, &content, offset, sizeof(content),
+                                      "HWP3 paragraph content could not be read completely");
+        if (read_status != CL_SUCCESS)
+            return read_status;
 
         content = le16_to_host(content);
 
@@ -912,12 +1190,15 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
                     /* id block verification (only on HWP3_VERIFY) */
                     HWP3_PSPECIAL_VERIFY(map, offset, 6, content, match);
 
-                    if (fmap_readn(map, &length, offset + 2, sizeof(length)) != sizeof(length))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &length, offset + 2, sizeof(length),
+                                                  "HWP3 special-character length could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
-                    length     = le32_to_host(length);
-                    new_offset = offset + (8 + length);
-                    if ((new_offset <= offset) || (new_offset > map->len)) {
+                    length = le32_to_host(length);
+                    if (!hwp3_checked_add(offset, 8U, &new_offset) ||
+                        !hwp3_checked_add(new_offset, (size_t)length, &new_offset) ||
+                        (new_offset <= offset) || (new_offset > map->len)) {
                         cli_errmsg("HWP3.x: Paragraph[%u, %d]: length value is too high, invalid. %u\n", level, p, length);
                         return CL_EPARSE;
                     }
@@ -945,12 +1226,15 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
                     /* id block verification (only on HWP3_VERIFY) */
                     HWP3_PSPECIAL_VERIFY(map, offset, 6, content, match);
 
-                    if (fmap_readn(map, &length, offset + 2, sizeof(length)) != sizeof(length))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &length, offset + 2, sizeof(length),
+                                                  "HWP3 special-character length could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
-                    length     = le32_to_host(length);
-                    new_offset = offset + (8 + length);
-                    if ((new_offset <= offset) || (new_offset > map->len)) {
+                    length = le32_to_host(length);
+                    if (!hwp3_checked_add(offset, 8U, &new_offset) ||
+                        !hwp3_checked_add(new_offset, (size_t)length, &new_offset) ||
+                        (new_offset <= offset) || (new_offset > map->len)) {
                         cli_errmsg("HWP3.x: Paragraph[%u, %d]: length value is too high, invalid. %u\n", level, p, length);
                         return CL_EPARSE;
                     }
@@ -979,8 +1263,10 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
                     HWP3_PSPECIAL_VERIFY(map, offset, 6, content, match);
 
                     /* length check - always 34 bytes */
-                    if (fmap_readn(map, &length, offset + 2, sizeof(length)) != sizeof(length))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &length, offset + 2, sizeof(length),
+                                                  "HWP3 special-character length could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
                     length = le32_to_host(length);
 
@@ -1083,8 +1369,10 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
 #endif
 
                     /* ncells is located at offset 80 of box information */
-                    if (fmap_readn(map, &ncells, offset + 80, sizeof(ncells)) != sizeof(ncells))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &ncells, offset + 80, sizeof(ncells),
+                                                  "HWP3 box header could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
                     ncells = le16_to_host(ncells);
                     offset += 84;
@@ -1134,14 +1422,17 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
 
                     /* Drawing Info Block is 328+n bytes with n = size of image */
                     /* n is located at offset 0 of info block */
-                    if (fmap_readn(map, &size, offset, sizeof(size)) != sizeof(size))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &size, offset, sizeof(size),
+                                                  "HWP3 drawing header could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
                     hwp3_debug("HWP3.x: Paragraph[%u, %d]: drawing is %u additional bytes\n", level, p, size);
 
-                    size       = le32_to_host(size);
-                    new_offset = offset + (348 + size);
-                    if ((new_offset <= offset) || (new_offset >= map->len)) {
+                    size = le32_to_host(size);
+                    if (!hwp3_checked_add(offset, 348U, &new_offset) ||
+                        !hwp3_checked_add(new_offset, (size_t)size, &new_offset) ||
+                        (new_offset <= offset) || (new_offset >= map->len)) {
                         cli_errmsg("HWP3.x: Paragraph[%u, %d]: image size value is too high, invalid. %u\n", level, p, size);
                         return CL_EPARSE;
                     }
@@ -1489,12 +1780,15 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
                     /* id block verification (only on HWP3_VERIFY) */
                     HWP3_PSPECIAL_VERIFY(map, offset, 6, content, match);
 
-                    if (fmap_readn(map, &length, offset + 2, sizeof(length)) != sizeof(length))
-                        return CL_EREAD;
+                    read_status = hwp3_read_fixed(ctx, map, &length, offset + 2, sizeof(length),
+                                                  "HWP3 special-character length could not be read completely");
+                    if (read_status != CL_SUCCESS)
+                        return read_status;
 
-                    length     = le32_to_host(length);
-                    new_offset = offset + (8 + length);
-                    if ((new_offset <= offset) || (new_offset > map->len)) {
+                    length = le32_to_host(length);
+                    if (!hwp3_checked_add(offset, 8U, &new_offset) ||
+                        !hwp3_checked_add(new_offset, (size_t)length, &new_offset) ||
+                        (new_offset <= offset) || (new_offset > map->len)) {
                         cli_errmsg("HWP3.x: Paragraph[%u, %d]: length value is too high, invalid. %u\n", level, p, length);
                         return CL_EPARSE;
                     }
@@ -1543,6 +1837,11 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
         }
     }
 
+    if (!term) {
+        cli_mark_scan_incomplete(ctx, "HWP3 paragraph did not contain an end marker");
+        return CL_EPARSE;
+    }
+
     hwp3_debug("HWP3.x: end recursion level: %d\n", level);
 
     (*roffset) = offset;
@@ -1552,6 +1851,7 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
 static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t *offset, int *last)
 {
     cl_error_t ret = CL_SUCCESS;
+    cl_error_t read_status;
 
     uint32_t infoid, infolen;
     fmap_t *map = (dmap ? dmap : ctx->fmap);
@@ -1562,33 +1862,44 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
 #endif
     json_object *infoblk_1, *contents = NULL, *counter, *entry = NULL;
 
+    if (hwp3_checktimelimit(ctx, "HWP3 information-block inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
     hwp3_debug("HWP3.x: Information Block @ offset %llu\n", infoloc);
 
     if (SCAN_COLLECT_METADATA) {
         infoblk_1 = cli_jsonobj(ctx->this_layer_metadata_json, "InfoBlk_1");
         if (!infoblk_1) {
             cli_errmsg("HWP5.x: No memory for information block object\n");
+            cli_mark_scan_incomplete(ctx, "HWP3 information-block metadata could not be allocated");
             return CL_EMEM;
         }
 
         contents = cli_jsonarray(infoblk_1, "Contents");
         if (!contents) {
             cli_errmsg("HWP5.x: No memory for information block contents array\n");
+            cli_mark_scan_incomplete(ctx, "HWP3 information-block contents metadata could not be allocated");
             return CL_EMEM;
         }
 
         if (!json_object_object_get_ex(infoblk_1, "Count", &counter)) { /* object not found */
-            cli_jsonint(infoblk_1, "Count", 1);
+            ret = hwp3_record_metadata(
+                ctx, cli_jsonint(infoblk_1, "Count", 1),
+                "HWP3 information-block count metadata could not be recorded");
         } else {
             int value = json_object_get_int(counter);
-            cli_jsonint(infoblk_1, "Count", value + 1);
+            ret = hwp3_record_metadata(
+                ctx, cli_jsonint(infoblk_1, "Count", value + 1),
+                "HWP3 information-block count metadata could not be recorded");
         }
+        if (ret != CL_SUCCESS)
+            return ret;
     }
 
-    if (fmap_readn(map, &infoid, *offset, sizeof(infoid)) != sizeof(infoid)) {
-        cli_errmsg("HWP3.x: Failed to read information block id @ %zu\n", *offset);
-        return CL_EREAD;
-    }
+    read_status = hwp3_read_fixed(ctx, map, &infoid, *offset, sizeof(infoid),
+                                  "HWP3 information-block header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
     *offset += sizeof(infoid);
     infoid = le32_to_host(infoid);
 
@@ -1596,10 +1907,15 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         entry = cli_jsonobj(contents, NULL);
         if (!entry) {
             cli_errmsg("HWP5.x: No memory for information block entry object\n");
+            cli_mark_scan_incomplete(ctx, "HWP3 information-block entry metadata could not be allocated");
             return CL_EMEM;
         }
 
-        cli_jsonint(entry, "ID", infoid);
+        ret = hwp3_record_metadata(
+            ctx, cli_jsonint(entry, "ID", infoid),
+            "HWP3 information-block entry metadata could not be recorded");
+        if (ret != CL_SUCCESS)
+            return ret;
     }
 
     hwp3_debug("HWP3.x: Information Block[%llu]: ID:  %u\n", infoloc, infoid);
@@ -1608,22 +1924,35 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
     if (infoid == 5) {
         hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Booking Information\n", infoloc);
 
-        if (SCAN_COLLECT_METADATA)
-            cli_jsonstr(entry, "Type", "Booking Information");
+        if (SCAN_COLLECT_METADATA) {
+            ret = hwp3_record_metadata(
+                ctx, cli_jsonstr(entry, "Type", "Booking Information"),
+                "HWP3 information-block type metadata could not be recorded");
+            if (ret != CL_SUCCESS)
+                return ret;
+        }
 
         return CL_SUCCESS;
     }
 
-    if (fmap_readn(map, &infolen, *offset, sizeof(infolen)) != sizeof(infolen)) {
-        cli_errmsg("HWP3.x: Failed to read information block len @ %zu\n", *offset);
-        return CL_EREAD;
-    }
+    read_status = hwp3_read_fixed(ctx, map, &infolen, *offset, sizeof(infolen),
+                                  "HWP3 information-block header could not be read completely");
+    if (read_status != CL_SUCCESS)
+        return read_status;
     *offset += sizeof(infolen);
     infolen = le32_to_host(infolen);
 
     if (SCAN_COLLECT_METADATA) {
-        cli_jsonint64(entry, "Offset", infoloc);
-        cli_jsonint(entry, "Length", infolen);
+        ret = hwp3_record_metadata(
+            ctx, cli_jsonint64(entry, "Offset", infoloc),
+            "HWP3 information-block offset metadata could not be recorded");
+        if (ret != CL_SUCCESS)
+            return ret;
+        ret = hwp3_record_metadata(
+            ctx, cli_jsonint(entry, "Length", infolen),
+            "HWP3 information-block length metadata could not be recorded");
+        if (ret != CL_SUCCESS)
+            return ret;
     }
 
     hwp3_debug("HWP3.x: Information Block[%llu]: LEN: %u\n", infoloc, infolen);
@@ -1633,7 +1962,8 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         size_t remaining = (*offset <= map->len) ? map->len - *offset : 0;
         cli_errmsg("HWP3.x: Information block length %u exceeds remaining map length %zu at offset %zu\n",
                    infolen, remaining, *offset);
-        return CL_EREAD;
+        cli_mark_scan_incomplete(ctx, "HWP3 information block extends beyond the input map");
+        return CL_EPARSE;
     }
 
     /* Information Blocks */
@@ -1642,8 +1972,13 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             if (infolen == 0) {
                 hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Terminating Entry\n", infoloc);
 
-                if (SCAN_COLLECT_METADATA)
-                    cli_jsonstr(entry, "Type", "Terminating Entry");
+                if (SCAN_COLLECT_METADATA) {
+                    ret = hwp3_record_metadata(
+                        ctx, cli_jsonstr(entry, "Type", "Terminating Entry"),
+                        "HWP3 information-block type metadata could not be recorded");
+                    if (ret != CL_SUCCESS)
+                        return ret;
+                }
 
                 if (last) *last = 1;
                 return CL_SUCCESS;
@@ -1654,8 +1989,13 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         case 1: /* Image Data */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Image Data\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "Image Data");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Image Data"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             if (infolen < 32) {
                 cli_errmsg("HWP3.x: Image data information block is shorter than its 32-byte header\n");
@@ -1685,8 +2025,13 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         case 2: /* OLE2 Data */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: OLE2 Data\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "OLE2 Data");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "OLE2 Data"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             if (infolen > 0)
                 ret = cli_magic_scan_nested_fmap_type(map, *offset, infolen, ctx,
@@ -1703,11 +2048,22 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             hwp3_debug("HWP3.x: Information Block[%llu]: COUNT: %d entries\n", infoloc, count);
 
             if (SCAN_COLLECT_METADATA) {
-                cli_jsonstr(entry, "Type", "Hypertext/Hyperlink Information");
-                cli_jsonint(entry, "Count", count);
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Hypertext/Hyperlink Information"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonint(entry, "Count", count),
+                    "HWP3 information-block count metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
             }
 
             for (i = 0; i < count; i++) {
+                if (hwp3_checktimelimit(ctx, "HWP3 information-block traversal reached the configured time limit") != CL_SUCCESS)
+                    return CL_ETIMEOUT;
+
 #if HWP3_DEBUG /* additional fields can be added */
                 memset(field, 0, HWP3_FIELD_LENGTH);
                 if (fmap_readn(map, field, *offset, 256) != 256) {
@@ -1717,15 +2073,24 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
                 hwp3_debug("HWP3.x: Information Block[%llu]: %d: NAME: %s\n", infoloc, i, field);
 #endif
                 /* scanning macros - TODO - check numbers */
-                ret = cli_magic_scan_nested_fmap_type(map, *offset + (617 * i) + 288, 325, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+                /* Preserve every embedded-item result.  Replacing a prior
+                 * detection or parser failure with a later clean item would
+                 * let this information block report a clean layer. */
+                ret = cli_merge_scan_status(
+                    ret, cli_magic_scan_nested_fmap_type(map, *offset + (617 * i) + 288, 325, ctx,
+                                                         CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE));
             }
             break;
         case 4: /* Presentation Information */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Presentation Information\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "Presentation Information");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Presentation Information"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             /* contains nothing of interest to scan */
             break;
@@ -1733,8 +2098,13 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             /* should never run this as it is short-circuited above */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Booking Information\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "Booking Information");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Booking Information"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             break;
         case 6: /* Background Image Data */
@@ -1746,8 +2116,16 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             }
 
             if (SCAN_COLLECT_METADATA) {
-                cli_jsonstr(entry, "Type", "Background Image Data");
-                cli_jsonint(entry, "ImageSize", infolen - 324);
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Background Image Data"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonint(entry, "ImageSize", infolen - 324),
+                    "HWP3 information-block size metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
             }
 
 #if HWP3_DEBUG /* additional fields can be added */
@@ -1766,16 +2144,26 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         case 0x100: /* Table Extension */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Table Extension\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "Table Extension");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Table Extension"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             /* contains nothing of interest to scan */
             break;
         case 0x101: /* Press Frame Information Field Name */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Press Frame Information Field Name\n", infoloc);
 
-            if (SCAN_COLLECT_METADATA)
-                cli_jsonstr(entry, "Type", "Press Frame Information Field Name");
+            if (SCAN_COLLECT_METADATA) {
+                ret = hwp3_record_metadata(
+                    ctx, cli_jsonstr(entry, "Type", "Press Frame Information Field Name"),
+                    "HWP3 information-block type metadata could not be recorded");
+                if (ret != CL_SUCCESS)
+                    return ret;
+            }
 
             /* contains nothing of interest to scan */
             break;
@@ -1795,6 +2183,7 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     cl_error_t ret = CL_SUCCESS;
     fmap_t *map, *dmap;
     size_t offset, start, new_offset;
+    size_t nread;
     int i, p = 0, last = 0;
     uint16_t nstyles;
     json_object *fonts = NULL;
@@ -1802,6 +2191,9 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     UNUSEDPARAM(temporary_reserved);
 
     UNUSEDPARAM(filepath);
+
+    if (hwp3_checktimelimit(ctx, "HWP3 content inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
 
     offset = start = cbdata ? *(size_t *)cbdata : 0;
 
@@ -1831,26 +2223,54 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     }
 
     /* Fonts - 7 entries of 2 + (n x 40) bytes where n is the first 2 bytes of the entry */
-    if (SCAN_COLLECT_METADATA)
+    if (SCAN_COLLECT_METADATA) {
         fonts = cli_jsonarray(ctx->this_layer_metadata_json, "FontCounts");
+        if (!fonts) {
+            cli_mark_scan_incomplete(ctx, "HWP3 font-count metadata could not be allocated");
+            if (dmap)
+                fmap_free(dmap);
+            return CL_EMEM;
+        }
+    }
 
     for (i = 0; i < 7; i++) {
         uint16_t nfonts;
 
-        if (fmap_readn(map, &nfonts, offset, sizeof(nfonts)) != sizeof(nfonts)) {
+        if (hwp3_checktimelimit(ctx, "HWP3 font-table traversal reached the configured time limit") != CL_SUCCESS) {
             if (dmap)
                 fmap_free(dmap);
-            return CL_EREAD;
+            return CL_ETIMEOUT;
+        }
+
+        nread = hwp3_readn(map, &nfonts, offset, sizeof(nfonts));
+        if (nread != sizeof(nfonts)) {
+            if (dmap)
+                fmap_free(dmap);
+            if (nread == (size_t)-1) {
+                cli_mark_scan_incomplete(ctx, "HWP3 font-table header could not be read completely");
+                return CL_EREAD;
+            }
+            cli_mark_scan_incomplete(ctx, "HWP3 font-table header is truncated");
+            return CL_EPARSE;
         }
         nfonts = le16_to_host(nfonts);
 
-        if (SCAN_COLLECT_METADATA)
-            cli_jsonint(fonts, NULL, nfonts);
+        if (SCAN_COLLECT_METADATA) {
+            ret = cli_jsonint(fonts, NULL, nfonts);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "HWP3 font-count metadata could not be recorded");
+                if (dmap)
+                    fmap_free(dmap);
+                return ret;
+            }
+        }
 
         hwp3_debug("HWP3.x: Font Entry %d with %u entries @ offset %zu\n", i + 1, nfonts, offset);
-        new_offset = offset + (2 + nfonts * 40);
-        if ((new_offset <= offset) || (new_offset >= map->len)) {
+        if (!hwp3_checked_add(offset, 2U, &new_offset) ||
+            !hwp3_checked_add(new_offset, (size_t)nfonts * 40U, &new_offset) ||
+            (new_offset <= offset) || (new_offset >= map->len)) {
             cli_errmsg("HWP3.x: Font Entry: number of fonts is too high, invalid. %u\n", nfonts);
+            cli_mark_scan_incomplete(ctx, "HWP3 font table extends beyond the input map");
             if (dmap)
                 fmap_free(dmap);
             return CL_EPARSE;
@@ -1859,25 +2279,40 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     }
 
     /* Styles - 2 + (n x 238) bytes where n is the first 2 bytes of the section */
-    if (fmap_readn(map, &nstyles, offset, sizeof(nstyles)) != sizeof(nstyles)) {
+    nread = hwp3_readn(map, &nstyles, offset, sizeof(nstyles));
+    if (nread != sizeof(nstyles)) {
         if (dmap)
             fmap_free(dmap);
-        return CL_EREAD;
+        if (nread == (size_t)-1) {
+            cli_mark_scan_incomplete(ctx, "HWP3 style-table header could not be read completely");
+            return CL_EREAD;
+        }
+        cli_mark_scan_incomplete(ctx, "HWP3 style-table header is truncated");
+        return CL_EPARSE;
     }
     nstyles = le16_to_host(nstyles);
 
-    if (SCAN_COLLECT_METADATA)
-        cli_jsonint(ctx->this_layer_metadata_json, "StyleCount", nstyles);
+    if (SCAN_COLLECT_METADATA) {
+        ret = cli_jsonint(ctx->this_layer_metadata_json, "StyleCount", nstyles);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "HWP3 style-count metadata could not be recorded");
+            if (dmap)
+                fmap_free(dmap);
+            return ret;
+        }
+    }
 
     hwp3_debug("HWP3.x: %u Styles @ offset %zu\n", nstyles, offset);
-    new_offset = offset + (2 + nstyles * 238);
-    if ((new_offset <= offset) || (new_offset >= map->len)) {
+    if (!hwp3_checked_add(offset, 2U, &new_offset) ||
+        !hwp3_checked_add(new_offset, (size_t)nstyles * 238U, &new_offset) ||
+        (new_offset <= offset) || (new_offset >= map->len)) {
         cli_errmsg("HWP3.x: Font Entry: number of font styles is too high, invalid. %u\n", nstyles);
+        cli_mark_scan_incomplete(ctx, "HWP3 style table extends beyond the input map");
         if (dmap)
             fmap_free(dmap);
         return CL_EPARSE;
     }
-    offset += (2 + nstyles * 238);
+    offset = new_offset;
 
     last = 0;
     /* Paragraphs - variable */
@@ -1890,8 +2325,15 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
         return ret;
     }
 
-    if (SCAN_COLLECT_METADATA)
-        cli_jsonint(ctx->this_layer_metadata_json, "ParagraphCount", p);
+    if (SCAN_COLLECT_METADATA) {
+        ret = cli_jsonint(ctx->this_layer_metadata_json, "ParagraphCount", p);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "HWP3 paragraph-count metadata could not be recorded");
+            if (dmap)
+                fmap_free(dmap);
+            return ret;
+        }
+    }
 
     last = 0;
     /* 'additional information block #1's - attachments and media */
@@ -1915,7 +2357,24 @@ cl_error_t cli_scanhwp3(cli_ctx *ctx)
 
     struct hwp3_docinfo docinfo;
     size_t offset = 0, new_offset = 0;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
+
+    if (ctx == NULL) {
+        cli_dbgmsg("HWP3: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "HWP3 input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+
+    if (hwp3_checktimelimit(ctx, "HWP3 inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
 
     /*
     // version
@@ -1943,9 +2402,10 @@ cl_error_t cli_scanhwp3(cli_ctx *ctx)
 
     if (docinfo.di_infoblksize) {
         /* OPTIONAL TODO: HANDLE OPTIONAL INFORMATION BLOCK #0's FOR PRECLASS */
-        new_offset = offset + docinfo.di_infoblksize;
-        if ((new_offset <= offset) || (new_offset >= map->len)) {
+        if (!hwp3_checked_add(offset, (size_t)docinfo.di_infoblksize, &new_offset) ||
+            (new_offset <= offset) || (new_offset >= map->len)) {
             cli_errmsg("HWP3.x: Doc info block size is too high, invalid. %u\n", docinfo.di_infoblksize);
+            cli_mark_scan_incomplete(ctx, "HWP3 document info block extends beyond the input map");
             ret = CL_EPARSE;
             goto done;
         }
@@ -1965,6 +2425,8 @@ cl_error_t cli_scanhwp3(cli_ctx *ctx)
 done:
     if (ctx && ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK && !ctx->scan_incomplete)
         cli_mark_scan_incomplete(ctx, "HWP3 inspection ended before completion");
+    if (ctx && (ret == CL_SUCCESS || ret == CL_CLEAN) && ctx->scan_incomplete)
+        ret = CL_EPARSE;
 
     return ret;
 }
@@ -2053,9 +2515,22 @@ static cl_error_t hwpml_flush_base64_output(cli_ctx *ctx, int output_fd, const u
         return (ret == CL_ETIMEOUT) ? ret : CL_EPARSE;
     }
 
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "HWPML Base64 decoded attachment reached the configured time limit");
+        return ret;
+    }
+
     ret = cli_scan_reserve_temporary(ctx, (uint64_t)output_used);
     if (ret != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "HWPML Base64 decoded attachment exceeds temporary storage limits");
+        return ret;
+    }
+
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_scan_release_temporary(ctx, (uint64_t)output_used);
+        cli_mark_scan_incomplete(ctx, "HWPML Base64 decoded attachment reached the configured time limit");
         return ret;
     }
 
@@ -2223,6 +2698,7 @@ static cl_error_t hwpml_binary_cb(int fd, const char *filepath, cli_ctx *ctx, in
          * materialized as one allocation. */
         if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &df)) != CL_SUCCESS) {
             cli_warnmsg("HWPML: Failed to create temporary file for decoded stream scanning\n");
+            cli_mark_scan_incomplete(ctx, "HWPML decoded temporary output could not be created");
             return ret;
         }
 
@@ -2276,13 +2752,11 @@ hwpml_end:
     if (df >= 0) {
         if (close(df) != 0) {
             cli_mark_scan_incomplete(ctx, "HWPML decoded temporary output could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EWRITE;
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
         }
         if (!(ctx->engine->keeptmp) && cli_unlink(tempfile)) {
             cli_mark_scan_incomplete(ctx, "HWPML decoded temporary output could not be removed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EUNLINK;
+            ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
         }
         free(tempfile);
     }
@@ -2300,7 +2774,13 @@ cl_error_t cli_scanhwpml(cli_ctx *ctx)
     if (!ctx)
         return CL_ENULLARG;
 
-    if (!ctx->fmap)
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "HWPML input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
         return CL_ENULLARG;
 
     memset(&mxctx, 0, sizeof(mxctx));

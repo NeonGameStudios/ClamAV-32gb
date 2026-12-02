@@ -27,6 +27,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <sys/stat.h>
 
 #include <assert.h>
@@ -93,6 +94,8 @@ static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *patt
 {
     struct cli_ac_list *new;
     struct cli_ac_list **newtable;
+    size_t table_size;
+    uint32_t next_count;
 
     new = (struct cli_ac_list *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_list));
     if (!new) {
@@ -102,17 +105,24 @@ static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *patt
     new->me   = pattern;
     new->node = pt;
 
-    root->ac_lists++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_listtable, root->ac_lists * sizeof(struct cli_ac_list *));
+    if (root->ac_lists == UINT32_MAX ||
+        cli_readdb_table_size((size_t)root->ac_lists + 1, sizeof(*newtable), &table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_ac_addpatt: AC list table is too large\n");
+        MPOOL_FREE(root->mempool, new);
+        return CL_EMEM;
+    }
+    next_count = root->ac_lists + 1;
+
+    newtable = MPOOL_REALLOC(root->mempool, root->ac_listtable, table_size);
     if (!newtable) {
-        root->ac_lists--;
         cli_errmsg("cli_ac_addpatt: Can't realloc ac_listtable\n");
         MPOOL_FREE(root->mempool, new);
         return CL_EMEM;
     }
 
+    root->ac_lists                         = next_count;
     root->ac_listtable                     = newtable;
-    root->ac_listtable[root->ac_lists - 1] = new;
+    root->ac_listtable[next_count - 1]     = new;
     return CL_SUCCESS;
 }
 
@@ -318,9 +328,24 @@ static bool store_trans_node(struct cli_matcher *root, struct cli_ac_node **tran
 {
     bool bRet = false;
 
+    if (root->trans_cnt == SIZE_MAX) {
+        cli_errmsg("cli_ac_addpatt: Cleanup storage of trans is too large\n");
+        goto done;
+    }
+
     if (root->trans_cnt + 1 > root->trans_capacity) {
-        size_t newCapacity        = root->trans_capacity + 1024;
-        struct cli_ac_node ***ret = MPOOL_REALLOC(root->mempool, root->trans_array, newCapacity * sizeof(struct cli_ac_node **));
+        size_t newCapacity;
+        size_t table_size;
+        struct cli_ac_node ***ret;
+
+        if (root->trans_capacity > SIZE_MAX - 1024 ||
+            cli_readdb_table_size(root->trans_capacity + 1024,
+                                  sizeof(*root->trans_array), &table_size) != CL_SUCCESS) {
+            cli_errmsg("cli_ac_addpatt: Cleanup storage of trans is too large\n");
+            goto done;
+        }
+        newCapacity = root->trans_capacity + 1024;
+        ret         = MPOOL_REALLOC(root->mempool, root->trans_array, table_size);
         if (NULL == ret) {
             cli_errmsg("cli_ac_addpatt: Can't allocate memory for cleanup storage of trans\n");
             goto done;
@@ -360,6 +385,8 @@ static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_
 {
     struct cli_ac_node *new;
     struct cli_ac_node **newtable;
+    size_t table_size;
+    uint32_t next_count;
 
     new = (struct cli_ac_node *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_node));
     if (!new) {
@@ -377,24 +404,40 @@ static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_
 
         if (!store_trans_node(root, new->trans)) {
             /* Error printed in store_trans_node */
+            MPOOL_FREE(root->mempool, new->trans);
             MPOOL_FREE(root->mempool, new);
             return NULL;
         }
     }
 
-    root->ac_nodes++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_nodetable, root->ac_nodes * sizeof(struct cli_ac_node *));
-    if (!newtable) {
-        root->ac_nodes--;
-        cli_errmsg("cli_ac_addpatt: Can't realloc ac_nodetable\n");
-        if (new->trans)
+    if (root->ac_nodes == UINT32_MAX ||
+        cli_readdb_table_size((size_t)root->ac_nodes + 1, sizeof(*newtable), &table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_ac_addpatt: AC node table is too large\n");
+        if (new->trans) {
+            if (root->trans_cnt && root->trans_array[root->trans_cnt - 1] == new->trans)
+                root->trans_cnt--;
             MPOOL_FREE(root->mempool, new->trans);
+        }
+        MPOOL_FREE(root->mempool, new);
+        return NULL;
+    }
+    next_count = root->ac_nodes + 1;
+
+    newtable = MPOOL_REALLOC(root->mempool, root->ac_nodetable, table_size);
+    if (!newtable) {
+        cli_errmsg("cli_ac_addpatt: Can't realloc ac_nodetable\n");
+        if (new->trans) {
+            if (root->trans_cnt && root->trans_array[root->trans_cnt - 1] == new->trans)
+                root->trans_cnt--;
+            MPOOL_FREE(root->mempool, new->trans);
+        }
         MPOOL_FREE(root->mempool, new);
         return NULL;
     }
 
+    root->ac_nodes                         = next_count;
     root->ac_nodetable                     = newtable;
-    root->ac_nodetable[root->ac_nodes - 1] = new;
+    root->ac_nodetable[next_count - 1]     = new;
 
     return new;
 }
@@ -418,6 +461,8 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
         }
         if (!store_trans_node(root, pt->trans)) {
             /* Error printed in store_trans_node */
+            MPOOL_FREE(root->mempool, pt->trans);
+            pt->trans = NULL;
             return CL_EMEM;
         }
     }
@@ -453,6 +498,8 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
 cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
 {
     struct cli_ac_patt **newtable;
+    size_t table_size;
+    uint32_t next_count;
     uint16_t len = MIN(root->ac_maxdepth, pattern->length[0]);
     uint16_t i;
 
@@ -469,16 +516,22 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
     }
 
     /* pattern added to master list */
-    root->ac_patterns++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_pattable, root->ac_patterns * sizeof(struct cli_ac_patt *));
+    if (root->ac_patterns == UINT32_MAX ||
+        cli_readdb_table_size((size_t)root->ac_patterns + 1, sizeof(*newtable), &table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_ac_addpatt: AC pattern table is too large\n");
+        return CL_EMEM;
+    }
+    next_count = root->ac_patterns + 1;
+
+    newtable = MPOOL_REALLOC(root->mempool, root->ac_pattable, table_size);
     if (!newtable) {
-        root->ac_patterns--;
         cli_errmsg("cli_ac_addpatt: Can't realloc ac_pattable\n");
         return CL_EMEM;
     }
 
+    root->ac_patterns                        = next_count;
     root->ac_pattable                        = newtable;
-    root->ac_pattable[root->ac_patterns - 1] = pattern;
+    root->ac_pattable[next_count - 1]        = pattern;
 
     pattern->depth = len;
 
@@ -771,17 +824,66 @@ void cli_ac_free(struct cli_matcher *root)
     free_trans_nodes(root);
 }
 
+static int cli_ac_parse_uint(const char *start, const char *end, unsigned int *value, const char **after)
+{
+    uint64_t parsed = 0;
+    const char *cursor;
+
+    if (!start || !end || !value || start == end)
+        return 0;
+
+    for (cursor = start; cursor < end; cursor++) {
+        unsigned int digit;
+
+        if (*cursor < '0' || *cursor > '9')
+            break;
+        digit = (unsigned int)(*cursor - '0');
+        if (parsed > (UINT_MAX - digit) / 10U)
+            return 0;
+        parsed = parsed * 10U + digit;
+    }
+
+    if (cursor == start)
+        return 0;
+
+    *value = (unsigned int)parsed;
+    if (after)
+        *after = cursor;
+    return 1;
+}
+
+static const char *cli_ac_skip_lsig_space(const char *cursor, const char *end)
+{
+    while (cursor < end && isspace((unsigned char)*cursor))
+        cursor++;
+
+    return cursor;
+}
+
 /*
  * In parse_only mode this function returns -1 on error or the max subsig id
  */
 int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigned int *cnt, uint64_t *ids, unsigned int parse_only)
 {
-    unsigned int i, len = end - expr, pth = 0, opoff = 0, op1off = 0, val;
-    unsigned int blkend = 0, id, modval1, modval2 = 0, lcnt = 0, rcnt = 0, tcnt, modoff = 0;
+    size_t i, len, pth = 0, opoff = 0, op1off = 0, val;
+    size_t blkend = 0, modoff = 0;
+    unsigned int id, modval1 = 0, modval2 = 0, lcnt = 0, rcnt = 0, tcnt;
     uint64_t lids = 0, rids = 0, tids;
     int ret, lval, rval;
     char op = 0, op1 = 0, mod = 0, blkmod = 0;
-    const char *lstart = expr, *lend = NULL, *rstart = NULL, *rend = end, *pt;
+    const char *lstart, *lend = NULL, *rstart = NULL, *rend, *pt;
+
+    expr = cli_ac_skip_lsig_space(expr, end);
+    while (end > expr && isspace((unsigned char)end[-1]))
+        end--;
+    if (expr == end) {
+        cli_errmsg("cli_ac_chklsig: Can't parse empty expression\n");
+        return -1;
+    }
+
+    len    = end - expr;
+    lstart = expr;
+    rend   = end;
 
     for (i = 0; i < len; i++) {
         switch (expr[i]) {
@@ -820,22 +922,30 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
             break;
 
         if (op1 && !pth) {
+            const char *modifier;
+
             blkend = i;
-            if (expr[i + 1] == '>' || expr[i + 1] == '<' || expr[i + 1] == '=') {
-                blkmod = expr[i + 1];
+            modifier = cli_ac_skip_lsig_space(&expr[i + 1], end);
+            if (modifier < end && (*modifier == '>' || *modifier == '<' || *modifier == '=')) {
+                blkmod = *modifier;
 
-                ret = sscanf(&expr[i + 2], "%u,%u", &modval1, &modval2);
-                if (ret != 2)
-                    ret = sscanf(&expr[i + 2], "%u", &modval1);
-
-                if (!ret || ret == EOF) {
-                    cli_errmsg("chklexpr: Syntax error: Missing number after '%c'\n", expr[i + 1]);
+                pt = cli_ac_skip_lsig_space(modifier + 1, end);
+                if (!cli_ac_parse_uint(pt, end, &modval1, &pt)) {
+                    cli_errmsg("chklexpr: Syntax error: Missing number after '%c'\n", *modifier);
                     return -1;
                 }
 
-                for (i += 2; i + 1 < len && (isdigit(expr[i + 1]) || expr[i + 1] == ','); i++) {
-                    continue;
+                pt = cli_ac_skip_lsig_space(pt, end);
+                if (pt < end && *pt == ',') {
+                    pt = cli_ac_skip_lsig_space(pt + 1, end);
+                    if (!cli_ac_parse_uint(pt, end, &modval2, &pt)) {
+                        cli_errmsg("chklexpr: Syntax error: Missing number after ','\n");
+                        return -1;
+                    }
                 }
+
+                pt = cli_ac_skip_lsig_space(pt, end);
+                i = (size_t)(pt - expr) - 1;
             }
 
             if (&expr[i + 1] == rend)
@@ -854,9 +964,19 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
         if (expr[0] == '(')
             return cli_ac_chklsig(++expr, --end, lsigcnt, cnt, ids, parse_only);
 
-        ret = sscanf(expr, "%u", &id);
-        if (!ret || ret == EOF) {
+        if (!cli_ac_parse_uint(expr, end, &id, &pt)) {
             cli_errmsg("cli_ac_chklsig: Can't parse %s\n", expr);
+            return -1;
+        }
+
+        pt = cli_ac_skip_lsig_space(pt, end);
+        if (pt != end && (!mod || pt != expr + modoff)) {
+            cli_errmsg("cli_ac_chklsig: Can't parse %s\n", expr);
+            return -1;
+        }
+
+        if (id >= MAX_LDB_SUBSIGS) {
+            cli_errmsg("cli_ac_chklsig: Subsignature id %u exceeds MAX_LDB_SUBSIGS\n", id);
             return -1;
         }
 
@@ -866,10 +986,21 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
             val = lsigcnt[id];
 
         if (mod) {
-            pt  = expr + modoff + 1;
-            ret = sscanf(pt, "%u", &modval1);
-            if (!ret || ret == EOF) {
+            pt = cli_ac_skip_lsig_space(expr + modoff + 1, end);
+            if (!cli_ac_parse_uint(pt, end, &modval1, &pt)) {
                 cli_errmsg("chklexpr: Syntax error: Missing number after '%c'\n", mod);
+                return -1;
+            }
+            pt = cli_ac_skip_lsig_space(pt, end);
+            if (pt < end && *pt == ',') {
+                pt = cli_ac_skip_lsig_space(pt + 1, end);
+                if (!cli_ac_parse_uint(pt, end, &modval2, &pt)) {
+                    cli_errmsg("chklexpr: Syntax error: Missing number after ','\n");
+                    return -1;
+                }
+            }
+            if (pt != end) {
+                cli_errmsg("cli_ac_chklsig: Can't parse %s\n", expr);
                 return -1;
             }
 
@@ -998,10 +1129,12 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
             }
 
             if (modval2) {
+                uint64_t distinct_ids = tids;
+
                 val = 0;
-                while (tids) {
-                    val += tids & (uint64_t)1;
-                    tids >>= 1;
+                while (distinct_ids) {
+                    val += distinct_ids & (uint64_t)1;
+                    distinct_ids >>= 1;
                 }
 
                 if (val < modval2)
@@ -1009,6 +1142,7 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
             }
 
             *cnt += tcnt;
+            *ids |= tids;
             return 1;
         }
     }
@@ -1402,6 +1536,8 @@ inline static int ac_findmatch(const unsigned char *buffer, uint32_t offset, uin
 cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen)
 {
     unsigned int i, j;
+    size_t offset_entries;
+    size_t lsig_entries;
 
     UNUSEDPARAM(tracklen);
 
@@ -1411,20 +1547,34 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
     }
     memset((void *)data, 0, sizeof(struct cli_ac_data));
 
+    /* Promote signature counts before forming allocation products. The
+     * counts come from loaded signature databases and are uint32_t, so an
+     * unchecked product here can wrap on a 32-bit build before the guarded
+     * allocator gets to reject it. */
+    offset_entries = (size_t)reloffsigs;
+    if (offset_entries > SIZE_MAX / 2)
+        return CL_EMEM;
+    offset_entries *= 2;
+
+    lsig_entries = (size_t)lsigs;
+    if (lsig_entries > SIZE_MAX / 64)
+        return CL_EMEM;
+    lsig_entries *= 64;
+
     data->reloffsigs = reloffsigs;
     if (reloffsigs) {
-        data->offset = (uint64_t *)malloc(reloffsigs * 2 * sizeof(uint64_t));
+        data->offset = (uint64_t *)cli_max_calloc((size_t)reloffsigs, 2 * sizeof(uint64_t));
         if (!data->offset) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offset\n");
             return CL_EMEM;
         }
-        for (i = 0; i < reloffsigs * 2; i += 2)
+        for (i = 0; i < offset_entries; i += 2)
             data->offset[i] = CLI_OFF_NONE64;
     }
 
     data->partsigs = partsigs;
     if (partsigs) {
-        data->offmatrix = (uint64_t ***)calloc(partsigs, sizeof(uint64_t **));
+        data->offmatrix = (uint64_t ***)cli_max_calloc(partsigs, sizeof(uint64_t **));
         if (!data->offmatrix) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offmatrix\n");
 
@@ -1437,7 +1587,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 
     data->lsigs = lsigs;
     if (lsigs) {
-        data->lsigcnt = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
+        data->lsigcnt = (uint32_t **)cli_max_malloc((size_t)lsigs * sizeof(uint32_t *));
         if (!data->lsigcnt) {
             if (partsigs)
                 free(data->offmatrix);
@@ -1448,7 +1598,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt\n");
             return CL_EMEM;
         }
-        data->lsigcnt[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
+        data->lsigcnt[0] = (uint32_t *)cli_max_calloc(lsig_entries, sizeof(uint32_t));
         if (!data->lsigcnt[0]) {
             free(data->lsigcnt);
             if (partsigs)
@@ -1462,7 +1612,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         }
         for (i = 1; i < lsigs; i++)
             data->lsigcnt[i] = data->lsigcnt[0] + 64 * i;
-        data->yr_matches = (uint8_t *)calloc(lsigs, sizeof(uint8_t));
+        data->yr_matches = (uint8_t *)cli_max_calloc(lsigs, sizeof(uint8_t));
         if (data->yr_matches == NULL) {
             free(data->lsigcnt[0]);
             free(data->lsigcnt);
@@ -1475,7 +1625,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         }
 
         /* subsig offsets */
-        data->lsig_matches = (struct cli_lsig_matches **)calloc(lsigs, sizeof(struct cli_lsig_matches *));
+        data->lsig_matches = (struct cli_lsig_matches **)cli_max_calloc((size_t)lsigs, sizeof(struct cli_lsig_matches *));
         if (!data->lsig_matches) {
             free(data->yr_matches);
             free(data->lsigcnt[0]);
@@ -1489,8 +1639,8 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsig_matches\n");
             return CL_EMEM;
         }
-        data->lsigsuboff_last  = (uint64_t **)malloc(lsigs * sizeof(uint64_t *));
-        data->lsigsuboff_first = (uint64_t **)malloc(lsigs * sizeof(uint64_t *));
+        data->lsigsuboff_last  = (uint64_t **)cli_max_malloc((size_t)lsigs * sizeof(uint64_t *));
+        data->lsigsuboff_first = (uint64_t **)cli_max_malloc((size_t)lsigs * sizeof(uint64_t *));
         if (!data->lsigsuboff_last || !data->lsigsuboff_first) {
             free(data->lsig_matches);
             free(data->lsigsuboff_last);
@@ -1507,8 +1657,8 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)\n");
             return CL_EMEM;
         }
-        data->lsigsuboff_last[0]  = (uint64_t *)calloc(lsigs * 64, sizeof(uint64_t));
-        data->lsigsuboff_first[0] = (uint64_t *)calloc(lsigs * 64, sizeof(uint64_t));
+        data->lsigsuboff_last[0]  = (uint64_t *)cli_max_calloc(lsig_entries, sizeof(uint64_t));
+        data->lsigsuboff_first[0] = (uint64_t *)cli_max_calloc(lsig_entries, sizeof(uint64_t));
         if (!data->lsigsuboff_last[0] || !data->lsigsuboff_first[0]) {
             free(data->lsig_matches);
             free(data->lsigsuboff_last[0]);
@@ -1548,6 +1698,30 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
     return CL_SUCCESS;
 }
 
+cl_error_t cli_ac_match_offset_table_size(uint32_t last, size_t *bytes, uint32_t *new_last)
+{
+    const size_t base_size     = sizeof(struct cli_subsig_matches);
+    const size_t initial_slots = sizeof(((struct cli_subsig_matches *)0)->offsets) / sizeof(uint64_t);
+    size_t extra_slots;
+
+    if (bytes == NULL || new_last == NULL)
+        return CL_ENULLARG;
+
+    if ((size_t)last > (SIZE_MAX - base_size) / (sizeof(uint64_t) * 2U))
+        return CL_ERESOURCE;
+
+    extra_slots = (size_t)last * 2U;
+    if (extra_slots > (size_t)UINT32_MAX - initial_slots + 1U)
+        return CL_ERESOURCE;
+
+    *bytes = base_size + extra_slots * sizeof(uint64_t);
+    if (*bytes > CLI_MAX_ALLOCATION)
+        return CL_ERESOURCE;
+
+    *new_last = (uint32_t)(initial_slots + extra_slots - 1U);
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *data, const struct cli_target_info *info)
 {
     cl_error_t ret;
@@ -1564,7 +1738,7 @@ cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *dat
         } else if (CL_SUCCESS != (ret = cli_caloff(NULL, info, root->type, patt->offdata, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
             cli_errmsg("cli_ac_caloff: Can't calculate relative offset in signature for %s\n", patt->virname);
             return ret;
-        } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE64) && (data->offset[patt->offset_min] + patt->length[1] > info->fsize)) {
+        } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE64) && (data->offset[patt->offset_min] + patt->length[1] > (uint64_t)info->fsize)) {
             data->offset[patt->offset_min] = CLI_OFF_NONE64;
         }
     }
@@ -1637,13 +1811,15 @@ void cli_ac_freedata(struct cli_ac_data *data)
  * @param ctx The context information. May be NULL.
  * @return cl_error_t CL_SUCCESS regardless if added, or CL_EMEM if memory allocation failed.
  */
-inline static cl_error_t ac_addtype(struct cli_matched_type **list, cli_file_t type, off_t offset, const cli_ctx *ctx)
+inline static cl_error_t ac_addtype(struct cli_matched_type **list, cli_file_t type, off_t offset, cli_ctx *ctx)
 {
     struct cli_matched_type *tnode;
 
     tnode = calloc(1, sizeof(struct cli_matched_type));
     if (NULL == tnode) {
         cli_errmsg("cli_ac_addtype: Can't allocate memory for new type node\n");
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "AC embedded-type match tracking could not be allocated");
         return CL_EMEM;
     }
 
@@ -1677,10 +1853,50 @@ void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, ui
     mdata->lsigcnt[lsig_id][subsig_id]++;
 }
 
-cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint64_t realoff, int partial)
+static cl_error_t cli_ac_lsig_context_error(cli_ctx *ctx, const char *reason)
 {
-    const struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsig_id];
-    const struct cli_lsig_tdb *tdb    = &ac_lsig->tdb;
+    if (ctx) {
+        cli_mark_scan_incomplete(ctx, reason);
+        if (ctx->fmap)
+            ctx->fmap->dont_cache_flag = 1;
+    }
+    return CL_EPARSE;
+}
+
+static cl_error_t cli_ac_validate_lsig_context(const struct cli_matcher *root,
+                                               const struct cli_ac_data *mdata,
+                                               uint32_t lsig_id, uint32_t subsig_id,
+                                               cli_ctx *ctx)
+{
+    const struct cli_ac_lsig *ac_lsig;
+
+    if (!root || !root->ac_lsigtable || lsig_id >= root->ac_lsigs ||
+        !mdata || mdata->lsigs <= lsig_id || !mdata->lsigcnt ||
+        !mdata->lsigsuboff_last || !mdata->lsigsuboff_first ||
+        !mdata->lsig_matches || !mdata->lsigcnt[lsig_id] ||
+        !mdata->lsigsuboff_last[lsig_id] || !mdata->lsigsuboff_first[lsig_id]) {
+        return cli_ac_lsig_context_error(ctx, "logical signature matcher context is malformed");
+    }
+
+    ac_lsig = root->ac_lsigtable[lsig_id];
+    if (!ac_lsig || ac_lsig->tdb.subsigs == 0 ||
+        ac_lsig->tdb.subsigs > MAX_LDB_SUBSIGS || subsig_id >= ac_lsig->tdb.subsigs) {
+        return cli_ac_lsig_context_error(ctx, "logical signature definition is malformed");
+    }
+
+    return CL_SUCCESS;
+}
+
+cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint64_t realoff, int partial, cli_ctx *ctx)
+{
+    const struct cli_ac_lsig *ac_lsig;
+    const struct cli_lsig_tdb *tdb;
+
+    if (cli_ac_validate_lsig_context(root, mdata, lsig_id, subsig_id, ctx) != CL_SUCCESS)
+        return CL_EPARSE;
+
+    ac_lsig = root->ac_lsigtable[lsig_id];
+    tdb     = &ac_lsig->tdb;
 
     if (realoff != CLI_OFF_NONE64) {
         if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE64) {
@@ -1718,31 +1934,49 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
 
             ls_matches = mdata->lsig_matches[lsig_id];
             if (ls_matches == NULL) { /* allocate cli_lsig_matches */
-                ls_matches = mdata->lsig_matches[lsig_id] = (struct cli_lsig_matches *)calloc(1, sizeof(struct cli_lsig_matches) +
-                                                                                                     (ac_lsig->tdb.subsigs - 1) * sizeof(struct cli_subsig_matches *));
+                ls_matches = mdata->lsig_matches[lsig_id] = (struct cli_lsig_matches *)cli_max_calloc(1, sizeof(struct cli_lsig_matches) +
+                                                                                                            (ac_lsig->tdb.subsigs - 1) * sizeof(struct cli_subsig_matches *));
                 if (ls_matches == NULL) {
                     cli_errmsg("lsig_sub_matched: calloc failed for cli_lsig_matches\n");
+                    if (ctx)
+                        cli_mark_scan_incomplete(ctx, "logical signature match-offset tracking could not be allocated");
                     return CL_EMEM;
                 }
                 ls_matches->subsigs = ac_lsig->tdb.subsigs;
             }
             ss_matches = ls_matches->matches[subsig_id];
             if (ss_matches == NULL) { /*  allocate cli_subsig_matches */
-                ss_matches = ls_matches->matches[subsig_id] = malloc(sizeof(struct cli_subsig_matches));
+                ss_matches = ls_matches->matches[subsig_id] = cli_max_malloc(sizeof(struct cli_subsig_matches));
                 if (ss_matches == NULL) {
                     cli_errmsg("lsig_sub_matched: malloc failed for cli_subsig_matches struct\n");
+                    if (ctx)
+                        cli_mark_scan_incomplete(ctx, "logical signature match-offset tracking could not be allocated");
                     return CL_EMEM;
                 }
                 ss_matches->next = 0;
                 ss_matches->last = sizeof(ss_matches->offsets) / sizeof(uint64_t) - 1;
             }
             if (ss_matches->next > ss_matches->last) { /* cli_matches out of space? realloc */
-                ss_matches = ls_matches->matches[subsig_id] = realloc(ss_matches, sizeof(struct cli_subsig_matches) + sizeof(uint64_t) * ss_matches->last * 2);
-                if (ss_matches == NULL) {
+                struct cli_subsig_matches *new_matches;
+                size_t match_table_size;
+                uint32_t new_last;
+
+                if (cli_ac_match_offset_table_size(ss_matches->last, &match_table_size, &new_last) != CL_SUCCESS) {
+                    cli_errmsg("lsig_sub_matched: match-offset table exceeded allocation limits\n");
+                    if (ctx)
+                        cli_mark_scan_incomplete(ctx, "logical signature match-offset tracking exceeded allocation limits");
+                    return CL_ERESOURCE;
+                }
+
+                new_matches = cli_max_realloc(ss_matches, match_table_size);
+                if (new_matches == NULL) {
                     cli_errmsg("lsig_sub_matched: realloc failed for cli_subsig_matches struct\n");
+                    if (ctx)
+                        cli_mark_scan_incomplete(ctx, "logical signature match-offset tracking could not be allocated");
                     return CL_EMEM;
                 }
-                ss_matches->last = sizeof(ss_matches->offsets) / sizeof(uint64_t) + ss_matches->last * 2 - 1;
+                ss_matches = ls_matches->matches[subsig_id] = new_matches;
+                ss_matches->last = new_last;
             }
 
             ss_matches->offsets[ss_matches->next] = realoff; /* finally, store the offset */
@@ -1770,10 +2004,17 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
          */
         id = tdb->macro_ptids[subsig_id];
 
+        if (subsig_id + 1 >= tdb->subsigs || !root->ac_pattable || id >= root->ac_patterns ||
+            !root->ac_pattable[id])
+            return cli_ac_lsig_context_error(ctx, "logical signature macro definition is malformed");
+
         macropt        = root->ac_pattable[id];
         smin           = macropt->ch_mindist[0];
         smax           = macropt->ch_maxdist[0];
         macro_group_id = macropt->sigid;
+
+        if (macro_group_id >= sizeof(mdata->macro_lastmatch) / sizeof(mdata->macro_lastmatch[0]))
+            return cli_ac_lsig_context_error(ctx, "logical signature macro group is malformed");
 
         /* start of last macro match */
         last_macro_match = mdata->macro_lastmatch[macro_group_id];
@@ -1803,16 +2044,21 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
     return CL_SUCCESS;
 }
 
-cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, unsigned lsig_id)
+cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, unsigned lsig_id, cli_ctx *ctx)
 {
-    const struct cli_lsig_tdb *tdb = &root->ac_lsigtable[lsig_id]->tdb;
+    const struct cli_lsig_tdb *tdb;
     unsigned i;
     cl_error_t rc;
+
+    if (cli_ac_validate_lsig_context(root, data, lsig_id, 0, ctx) != CL_SUCCESS)
+        return CL_EPARSE;
+
+    tdb = &root->ac_lsigtable[lsig_id]->tdb;
 
     /* Loop through all subsigs, and if they are tied to macros check that the
      * macro matched at a correct distance */
     for (i = 0; i < tdb->subsigs; i++) {
-        rc = lsig_sub_matched(root, data, lsig_id, i, CLI_OFF_NONE64, 0);
+        rc = lsig_sub_matched(root, data, lsig_id, i, CLI_OFF_NONE64, 0, ctx);
         if (rc != CL_SUCCESS)
             return rc;
     }
@@ -1846,13 +2092,17 @@ cl_error_t cli_ac_scanbuff(
     cl_error_t rc;
     cl_error_t ret;
 
-    if (!root->ac_root)
-        return CL_CLEAN;
-
-    if (!mdata && (root->ac_partsigs || root->ac_lsigs || root->ac_reloff_num)) {
-        cli_errmsg("cli_ac_scanbuff: mdata == NULL\n");
+    if (root == NULL || mdata == NULL) {
+        if (ctx != NULL) {
+            cli_mark_scan_incomplete(ctx, "AC matcher scan context is unavailable");
+            if (ctx->fmap != NULL)
+                ctx->fmap->dont_cache_flag = 1;
+        }
         return CL_ENULLARG;
     }
+
+    if (!root->ac_root)
+        return CL_CLEAN;
 
     current = root->ac_root;
 
@@ -1950,15 +2200,19 @@ cl_error_t cli_ac_scanbuff(
 
                             /* sparsely populated matrix, so allocate and initialize if NULL */
                             if (!mdata->offmatrix[pt->sigid - 1]) {
-                                mdata->offmatrix[pt->sigid - 1] = malloc(pt->parts * sizeof(uint64_t *));
+                                mdata->offmatrix[pt->sigid - 1] = cli_max_malloc(pt->parts * sizeof(uint64_t *));
                                 if (!mdata->offmatrix[pt->sigid - 1]) {
                                     cli_errmsg("cli_ac_scanbuff: Can't allocate memory for mdata->offmatrix[%u]\n", pt->sigid - 1);
+                                    if (ctx)
+                                        cli_mark_scan_incomplete(ctx, "AC partial-signature offset tracking could not be allocated");
                                     return CL_EMEM;
                                 }
 
-                                mdata->offmatrix[pt->sigid - 1][0] = malloc(pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(uint64_t));
+                                mdata->offmatrix[pt->sigid - 1][0] = cli_max_malloc(pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(uint64_t));
                                 if (!mdata->offmatrix[pt->sigid - 1][0]) {
                                     cli_errmsg("cli_ac_scanbuff: Can't allocate memory for mdata->offmatrix[%u][0]\n", pt->sigid - 1);
+                                    if (ctx)
+                                        cli_mark_scan_incomplete(ctx, "AC partial-signature offset tracking could not be allocated");
                                     free(mdata->offmatrix[pt->sigid - 1]);
                                     mdata->offmatrix[pt->sigid - 1] = NULL;
                                     return CL_EMEM;
@@ -2015,8 +2269,8 @@ cl_error_t cli_ac_scanbuff(
                             } else if (found && pt->partno == pt->parts) {
                                 if (pt->type) {
 
-                                    if (pt->type == CL_TYPE_IGNORED && (!pt->rtype || ftype == pt->rtype))
-                                        return CL_TYPE_IGNORED;
+                                    if (pt->type == CL_TYPE_IGNORED && (mode & AC_SCAN_FT) && !(mode & AC_SCAN_VIR) && (!pt->rtype || ftype == pt->rtype))
+                                        return (cl_error_t)CL_TYPE_IGNORED;
 
                                     if ((pt->type > type || pt->type >= CL_TYPE_SFX || pt->type == CL_TYPE_MSEXE) &&
                                         (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype)) {
@@ -2092,7 +2346,7 @@ cl_error_t cli_ac_scanbuff(
                                 } else { /* !pt->type */
                                     cli_dbgmsg("cli_ac_scanbuff: signature %s matched at " STDu64 "\n", pt->virname, realoff);
                                     if (pt->lsigid[0]) {
-                                        rc = lsig_sub_matched(root, mdata, pt->lsigid[1], pt->lsigid[2], offmatrix[pt->parts - 1][1], 1);
+                                        rc = lsig_sub_matched(root, mdata, pt->lsigid[1], pt->lsigid[2], offmatrix[pt->parts - 1][1], 1, ctx);
                                         if (rc != CL_SUCCESS)
                                             return rc;
                                         ptN = ptN->next_same;
@@ -2100,9 +2354,11 @@ cl_error_t cli_ac_scanbuff(
                                     }
 
                                     if (res) {
-                                        newres = (struct cli_ac_result *)malloc(sizeof(struct cli_ac_result));
+                                        newres = (struct cli_ac_result *)cli_max_malloc(sizeof(struct cli_ac_result));
                                         if (!newres) {
                                             cli_errmsg("cli_ac_scanbuff: Can't allocate memory for newres %lu\n", (unsigned long)sizeof(struct cli_ac_result));
+                                            if (ctx)
+                                                cli_mark_scan_incomplete(ctx, "AC signature result could not be allocated");
                                             return CL_EMEM;
                                         }
                                         newres->virname    = pt->virname;
@@ -2114,6 +2370,8 @@ cl_error_t cli_ac_scanbuff(
                                         ptN = ptN->next_same;
                                         continue;
                                     } else {
+                                        if (ctx)
+                                            cli_set_match_offset(ctx, offmatrix[pt->parts - 1][1]);
                                         if (ctx && SCAN_ALLMATCHES) {
                                             ret = cli_append_virus(ctx, (const char *)pt->virname);
                                             if (ret != CL_SUCCESS && ret != CL_VERIFIED && ret != CL_VIRUS) {
@@ -2140,8 +2398,8 @@ cl_error_t cli_ac_scanbuff(
 
                         } else { /* old type signature */
                             if (pt->type) {
-                                if (pt->type == CL_TYPE_IGNORED && (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype))
-                                    return CL_TYPE_IGNORED;
+                                if (pt->type == CL_TYPE_IGNORED && (mode & AC_SCAN_FT) && !(mode & AC_SCAN_VIR) && (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype))
+                                    return (cl_error_t)CL_TYPE_IGNORED;
 
                                 if ((pt->type > type || pt->type >= CL_TYPE_SFX || pt->type == CL_TYPE_MSEXE) &&
                                     (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype)) {
@@ -2205,7 +2463,7 @@ cl_error_t cli_ac_scanbuff(
                                 }
                             } else {
                                 if (pt->lsigid[0]) {
-                                    rc = lsig_sub_matched(root, mdata, pt->lsigid[1], pt->lsigid[2], realoff, 0);
+                                    rc = lsig_sub_matched(root, mdata, pt->lsigid[1], pt->lsigid[2], realoff, 0, ctx);
                                     if (rc != CL_SUCCESS)
                                         return rc;
                                     ptN = ptN->next_same;
@@ -2213,9 +2471,11 @@ cl_error_t cli_ac_scanbuff(
                                 }
 
                                 if (res) {
-                                    newres = (struct cli_ac_result *)malloc(sizeof(struct cli_ac_result));
+                                    newres = (struct cli_ac_result *)cli_max_malloc(sizeof(struct cli_ac_result));
                                     if (!newres) {
                                         cli_errmsg("cli_ac_scanbuff: Can't allocate memory for newres %lu\n", (unsigned long)sizeof(struct cli_ac_result));
+                                        if (ctx)
+                                            cli_mark_scan_incomplete(ctx, "AC signature result could not be allocated");
                                         return CL_EMEM;
                                     }
                                     newres->virname    = pt->virname;
@@ -2227,6 +2487,8 @@ cl_error_t cli_ac_scanbuff(
                                     ptN = ptN->next_same;
                                     continue;
                                 } else {
+                                    if (ctx)
+                                        cli_set_match_offset(ctx, realoff);
                                     if (ctx && SCAN_ALLMATCHES) {
                                         ret = cli_append_virus(ctx, (const char *)pt->virname);
                                         if (ret != CL_SUCCESS && ret != CL_VERIFIED && ret != CL_VIRUS) {
@@ -2752,14 +3014,24 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     struct cli_ac_special *newspecial, **newtable;
     int ret, error = CL_SUCCESS;
     char *virname_copy = NULL;
+    size_t initial_hex_length;
 
     if (!root) {
         cli_errmsg("cli_ac_addsig: root == NULL\n");
         return CL_ENULLARG;
     }
+    if (!hexsig) {
+        cli_errmsg("cli_ac_addsig: hexsig == NULL\n");
+        return CL_ENULLARG;
+    }
 
-    if (strlen(hexsig) / 2 < root->ac_mindepth) {
+    initial_hex_length = strlen(hexsig);
+    if (initial_hex_length / 2 < root->ac_mindepth) {
         cli_errmsg("cli_ac_addsig: Signature for %s is too short\n", virname);
+        return CL_EMALFDB;
+    }
+    if (initial_hex_length > (size_t)UINT16_MAX * 2U) {
+        cli_errmsg("cli_ac_addsig: Signature for %s exceeds the 16-bit pattern length limit\n", virname);
         return CL_EMALFDB;
     }
 
@@ -3034,7 +3306,24 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     /*
      * Convert the hex string pattern to a uint16_t* pattern (flags + byte) patterns.
      */
-    new->pattern = CLI_MPOOL_HEX2UI(root->mempool, hex ? hex : hexsig);
+    {
+        const char *pattern_hex = hex ? hex : hexsig;
+        size_t pattern_hex_length = strlen(pattern_hex);
+
+        /* Pattern lengths are stored in uint16_t fields throughout the AC
+         * matcher ABI. Reject a longer pattern before hex conversion can
+         * allocate a representation that would later be silently truncated. */
+        if (pattern_hex_length > (size_t)UINT16_MAX * 2U) {
+            cli_errmsg("cli_ac_addsig: Signature for %s exceeds the 16-bit pattern length limit\n", virname);
+            if (new->special)
+                mpool_ac_free_special(root->mempool, new);
+            MPOOL_FREE(root->mempool, new);
+            free(hex);
+            return CL_EMALFDB;
+        }
+
+        new->pattern = CLI_MPOOL_HEX2UI(root->mempool, pattern_hex);
+    }
     if (new->pattern == NULL) {
         if (new->special)
             mpool_ac_free_special(root->mempool, new);
@@ -3056,15 +3345,39 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
         return CL_EMALFDB;
     }
 
-    for (i = 0, j = 0; i < new->length[0]; i++) {
-        if ((new->pattern[i] & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
-            new->length[1] += new->special_table[j]->len[0];
-            new->length[2] += new->special_table[j]->len[1];
-            j++;
-        } else {
-            new->length[1]++;
-            new->length[2]++;
+    {
+        uint32_t expanded_min = 0;
+        uint32_t expanded_max = 0;
+
+        for (i = 0, j = 0; i < new->length[0]; i++) {
+            uint32_t min_length;
+            uint32_t max_length;
+
+            if ((new->pattern[i] & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
+                min_length = new->special_table[j]->len[0];
+                max_length = new->special_table[j]->len[1];
+                j++;
+            } else {
+                min_length = 1;
+                max_length = 1;
+            }
+
+            expanded_min += min_length;
+            expanded_max += max_length;
         }
+
+        if (expanded_min > UINT16_MAX || expanded_max > UINT16_MAX) {
+            cli_errmsg("cli_ac_addsig: Expanded signature for %s exceeds the 16-bit pattern length limit\n", virname);
+            if (new->special)
+                mpool_ac_free_special(root->mempool, new);
+            MPOOL_FREE(root->mempool, new->pattern);
+            MPOOL_FREE(root->mempool, new);
+            free(hex);
+            return CL_EMALFDB;
+        }
+
+        new->length[1] = (uint16_t)expanded_min;
+        new->length[2] = (uint16_t)expanded_max;
     }
 
     free(hex);
@@ -3255,17 +3568,27 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     if ((new->offdata[0] != CLI_OFF_ANY64) &&
         (new->offdata[0] != CLI_OFF_ABSOLUTE) &&
         (new->offdata[0] != CLI_OFF_MACRO)) {
+        size_t table_size;
+        uint32_t next_count;
 
-        root->ac_reloff = (struct cli_ac_patt **)MPOOL_REALLOC2(root->mempool, root->ac_reloff, (root->ac_reloff_num + 1) * sizeof(struct cli_ac_patt *));
+        if (root->ac_reloff_num == UINT32_MAX ||
+            cli_readdb_table_size((size_t)root->ac_reloff_num + 1,
+                                  sizeof(*root->ac_reloff), &table_size) != CL_SUCCESS) {
+            cli_errmsg("cli_ac_addsig: AC relative-offset table is too large\n");
+            return CL_EMEM;
+        }
+        next_count = root->ac_reloff_num + 1;
+
+        root->ac_reloff = (struct cli_ac_patt **)MPOOL_REALLOC2(root->mempool, root->ac_reloff, table_size);
         if (!root->ac_reloff) {
             cli_errmsg("cli_ac_addsig: Can't allocate memory for root->ac_reloff\n");
             return CL_EMEM;
         }
 
         root->ac_reloff[root->ac_reloff_num] = new;
-        new->offset_min                      = root->ac_reloff_num * 2;
+        new->offset_min                      = (uint64_t)root->ac_reloff_num * 2;
         new->offset_max                      = new->offset_min + 1;
-        root->ac_reloff_num++;
+        root->ac_reloff_num                  = next_count;
     }
 
     return CL_SUCCESS;

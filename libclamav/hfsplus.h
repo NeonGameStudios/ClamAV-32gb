@@ -334,6 +334,38 @@ struct hfsPlusReferenceEntry {
 } __attribute__((__packed__));
 typedef struct hfsPlusReferenceEntry hfsPlusReferenceEntry;
 
+static inline cl_error_t cli_hfsplus_resource_reference_offset(uint64_t instance_index, uint64_t *offset)
+{
+    if (offset == NULL)
+        return CL_ENULLARG;
+    if (instance_index > UINT64_MAX / sizeof(hfsPlusReferenceEntry))
+        return CL_EFORMAT;
+
+    *offset = instance_index * sizeof(hfsPlusReferenceEntry);
+    return CL_SUCCESS;
+}
+
+static inline cl_error_t cli_hfsplus_resource_block_offset(uint64_t data_offset, uint32_t block_offset,
+                                                           uint64_t *offset)
+{
+    if (offset == NULL)
+        return CL_ENULLARG;
+    if (data_offset > UINT64_MAX - (uint64_t)block_offset)
+        return CL_EFORMAT;
+
+    *offset = data_offset + (uint64_t)block_offset;
+    return CL_SUCCESS;
+}
+
+static inline cl_error_t cli_hfsplus_output_size_admission(uint64_t written, uint64_t produced,
+                                                            uint64_t declared_size)
+{
+    if (written > declared_size || produced > declared_size - written)
+        return CL_EFORMAT;
+
+    return CL_SUCCESS;
+}
+
 struct hfsPlusResourceBlockTable {
     uint32_t offset;
     uint32_t length;
@@ -357,6 +389,10 @@ typedef struct hfsPlusResourceBlockTable hfsPlusResourceBlockTable;
 /* Maximum number of catalog leaf nodes to scan for records */
 #define HFSPLUS_NODE_LIMIT 1000
 
+cl_error_t cli_hfsplus_inflate_inline(cli_ctx *ctx, const uint8_t *input,
+                                      size_t input_size, uint64_t expected_size,
+                                      int output_fd, uint64_t *written);
+cl_error_t cli_hfsplus_seek_to_cmpf_resource(cli_ctx *ctx, int fd, size_t *size);
 cl_error_t cli_scanhfsplus(cli_ctx *ctx);
 
 #endif

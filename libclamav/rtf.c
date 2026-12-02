@@ -169,6 +169,8 @@ static int push_state(struct stack* stack, struct rtf_state* state)
     if (stack->stack_cnt >= stack->stack_size) {
         /* grow stack */
         struct rtf_state* states;
+        if (stack->stack_size > CLI_MAX_ALLOCATION / sizeof(*stack->states) - 128)
+            return CL_EMEM;
         stack->stack_size += 128;
         states = cli_max_realloc(stack->states, stack->stack_size * sizeof(*stack->states));
         if (!states) {
@@ -189,7 +191,8 @@ static int push_state(struct stack* stack, struct rtf_state* state)
 
 static int pop_state(struct stack* stack, struct rtf_state* state)
 {
-    stack->elements--;
+    if (stack->elements)
+        stack->elements--;
     if (state->default_elements) {
         const size_t default_elements = state->default_elements - 1;
         const int toplevel            = state->encounteredTopLevel;
@@ -204,7 +207,7 @@ static int pop_state(struct stack* stack, struct rtf_state* state)
             stack->warned = 1;
         }
         *state = base_state; /* lets assume we give it a base state */
-        return 0;
+        return CL_EPARSE;
     }
     *state = stack->states[--stack->stack_cnt];
     return 0;
@@ -213,17 +216,23 @@ static int pop_state(struct stack* stack, struct rtf_state* state)
 static int load_actions(table_t* t)
 {
     size_t i;
+
+    if (t == NULL)
+        return CL_EFORMAT;
+
     for (i = 0; i < rtf_action_mapping_cnt; i++)
-        if (tableInsert(t, rtf_action_mapping[i].controlword, rtf_action_mapping[i].action) == -1)
-            return -1;
-    return 0;
+        if (tableInsert(t, rtf_action_mapping[i].controlword, rtf_action_mapping[i].action) == -1 ||
+            tableFind(t, rtf_action_mapping[i].controlword) != (int)rtf_action_mapping[i].action)
+            return CL_EMEM;
+    return CL_SUCCESS;
 }
 
 static int rtf_object_begin(struct rtf_state* state, cli_ctx* ctx, const char* tmpdir)
 {
-    struct rtf_object_data* data = malloc(sizeof(*data));
+    struct rtf_object_data* data = cli_max_calloc(1, sizeof(*data));
     if (!data) {
         cli_errmsg("rtf_object_begin: Unable to allocate memory for object data\n");
+        cli_mark_scan_incomplete(ctx, "RTF embedded-object state could not be allocated");
         return CL_EMEM;
     }
     data->fd                 = -1;
@@ -242,14 +251,38 @@ static int rtf_object_begin(struct rtf_state* state, cli_ctx* ctx, const char* t
     return 0;
 }
 
-static void rtf_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed, const char *reason)
+static void rtf_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed,
+                                     cl_error_t cleanup_status, const char *reason)
 {
     if (!failed)
         return;
 
     cli_mark_scan_incomplete(ctx, reason);
-    if (*status == CL_SUCCESS || *status == CL_CLEAN || *status == CL_BREAK)
-        *status = CL_EUNLINK;
+    *status = cli_merge_cleanup_status(*status, cleanup_status);
+}
+
+static cl_error_t rtf_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static int rtf_write_output(struct rtf_object_data *data, const void *buffer, size_t length)
+{
+    cl_error_t status;
+
+    status = rtf_checktimelimit(data->ctx, "RTF embedded object output reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+    if (cli_writen(data->fd, buffer, length) != length) {
+        cli_mark_scan_incomplete(data->ctx, "RTF embedded object temporary output could not be written completely");
+        return CL_EWRITE;
+    }
+    return CL_SUCCESS;
 }
 
 static cl_error_t decode_and_scan(struct rtf_object_data* data, cli_ctx* ctx)
@@ -258,7 +291,7 @@ static cl_error_t decode_and_scan(struct rtf_object_data* data, cli_ctx* ctx)
 
     cli_dbgmsg("RTF:Scanning embedded object: %s\n", data->name);
 
-    if (data->fd > 0) {
+    if (data->fd >= 0) {
         if (data->bread == 1) {
             cli_dbgmsg("Decoding ole object\n");
 
@@ -267,14 +300,14 @@ static cl_error_t decode_and_scan(struct rtf_object_data* data, cli_ctx* ctx)
             ret = cli_magic_scan_desc_type_reserved(data->fd, data->name, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
         }
 
-        rtf_note_cleanup_failure(ctx, &ret, close(data->fd) != 0,
+        rtf_note_cleanup_failure(ctx, &ret, close(data->fd) != 0, CL_EWRITE,
                                  "RTF embedded object temporary output could not be closed");
         data->fd = -1;
     }
 
     if (data->name) {
         if (!ctx->engine->keeptmp)
-            rtf_note_cleanup_failure(ctx, &ret, cli_unlink(data->name) != 0,
+            rtf_note_cleanup_failure(ctx, &ret, cli_unlink(data->name) != 0, CL_EUNLINK,
                                      "RTF embedded object temporary output could not be removed");
         free(data->name);
         data->name = NULL;
@@ -335,6 +368,8 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                 for (i = 0; i < out_cnt && data->bread < rtf_data_magic_len; i++, data->bread++)
                     if (rtf_data_magic[data->bread] != out_data[i]) {
                         cli_dbgmsg("Warning: rtf objdata magic number not matched, expected:%d, got: %d, at pos:%lu\n", rtf_data_magic[i], out_data[i], (unsigned long int)data->bread);
+                        cli_mark_scan_incomplete(data->ctx, "RTF embedded object has invalid OLE10 magic");
+                        return CL_EPARSE;
                     }
                 out_cnt -= i;
                 if (data->bread == rtf_data_magic_len) {
@@ -360,6 +395,7 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                         data->desc_name = cli_max_malloc(data->desc_len + 1);
                     if (!data->desc_name) {
                         cli_errmsg("rtf_object_process: Unable to allocate memory for data->desc_name\n");
+                        cli_mark_scan_incomplete(data->ctx, "RTF embedded-object description could not be allocated");
                         return CL_EMEM;
                     }
                     data->internal_state = WAIT_DESC;
@@ -368,42 +404,44 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                 break;
             }
             case WAIT_DESC: {
+                size_t description_remaining;
+                size_t description_bytes;
+                size_t description_copy;
+
                 cli_dbgmsg("RTF: in WAIT_DESC\n");
-                for (i = 0; i < out_cnt && data->bread < data->desc_len && data->bread < 64; i++, data->bread++)
-                    data->desc_name[data->bread] = out_data[i];
-                out_cnt -= i;
-                out_data += i;
-                if (data->bread < data->desc_len && data->bread < 64) {
+                description_remaining = data->desc_len - data->bread;
+                description_bytes     = MIN(out_cnt, description_remaining);
+                description_copy      = 0;
+                if (data->bread < 64)
+                    description_copy = MIN(description_bytes, 64 - data->bread);
+                if (description_copy != 0)
+                    memcpy(data->desc_name + data->bread, out_data, description_copy);
+                data->bread += description_bytes;
+                out_data += description_bytes;
+                out_cnt -= description_bytes;
+                if (data->bread < data->desc_len) {
                     cli_dbgmsg("RTF: waiting for more data(1)\n");
                     return 0; /* wait for more data */
                 }
-                data->desc_name[data->bread] = '\0';
-                if (data->desc_len - data->bread > out_cnt) {
-                    data->desc_len -= out_cnt;
-                    cli_dbgmsg("RTF: waiting for more data(2)\n");
-                    return 0; /* wait for more data */
-                }
-                out_cnt -= data->desc_len - data->bread;
-                if (data->bread >= data->desc_len) {
-                    out_data += data->desc_len - data->bread;
-                    data->bread = 0;
-                    cli_dbgmsg("Preparing to dump rtf embedded object, description:%s\n", data->desc_name);
-                    free(data->desc_name);
-                    data->desc_name      = NULL;
-                    data->internal_state = WAIT_ZERO;
-                }
+                data->desc_name[MIN(data->desc_len, (size_t)64)] = '\0';
+                data->bread                                      = 0;
+                cli_dbgmsg("Preparing to dump rtf embedded object, description:%s\n", data->desc_name);
+                free(data->desc_name);
+                data->desc_name      = NULL;
+                data->internal_state = WAIT_ZERO;
                 break;
             }
             case WAIT_ZERO: {
-                if (out_cnt < 8 - data->bread) {
-                    out_cnt = 0;
+                const size_t zero_remaining = 8 - data->bread;
+                if (out_cnt < zero_remaining) {
                     data->bread += out_cnt;
+                    out_cnt = 0;
                 } else {
-                    out_cnt -= 8 - data->bread;
+                    out_data += zero_remaining;
+                    out_cnt -= zero_remaining;
                     data->bread = 8;
                 }
                 if (data->bread == 8) {
-                    out_data += 8;
                     data->bread = 0;
                     cli_dbgmsg("RTF: next state: wait_data_size\n");
                     data->internal_state = WAIT_DATA_SIZE;
@@ -428,6 +466,8 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                         return CL_ERESOURCE;
                     }
                     data->temporary_reserved = (uint64_t)data->desc_len + sizeof(uint32_t);
+                    if ((ret = rtf_checktimelimit(data->ctx, "RTF embedded object temporary admission reached the configured time limit")) != CL_SUCCESS)
+                        return ret;
                     if ((ret = cli_gentempfd(data->tmpdir, &data->name, &data->fd))) {
                         cli_scan_release_temporary(data->ctx, data->temporary_reserved);
                         data->temporary_reserved = 0;
@@ -463,15 +503,15 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                         char out[4];
                         data->bread = 1; /* flag to indicate this needs to be scanned with cli_decode_ole_object*/
                         cli_writeint32(out, data->desc_len);
-                        if (cli_writen(data->fd, out, 4) != 4)
-                            return CL_EWRITE;
+                        if ((ret = rtf_write_output(data, out, 4)) != CL_SUCCESS)
+                            return ret;
                     } else {
                         data->bread = 2;
                     }
 
                     if (data->object_header_len > 0) {
-                        if (cli_writen(data->fd, data->object_header, data->object_header_len) != data->object_header_len)
-                            return CL_EWRITE;
+                        if ((ret = rtf_write_output(data, data->object_header, data->object_header_len)) != CL_SUCCESS)
+                            return ret;
                         data->desc_len -= data->object_header_len;
                         data->object_header_len = 0;
                     }
@@ -481,8 +521,8 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
                     size_t out_want = (out_cnt < data->desc_len) ? out_cnt : data->desc_len;
 
                     data->desc_len -= out_want;
-                    if (cli_writen(data->fd, out_data, out_want) != out_want)
-                        return CL_EWRITE;
+                    if ((ret = rtf_write_output(data, out_data, out_want)) != CL_SUCCESS)
+                        return ret;
                     out_data += out_want;
                     out_cnt -= out_want;
                     if (!data->desc_len) {
@@ -508,7 +548,7 @@ static int rtf_object_process(struct rtf_state* state, const unsigned char* inpu
 static int rtf_object_end(struct rtf_state* state, cli_ctx* ctx)
 {
     struct rtf_object_data* data = state->cb_data;
-    int rc                       = 0;
+    cl_error_t rc                = CL_SUCCESS;
     if (!data)
         return 0;
 
@@ -516,17 +556,18 @@ static int rtf_object_end(struct rtf_state* state, cli_ctx* ctx)
      * before the enclosing RTF group closed. The old cleanup path treated the
      * partial temporary file as complete and could normalize the parent scan
      * to clean. */
-    if (data->internal_state != WAIT_MAGIC || data->fd >= 0 || data->has_partial) {
+    if (data->internal_state != WAIT_MAGIC || data->bread != 0 || data->has_partial) {
         cli_mark_scan_incomplete(ctx, "RTF embedded object ended before its payload was complete");
+        rc = CL_EPARSE;
         if (data->fd >= 0) {
-            if (close(data->fd) != 0)
-                cli_mark_scan_incomplete(ctx, "RTF embedded object temporary output could not be closed");
+            rtf_note_cleanup_failure(ctx, &rc, close(data->fd) != 0, CL_EWRITE,
+                                     "RTF embedded object temporary output could not be closed");
             data->fd = -1;
         }
         if (data->name) {
             if (!ctx->engine->keeptmp)
-                if (cli_unlink(data->name) != 0)
-                    cli_mark_scan_incomplete(ctx, "RTF embedded object temporary output could not be removed");
+                rtf_note_cleanup_failure(ctx, &rc, cli_unlink(data->name) != 0, CL_EUNLINK,
+                                         "RTF embedded object temporary output could not be removed");
             free(data->name);
             data->name = NULL;
         }
@@ -534,8 +575,7 @@ static int rtf_object_end(struct rtf_state* state, cli_ctx* ctx)
             cli_scan_release_temporary(ctx, data->temporary_reserved);
             data->temporary_reserved = 0;
         }
-        rc = CL_EPARSE;
-    } else if (data->fd > 0) {
+    } else if (data->fd >= 0) {
         rc = decode_and_scan(data, ctx);
     }
     if (data->name)
@@ -563,36 +603,39 @@ static void rtf_action(struct rtf_state* state, long action)
     };
 }
 
-static void cleanup_stack(struct stack* stack, struct rtf_state* state, cli_ctx* ctx)
+static cl_error_t cleanup_stack(struct stack* stack, struct rtf_state* state, cli_ctx* ctx)
 {
+    cl_error_t status = CL_SUCCESS;
+
     if (!stack || !stack->states)
-        return;
+        return status;
     while (stack && stack->stack_cnt /* && state->default_elements*/) {
         pop_state(stack, state);
         if (state->cb_data && state->cb_end)
-            state->cb_end(state, ctx);
+            status = cli_merge_cleanup_status(status, state->cb_end(state, ctx));
     }
+    return status;
 }
 
 static void rtf_cleanup_tmpdir(cli_ctx *ctx, const char *tempname, cl_error_t *status)
 {
-    if (cli_rmdirs(tempname) != 0) {
-        cli_mark_scan_incomplete(ctx, "RTF temporary directory could not be removed");
-        if (*status == CL_SUCCESS || *status == CL_CLEAN || *status == CL_BREAK)
-            *status = CL_EUNLINK;
-    }
+    rtf_note_cleanup_failure(ctx, status, cli_rmdirs(tempname) != 0, CL_EUNLINK,
+                             "RTF temporary directory could not be removed");
 }
 
 #define SCAN_CLEANUP                                                                  \
-    if (state.cb_data && state.cb_end)                                                \
-        ret = state.cb_end(&state, ctx);                                              \
+    if (state.cb_data && state.cb_end) {                                              \
+        cl_error_t cleanup_ret = state.cb_end(&state, ctx);                           \
+        if (ret == CL_SUCCESS || ret == CL_CLEAN || ret == CL_BREAK)                 \
+            ret = cleanup_ret;                                                        \
+    }                                                                                 \
     if (stack.elements != 0 || state.parse_state != PARSE_MAIN) {                     \
         cli_mark_scan_incomplete(ctx, "RTF document ended before parsing completed"); \
         if (ret == CL_SUCCESS)                                                        \
             ret = CL_EPARSE;                                                          \
     }                                                                                 \
     tableDestroy(actiontable);                                                        \
-    cleanup_stack(&stack, &state, ctx);                                               \
+    ret = cli_merge_cleanup_status(ret, cleanup_stack(&stack, &state, ctx));         \
     if (!ctx->engine->keeptmp)                                                        \
         rtf_cleanup_tmpdir(ctx, tempname, &ret);                                      \
     else                                                                              \
@@ -616,6 +659,21 @@ int cli_scanrtf(cli_ctx* ctx)
 
     cli_dbgmsg("in cli_scanrtf()\n");
 
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "RTF input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
+    ret = rtf_checktimelimit(ctx, "RTF inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     memset(main_symbols, 0, 256);
     main_symbols['{']  = 1;
     main_symbols['}']  = 1;
@@ -629,35 +687,52 @@ int cli_scanrtf(cli_ctx* ctx)
 
     if (!stack.states) {
         cli_errmsg("ScanRTF: Unable to allocate memory for stack states\n");
+        cli_mark_scan_incomplete(ctx, "RTF parser stack could not be allocated");
         return CL_EMEM;
     }
 
     if (!(tempname = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "rtf-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "RTF temporary directory could not be created");
         free(stack.states);
         return CL_EMEM;
     }
 
     if (mkdir(tempname, 0700)) {
         cli_dbgmsg("ScanRTF -> Can't create temporary directory %s\n", tempname);
+        cli_mark_scan_incomplete(ctx, "RTF temporary directory could not be created");
         free(stack.states);
         free(tempname);
         return CL_ETMPDIR;
     }
 
     actiontable = tableCreate();
-    if ((ret = load_actions(actiontable))) {
+    if (!actiontable)
+        ret = CL_EMEM;
+    else
+        ret = load_actions(actiontable);
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("RTF: Unable to load rtf action table\n");
+        cli_mark_scan_incomplete(ctx, "RTF action table could not be initialized");
         free(stack.states);
-        if (!ctx->engine->keeptmp && cli_rmdirs(tempname) != 0)
-            cli_mark_scan_incomplete(ctx, "RTF temporary directory could not be removed");
+        rtf_note_cleanup_failure(ctx, &ret, !ctx->engine->keeptmp && cli_rmdirs(tempname) != 0,
+                                 CL_EUNLINK, "RTF temporary directory could not be removed");
         free(tempname);
-        tableDestroy(actiontable);
+        if (actiontable)
+            tableDestroy(actiontable);
         return ret;
     }
 
     init_rtf_state(&state);
 
-    for (offset = 0; (ptr = fmap_need_off_once_len(ctx->fmap, offset, BUFF_SIZE, &bread)) && bread; offset += bread) {
+    for (offset = 0;; offset += bread) {
+        ret = rtf_checktimelimit(ctx, "RTF traversal reached the configured time limit");
+        if (ret != CL_SUCCESS)
+            break;
+
+        ptr = fmap_need_off_once_len(ctx->fmap, offset, BUFF_SIZE, &bread);
+        if (!ptr || !bread)
+            break;
+
         ptr_end = ptr + bread;
         while (ptr < ptr_end) {
             switch (state.parse_state) {
@@ -665,18 +740,33 @@ int cli_scanrtf(cli_ctx* ctx)
                     switch (*ptr++) {
                         case '{':
                             if ((ret = push_state(&stack, &state))) {
+                                cli_mark_scan_incomplete(ctx, "RTF parser stack could not be grown");
                                 cli_dbgmsg("RTF:Push failure!\n");
                                 SCAN_CLEANUP;
                                 return ret;
                             }
                             break;
                         case '}':
-                            if (state.cb_data && state.cb_end)
+                            if (state.cb_data && state.cb_end) {
                                 if ((ret = state.cb_end(&state, ctx))) {
                                     SCAN_CLEANUP;
                                     return ret;
                                 }
+                            } else if (state.cb_begin && state.cb_end) {
+                                /* An objdata action without any decoded
+                                 * bytes is a started but incomplete embedded
+                                 * object, not ordinary RTF text. */
+                                cli_mark_scan_incomplete(ctx, "RTF embedded object ended before its payload was complete");
+                                state.cb_begin   = NULL;
+                                state.cb_process = NULL;
+                                state.cb_end     = NULL;
+                                state.cb_data    = NULL;
+                                ret               = CL_EPARSE;
+                                SCAN_CLEANUP;
+                                return ret;
+                            }
                             if ((ret = pop_state(&stack, &state))) {
+                                cli_mark_scan_incomplete(ctx, "RTF document has unmatched closing group");
                                 cli_dbgmsg("RTF:pop failure!\n");
                                 SCAN_CLEANUP;
                                 return ret;
@@ -774,10 +864,15 @@ int cli_scanrtf(cli_ctx* ctx)
                     action                                   = tableFind(actiontable, state.controlword);
                     if (action != -1) {
                         if (state.cb_data && state.cb_end) { /* premature end of previous block */
-                            state.cb_end(&state, ctx);
+                            ret = state.cb_end(&state, ctx);
                             state.cb_begin = NULL;
+                            state.cb_process = NULL;
                             state.cb_end   = NULL;
                             state.cb_data  = NULL;
+                            if (ret != CL_SUCCESS && ret != CL_CLEAN && ret != CL_BREAK) {
+                                SCAN_CLEANUP;
+                                return ret;
+                            }
                         }
                         rtf_action(&state, action);
                     }
@@ -792,7 +887,7 @@ int cli_scanrtf(cli_ctx* ctx)
      * read, but an in-range callback failure also terminates the loop. Keep
      * those cases distinct so an operational failure cannot look like clean
      * EOF after the cleanup macro runs. */
-    if (offset < ctx->fmap->len) {
+    if (ret != CL_ETIMEOUT && offset < ctx->fmap->len) {
         cli_mark_scan_incomplete(ctx, "RTF input could not be read completely");
         fmap_read_failed = 1;
     }
@@ -800,5 +895,7 @@ int cli_scanrtf(cli_ctx* ctx)
     SCAN_CLEANUP;
     if (fmap_read_failed && ret == CL_CLEAN)
         ret = CL_EREAD;
+    if ((ret == CL_CLEAN || ret == CL_SUCCESS) && ctx->scan_incomplete)
+        ret = CL_EPARSE;
     return ret;
 }

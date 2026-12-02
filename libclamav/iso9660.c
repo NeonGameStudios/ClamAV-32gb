@@ -36,6 +36,7 @@ typedef struct {
     unsigned int sectsz;
     unsigned int fileno;
     unsigned int joliet;
+    uint64_t volume_end;
     char buf[260];
     struct cli_hashset dir_blocks;
 } iso9660_t;
@@ -67,6 +68,9 @@ static const void *needblock(const iso9660_t *iso, unsigned int block, int temp,
         return NULL;
 
     available       = (uint64_t)(ctx->fmap->len - iso->base_offset);
+    if (iso->volume_end < (uint64_t)iso->base_offset)
+        return NULL;
+    available = MIN(available, iso->volume_end - (uint64_t)iso->base_offset);
     blocks_per_sect = 2048 / iso->blocksz;
     if (!blocks_per_sect || (uint64_t)block >= (available / iso->sectsz) * blocks_per_sect)
         return NULL;                                  /* Block is out of file */
@@ -98,25 +102,44 @@ static cl_error_t iso_scan_file(const iso9660_t *iso, unsigned int block, unsign
     char *tmpf;
     int fd                      = -1;
     cl_error_t ret              = CL_SUCCESS;
+    cl_error_t temp_status;
     uint64_t temporary_reserved = 0;
 
-    if (cli_gentempfd(iso->ctx->this_layer_tmpdir, &tmpf, &fd) != CL_SUCCESS) {
+    temp_status = cli_gentempfd(iso->ctx->this_layer_tmpdir, &tmpf, &fd);
+    if (temp_status != CL_SUCCESS) {
         cli_mark_scan_incomplete(iso->ctx, "ISO temporary output could not be created");
-        return CL_ETMPFILE;
+        return temp_status;
     }
 
-    if (cli_scan_reserve_temporary(iso->ctx, (uint64_t)len) != CL_SUCCESS) {
+    temp_status = cli_scan_reserve_temporary(iso->ctx, (uint64_t)len);
+    if (temp_status != CL_SUCCESS) {
         cli_mark_scan_incomplete(iso->ctx, "ISO file extent exceeds temporary storage limits");
-        ret = CL_ERESOURCE;
+        ret = temp_status;
         goto cleanup;
     }
     temporary_reserved = (uint64_t)len;
 
+    ret = cli_checktimelimit(iso->ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(iso->ctx, "ISO file extent temporary admission reached the configured time limit");
+        goto cleanup;
+    }
+
     cli_dbgmsg("iso_scan_file: dumping to %s\n", tmpf);
     while (len) {
         cl_error_t read_status;
-        const void *buf   = needblock(iso, block, 1, &read_status);
-        unsigned int todo = MIN(len, iso->blocksz);
+        const void *buf;
+        unsigned int todo;
+
+        ret = cli_checktimelimit(iso->ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(iso->ctx, "ISO file extent traversal reached the configured time limit");
+            break;
+        }
+
+        buf  = needblock(iso, block, 1, &read_status);
+        todo = MIN(len, iso->blocksz);
+
         if (!buf) {
             if (read_status == CL_EREAD) {
                 cli_dbgmsg("iso_scan_file: cannot read file data block\n");
@@ -126,6 +149,11 @@ static cl_error_t iso_scan_file(const iso9660_t *iso, unsigned int block, unsign
                 cli_dbgmsg("iso_scan_file: cannot dump block outside file, ISO may be truncated\n");
                 ret = iso_incomplete(iso->ctx, "ISO file data block was outside the available map");
             }
+            break;
+        }
+        ret = cli_checktimelimit(iso->ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(iso->ctx, "ISO file extent output reached the configured time limit");
             break;
         }
         if (cli_writen(fd, buf, todo) != todo) {
@@ -147,13 +175,11 @@ static cl_error_t iso_scan_file(const iso9660_t *iso, unsigned int block, unsign
 cleanup:
     if (close(fd) == -1) {
         cli_mark_scan_incomplete(iso->ctx, "ISO temporary output could not be closed");
-        if (CL_SUCCESS == ret || CL_VERIFIED == ret)
-            ret = CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
     if (!iso->ctx->engine->keeptmp && cli_unlink(tmpf)) {
         cli_mark_scan_incomplete(iso->ctx, "ISO temporary output could not be removed");
-        if (CL_SUCCESS == ret || CL_VERIFIED == ret)
-            ret = CL_EUNLINK;
+        ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
     }
 
     free(tmpf);
@@ -167,6 +193,7 @@ static char *iso_string(iso9660_t *iso, const void *src, unsigned int len)
     if (iso->joliet) {
         char *utf8;
         const char *uutf8;
+        size_t utf8_len;
         if (len > (sizeof(iso->buf) - 2)) {
             cli_mark_scan_incomplete(iso->ctx, "ISO directory entry name exceeded the parser buffer");
             len = sizeof(iso->buf) - 2;
@@ -175,7 +202,15 @@ static char *iso_string(iso9660_t *iso, const void *src, unsigned int len)
         iso->buf[len]     = '\0';
         iso->buf[len + 1] = '\0';
         utf8              = cli_utf16_to_utf8(iso->buf, len, E_UTF16_BE);
-        uutf8             = utf8 ? utf8 : "";
+        if (utf8 == NULL) {
+            cli_mark_scan_incomplete(iso->ctx, "ISO Joliet directory entry name could not be converted");
+            uutf8 = "";
+        } else {
+            utf8_len = strlen(utf8);
+            if (utf8_len >= sizeof(iso->buf))
+                cli_mark_scan_incomplete(iso->ctx, "ISO Joliet directory entry name exceeded the parser buffer");
+            uutf8 = utf8;
+        }
         strncpy(iso->buf, uutf8, sizeof(iso->buf));
         iso->buf[sizeof(iso->buf) - 1] = '\0';
         free(utf8);
@@ -201,8 +236,15 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
     }
 
     for (; len && ret == CL_SUCCESS; block++, len -= MIN(len, iso->blocksz)) {
-        const uint8_t *dir, *dir_orig;
+        const uint8_t *dir;
+        uint8_t dir_block[2048];
         unsigned int dirsz;
+
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "ISO directory traversal reached the configured time limit");
+            break;
+        }
 
         if (iso->dir_blocks.count > 1024) {
             cli_dbgmsg("iso_parse_dir: Breaking out due to too many dir records\n");
@@ -220,7 +262,7 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
 
         {
             cl_error_t read_status;
-            dir = dir_orig = needblock(iso, block, 0, &read_status);
+            dir = needblock(iso, block, 0, &read_status);
             if (!dir) {
                 if (read_status == CL_EREAD) {
                     cli_mark_scan_incomplete(ctx, "ISO directory block could not be read completely");
@@ -228,11 +270,25 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
                 }
                 return iso_incomplete(ctx, "ISO directory block was outside the available map");
             }
+            /* A directory entry may recurse into another directory or scan a
+             * file extent. Copy this bounded block before those nested reads so
+             * the directory fmap window never spans child work. */
+            memcpy(dir_block, dir, iso->blocksz);
+            fmap_unneed_ptr(ctx->fmap, (void *)dir, iso->blocksz);
+            dir = dir_block;
         }
 
         for (dirsz = MIN(iso->blocksz, len);;) {
-            unsigned int entrysz = *dir, fileoff, filesz;
+            unsigned int entrysz, fileoff, filesz, name_len;
             char *sep;
+
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "ISO directory-entry traversal reached the configured time limit");
+                break;
+            }
+
+            entrysz = *dir;
 
             if (!dirsz || !entrysz) /* continuing on next block, if any */
                 break;
@@ -253,17 +309,23 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
                 continue;
             }
 
-            if (filesz + 33 > dirsz) {
-                cli_dbgmsg("iso_parse_dir: Directory entry name overflow\n");
-                ret = iso_incomplete(ctx, "ISO directory entry name was truncated");
+            if ((unsigned int)filesz > entrysz - 33U) {
+                cli_dbgmsg("iso_parse_dir: Directory entry name exceeded its record\n");
+                ret = iso_incomplete(ctx, "ISO directory entry name exceeded its record");
+                break;
+            }
+            if (iso->joliet && (filesz & 1U)) {
+                cli_dbgmsg("iso_parse_dir: Joliet directory entry name has an odd length\n");
+                ret = iso_incomplete(ctx, "ISO Joliet directory entry name had an odd length");
                 break;
             }
             iso_string(iso, &dir[33], filesz);
-            sep = memchr(iso->buf, ';', filesz);
+            name_len = MIN(filesz, (unsigned int)sizeof(iso->buf) - 1U);
+            sep      = memchr(iso->buf, ';', name_len);
             if (sep)
                 *sep = '\0';
             else
-                iso->buf[filesz] = '\0';
+                iso->buf[name_len] = '\0';
             {
                 uint64_t fileoff64 = (uint64_t)cli_readint32(dir + 2) + dir[1];
                 if (fileoff64 > UINT32_MAX) {
@@ -308,7 +370,6 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
             dir += entrysz;
         }
 
-        fmap_unneed_ptr(ctx->fmap, dir_orig, iso->blocksz);
     }
 
     return ret;
@@ -317,69 +378,153 @@ static cl_error_t iso_parse_dir(iso9660_t *iso, unsigned int block, unsigned int
 cl_error_t cli_scaniso(cli_ctx *ctx, size_t offset)
 {
     const uint8_t *privol, *next;
+    const uint8_t *primary_map;
+    uint8_t primary_descriptor[2448 + 6];
+    uint8_t joliet_descriptor[2048];
     iso9660_t iso;
-    int i;
     cl_error_t status   = CL_SUCCESS;
     cl_error_t ret      = CL_SUCCESS;
     uint32_t nextJoliet = 0;
+    uint64_t root_directory_block64;
+    uint32_t volume_space_size;
+    uint32_t volume_space_size_be;
+    uint64_t volume_bytes;
+    uint64_t descriptor_count;
+    uint64_t descriptor_index;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL)
+        return iso_incomplete(ctx, "ISO input map is unavailable");
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "ISO inspection reached the configured time limit");
+        return status;
+    }
 
     if (offset < 32768) {
         /* Need 16 sectors at least 2048 bytes long */
         return iso_incomplete(ctx, "ISO volume descriptor started before the required system area");
     }
 
-    if (offset > ctx->fmap->len || 2448 + 6 > ctx->fmap->len - offset)
+    if (offset > ctx->fmap->len || sizeof(primary_descriptor) > ctx->fmap->len - offset)
         return iso_incomplete(ctx, "ISO volume descriptor was truncated");
 
-    privol = fmap_need_off(ctx->fmap, offset, 2448 + 6);
-    if (!privol) {
+    primary_map = fmap_need_off(ctx->fmap, offset, sizeof(primary_descriptor));
+    if (!primary_map) {
         cli_mark_scan_incomplete(ctx, "ISO volume descriptor could not be read completely");
         return CL_EREAD;
     }
 
-    next = (uint8_t *)cli_memstr((char *)privol + 2049, 2448 + 6 - 2049, "CD001", 5);
-    if (!next) {
+    if (primary_map[0] != 1 || memcmp(primary_map + 1, "CD001", 5)) {
+        fmap_unneed_off(ctx->fmap, offset, sizeof(primary_descriptor));
+        return iso_incomplete(ctx, "ISO primary volume descriptor was malformed");
+    }
+
+    /* ISO-9660 volume descriptors are fixed 2048-byte sectors. Searching for
+     * CD001 at an arbitrary later byte would admit a malformed descriptor
+     * sequence with a fabricated sector size, shifting every subsequent
+     * descriptor and directory coordinate. */
+    next = (uint8_t *)primary_map + 2048;
+    if (memcmp(next + 1, "CD001", 5)) {
         /* Find next volume descriptor */
-        fmap_unneed_off(ctx->fmap, offset, 2448);
+        fmap_unneed_off(ctx->fmap, offset, sizeof(primary_descriptor));
         return iso_incomplete(ctx, "ISO volume descriptor sequence was truncated");
     }
 
-    iso.sectsz = (next - privol) - 1;
+    iso.sectsz = (unsigned int)(next - primary_map);
     if (iso.sectsz * 16 > offset) {
         /* Need room for 16 system sectors */
-        fmap_unneed_off(ctx->fmap, offset, 2448);
+        fmap_unneed_off(ctx->fmap, offset, sizeof(primary_descriptor));
         return iso_incomplete(ctx, "ISO volume descriptor had an invalid sector layout");
     }
 
-    iso.blocksz = cli_readint32(privol + 128) & 0xffff;
+    iso.blocksz = cli_readint32(primary_map + 128) & 0xffff;
     if (iso.blocksz != 512 && iso.blocksz != 1024 && iso.blocksz != 2048) {
         /* Likely not a cdrom image */
-        fmap_unneed_off(ctx->fmap, offset, 2448);
+        fmap_unneed_off(ctx->fmap, offset, sizeof(primary_descriptor));
         return iso_incomplete(ctx, "ISO volume descriptor had an invalid block size");
     }
 
     iso.base_offset = offset - iso.sectsz * 16;
     iso.joliet      = 0;
 
-    for (i = 16; i < 32; i++) { /* scan for a joliet secondary volume descriptor */
-        uint64_t descriptor_offset64 = (uint64_t)iso.base_offset + (uint64_t)i * iso.sectsz;
+    /* The directory walk allocates and reads other fmap pages. Snapshot the
+     * primary descriptor before releasing its locked window so the complete
+     * descriptor sequence can be walked without retaining the initial map. */
+    memcpy(primary_descriptor, primary_map, sizeof(primary_descriptor));
+    fmap_unneed_off(ctx->fmap, offset, sizeof(primary_descriptor));
+    privol = primary_descriptor;
+
+    volume_space_size    = (uint32_t)cli_readint32(privol + 80);
+    volume_space_size_be = cbswap32((uint32_t)cli_readint32(privol + 84));
+    volume_bytes         = (uint64_t)volume_space_size * iso.blocksz;
+    if (volume_space_size == 0 || volume_space_size != volume_space_size_be ||
+        volume_bytes < (uint64_t)iso.sectsz * 16U ||
+        (uint64_t)iso.base_offset > UINT64_MAX - volume_bytes) {
+        status = iso_incomplete(ctx, "ISO volume space size was invalid");
+        goto done;
+    }
+    iso.volume_end = (uint64_t)iso.base_offset + volume_bytes;
+    if (iso.volume_end > (uint64_t)ctx->fmap->len) {
+        status = iso_incomplete(ctx, "ISO declared volume exceeds the input map");
+        goto done;
+    }
+
+    /* ISO9660 does not cap the descriptor sequence at sector 31. Walk every
+     * complete descriptor before the declared volume end, while retaining a
+     * checked bound so a malformed volume cannot wrap its coordinate. */
+    descriptor_count = volume_bytes / iso.sectsz;
+
+    bool descriptor_terminated = false;
+    for (descriptor_index = 16; descriptor_index < descriptor_count; descriptor_index++) {
+        uint64_t descriptor_offset64;
         size_t descriptor_offset;
 
-        if (descriptor_offset64 > SIZE_MAX)
-            break;
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "ISO volume descriptor traversal reached the configured time limit");
+            goto done;
+        }
+
+        if (descriptor_index > (UINT64_MAX - (uint64_t)iso.base_offset) / iso.sectsz) {
+            status = iso_incomplete(ctx, "ISO volume descriptor coordinate overflowed");
+            goto done;
+        }
+        descriptor_offset64 = (uint64_t)iso.base_offset + descriptor_index * iso.sectsz;
+
+        if (descriptor_offset64 > SIZE_MAX) {
+            status = iso_incomplete(ctx, "ISO volume descriptor coordinate exceeded the input map");
+            goto done;
+        }
         descriptor_offset = (size_t)descriptor_offset64;
         next             = fmap_need_off_once(ctx->fmap, descriptor_offset, 2048);
         if (!next) {
             if (descriptor_offset <= ctx->fmap->len && 2048 <= ctx->fmap->len - descriptor_offset) {
-                fmap_unneed_off(ctx->fmap, offset, 2448);
                 cli_mark_scan_incomplete(ctx, "ISO secondary volume descriptor could not be read completely");
                 status = CL_EREAD;
                 goto done;
             }
-            break; /* Out of disk */
+            status = iso_incomplete(ctx, "ISO volume descriptor sequence was truncated");
+            goto done;
         }
-        if (*next == 0xff || memcmp(next + 1, "CD001", 5))
-            break; /* Not a volume descriptor */
+        if (*next == 0xff) {
+            if (memcmp(next + 1, "CD001", 5)) {
+                status = iso_incomplete(ctx, "ISO volume descriptor terminator was malformed");
+                goto done;
+            }
+            descriptor_terminated = true;
+            break;
+        }
+        if (memcmp(next + 1, "CD001", 5)) {
+            status = iso_incomplete(ctx, "ISO volume descriptor sequence was truncated");
+            goto done;
+        }
         if (*next != 2)
             continue; /* Not a secondary volume descriptor */
         if (next[88] != 0x25 || next[89] != 0x2f)
@@ -399,21 +544,31 @@ cl_error_t cli_scaniso(cli_ctx *ctx, size_t offset)
             default: /* Not Joliet */
                 continue;
         }
-        break;
+        memcpy(joliet_descriptor, next, sizeof(joliet_descriptor));
+    }
+
+    if (!descriptor_terminated) {
+        status = iso_incomplete(ctx, "ISO volume descriptor sequence was truncated");
+        goto done;
     }
 
     /* TODO rr, el torito, udf ? */
 
-    /* NOTE: freeing sector now. it is still safe to access as we don't alloc anymore */
-    fmap_unneed_off(ctx->fmap, offset, 2448);
     if (!iso.joliet) {
         next = NULL;
-    }
+    } else
+        next = joliet_descriptor;
 
     nextJoliet = iso.joliet;
     iso.joliet = 0;
 
     do {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "ISO volume walk reached the configured time limit");
+            goto done;
+        }
+
         cli_dbgmsg("in cli_scaniso\n");
         if (cli_debug_flag) {
             cli_dbgmsg("cli_scaniso: Raw sector size: %u\n", iso.sectsz);
@@ -458,6 +613,12 @@ cl_error_t cli_scaniso(cli_ctx *ctx, size_t offset)
             goto done;
         }
 
+        root_directory_block64 = (uint64_t)cli_readint32(privol + 156 + 2) + privol[156 + 1];
+        if (root_directory_block64 > UINT32_MAX) {
+            status = iso_incomplete(ctx, "ISO root directory block coordinate overflowed");
+            goto done;
+        }
+
         iso.ctx = ctx;
         ret     = cli_hashset_init(&iso.dir_blocks, 1024, 80);
         if (ret != CL_SUCCESS) {
@@ -466,7 +627,7 @@ cl_error_t cli_scaniso(cli_ctx *ctx, size_t offset)
             goto done;
         }
 
-        ret = iso_parse_dir(&iso, cli_readint32(privol + 156 + 2) + privol[156 + 1], cli_readint32(privol + 156 + 10));
+        ret = iso_parse_dir(&iso, (unsigned int)root_directory_block64, cli_readint32(privol + 156 + 10));
         cli_hashset_destroy(&iso.dir_blocks);
         switch (ret) {
             case CL_CLEAN:
@@ -495,6 +656,8 @@ done:
     if (status == CL_BREAK) {
         status = iso_incomplete(ctx, "ISO directory traversal reached its block limit");
     }
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
 
     return status;
 }

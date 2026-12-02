@@ -26,6 +26,9 @@
 
 #define MESSAGE_MAX_MATERIALIZED_BYTES (64U * 1024U * 1024U)
 
+/* Check a message-owned pointer table before forming its native-size product. */
+cl_error_t cli_message_table_size(size_t count, size_t element_size, size_t *bytes);
+
 /* The contents could change, ONLY access in message.c */
 typedef struct message {
     encoding_type *encodingTypes;
@@ -52,6 +55,10 @@ typedef struct message {
     /* Bytes retained by messageAddStr() while constructing the mail text
      * list. This deep-parser representation is intentionally bounded. */
     size_t materialized_bytes;
+
+    /* First specific failure from a required disk-backed body-spool
+     * operation, if one occurred. */
+    cl_error_t materialization_status;
 
     /* Non-multipart bodies are appended to an on-disk fileblob after the
      * headers are parsed. Keeping this separate from body_first preserves the
@@ -82,8 +89,11 @@ void messageSetEncoding(message *m, const char *enctype);
 encoding_type messageGetEncoding(const message *m);
 int messageAddLine(message *m, line_t *line);
 int messageAddStr(message *m, const char *data);
+/* Add one body line from an explicit byte span and append one LF. */
+int messageAddBytes(message *m, const unsigned char *data, size_t len);
 int messageBeginBodySpool(message *m);
 int messageHasBodySpool(const message *m);
+cl_error_t messageGetMaterializationStatus(const message *m);
 int messageMoveText(message *m, text *t, message *old_message);
 text *messageGetBody(message *m);
 unsigned char *base64Flush(message *m, unsigned char *buf);

@@ -1,0 +1,58 @@
+[OUTPUT] 
+Internal ctest changing into directory: /build/r6-qualification-asan-20261009
+
+[HANDLER_OUTPUT] 
+Test project /build/r6-qualification-asan-20261009
+
+    Start 12: largefile_runtime_evidence_check
+1/4 Test #12: largefile_runtime_evidence_check ...........***Failed    0.00 sec
+mktemp: failed to create directory via template '/build/tmp/clamav-largefile-evidence.XXXXXX': Permission denied
+
+    Start 13: largefile_service_evidence_check
+2/4 Test #13: largefile_service_evidence_check ...........***Failed    0.00 sec
+mktemp: failed to create directory via template '/build/tmp/clamav-largefile-service-evidence.XXXXXX': Permission denied
+
+    Start 20: largefile_development_acceptance_capture
+3/4 Test #20: largefile_development_acceptance_capture ...***Failed    0.09 sec
+test_capture_writes_real_bound_records_and_retained_artifacts (__main__.DevelopmentAcceptanceCaptureTests.test_capture_writes_real_bound_records_and_retained_artifacts) ... ERROR
+test_cvd_certificate_directory_defaults_and_fails_early (__main__.DevelopmentAcceptanceCaptureTests.test_cvd_certificate_directory_defaults_and_fails_early) ... ok
+
+======================================================================
+ERROR: test_capture_writes_real_bound_records_and_retained_artifacts (__main__.DevelopmentAcceptanceCaptureTests.test_capture_writes_real_bound_records_and_retained_artifacts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/source/tools/largefile_development_acceptance_capture_test.py", line 85, in test_capture_writes_real_bound_records_and_retained_artifacts
+    count = capture.capture(
+            ^^^^^^^^^^^^^^^^
+  File "/source/tools/largefile_development_acceptance_capture.py", line 322, in capture
+    fail(f"clamscan is not executable: {scanner}")
+  File "/source/tools/largefile_development_acceptance_capture.py", line 40, in fail
+    raise ValueError(message)
+ValueError: clamscan is not executable: /tmp/largefile-r04-capture-3lgpj2uc/fake-clamscan
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.002s
+
+FAILED (errors=1)
+
+    Start 24: largefile_clamonacc_stream_deadline
+4/4 Test #24: largefile_clamonacc_stream_deadline ........***Failed    0.01 sec
+mktemp: failed to create directory via template '/build/tmp/clamav-clamonacc-stream.XXXXXX': Permission denied
+
+
+0% tests passed, 4 tests failed out of 4
+
+Label Time Summary:
+largefile           =   0.10 sec*proc (4 tests)
+release-controls    =   0.10 sec*proc (4 tests)
+
+Total Test time (real) =   0.11 sec
+
+The following tests FAILED:
+	 12 - largefile_runtime_evidence_check (Failed)
+	 13 - largefile_service_evidence_check (Failed)
+	 20 - largefile_development_acceptance_capture (Failed)
+	 24 - largefile_clamonacc_stream_deadline (Failed)
+[ERROR_MESSAGE] 
+Errors while running CTest
+

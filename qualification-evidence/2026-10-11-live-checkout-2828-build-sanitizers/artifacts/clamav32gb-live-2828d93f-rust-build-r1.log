@@ -1,0 +1,1125 @@
+[  0%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/cabc.c.o
+[  0%] Building C object libclamav/CMakeFiles/bytecode_runtime.dir/bytecode_nojit.c.o
+[  0%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/archive.cpp.o
+[  0%] Building clamav_rust in /workspace/builds/rust-native-asan with:  /src/build/bin/cargo build --locked --target x86_64-unknown-linux-gnu --release --target-dir /workspace/builds/rust-native-asan
+  Environment:  OPENSSL_DIR=/usr;OPENSSL_INCLUDE_DIR=/usr/include;OPENSSL_LIBS=crypto:ssl;OPENSSL_LIB_DIR=/usr/lib/x86_64-linux-gnu;CARGO_CMD=build;CARGO_TARGET_DIR=/workspace/builds/rust-native-asan;MAINTAINER_MODE=OFF;CARGO_INCLUDE_DIRECTORIES="$<TARGET_PROPERTY:ClamAV::libclamav,INCLUDE_DIRECTORIES>";RUSTFLAGS=-Zsanitizer=address;RUSTC=/src/build/bin/rustc;RUSTUP_SKIP_SELF_UPDATE=1;RUSTUP_TOOLCHAIN=nightly-2026-10-03-x86_64-unknown-linux-gnu
+warning: failed to connect to jobserver from environment variable `MAKEFLAGS="s -j4 --jobserver-auth=3,4"`: cannot open file descriptor 3 from the jobserver environment variable value: Bad file descriptor (os error 9)
+warning: virtual workspace defaulting to `resolver = "1"` despite one or more workspace members being on edition 2021 which implies `resolver = "2"`
+  |
+  = note: to keep the current resolver, specify `workspace.resolver = "1"` in the workspace root's manifest
+  = note: to use the edition 2021 resolver, specify `workspace.resolver = "2"` in the workspace root's manifest
+  = note: for more details see https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions
+warning: `package.homepage` is redundant with `package.repository`
+  --> libclamav_rust/delharc/Cargo.toml:9:12
+   |
+ 9 | homepage = "https://github.com/royaltm/rust-delharc"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 | repository = "https://github.com/royaltm/rust-delharc"
+   |              -----------------------------------------
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `delharc` (manifest) generated 1 warning
+[  0%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/cabd.c.o
+[  0%] Built target bytecode_runtime
+[  1%] Building C object libclamav/CMakeFiles/regex.dir/regex/strlcpy.c.o
+[  1%] Building C object libclamav/CMakeFiles/regex.dir/regex/regcomp.c.o
+   Compiling proc-macro2 v1.0.101
+   Compiling quote v1.0.41
+   Compiling unicode-ident v1.0.19
+   Compiling autocfg v1.5.0
+[  3%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/chmc.c.o
+[  3%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/chmd.c.o
+   Compiling libc v0.2.177
+[  5%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/arcread.cpp.o
+   Compiling cfg-if v1.0.3
+   Compiling stable_deref_trait v1.2.1
+   Compiling num-traits v0.2.19
+   Compiling memchr v2.7.6
+[  5%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/crc32.c.o
+[  5%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/hlpc.c.o
+[  5%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/hlpd.c.o
+[  6%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/kwajc.c.o
+[  6%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/kwajd.c.o
+[  6%] Building C object libclamav/CMakeFiles/regex.dir/regex/regerror.c.o
+[  6%] Building C object libclamav/CMakeFiles/regex.dir/regex/regexec.c.o
+   Compiling syn v2.0.106
+[  6%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/blake2s.cpp.o
+[  6%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/litc.c.o
+[  6%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/litd.c.o
+[  8%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/lzssd.c.o
+[  8%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/lzxc.c.o
+[  8%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/lzxd.c.o
+   Compiling serde_core v1.0.228
+[ 10%] Building C object libclamav/CMakeFiles/regex.dir/regex/regfree.c.o
+[ 10%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/cmddata.cpp.o
+   Compiling crossbeam-utils v0.8.21
+[ 10%] Built target regex
+[ 10%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zAlloc.c.o
+   Compiling either v1.15.0
+   Compiling wasm-bindgen-shared v0.2.104
+[ 10%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zBuf.c.o
+   Compiling bitflags v2.9.4
+   Compiling num-integer v0.1.46
+[ 11%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zBuf2.c.o
+[ 11%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zCrc.c.o
+   Compiling glob v0.3.3
+[ 11%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/mszipc.c.o
+[ 13%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/mszipd.c.o
+[ 13%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/consio.cpp.o
+[ 13%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zCrcOpt.c.o
+   Compiling log v0.4.28
+[ 13%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zDec.c.o
+   Compiling rustix v1.1.2
+   Compiling clang-sys v1.8.1
+[ 15%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/crc.cpp.o
+   Compiling aho-corasick v1.1.3
+[ 15%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/oabc.c.o
+[ 15%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/oabd.c.o
+[ 15%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/crypt.cpp.o
+   Compiling regex-syntax v0.8.8
+[ 15%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/qtmd.c.o
+[ 15%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zFile.c.o
+   Compiling prettyplease v0.2.37
+[ 16%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zIn.c.o
+   Compiling shlex v1.3.0
+   Compiling rustix v0.38.44
+[ 16%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/dll.cpp.o
+   Compiling serde v1.0.228
+[ 18%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/system.c.o
+[ 18%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/szddc.c.o
+   Compiling synstructure v0.13.2
+[ 18%] Building C object libclammspack/CMakeFiles/clammspack_static.dir/mspack/szddd.c.o
+[ 18%] Linking C static library libclammspack_static.a
+   Compiling crossbeam-epoch v0.9.18
+[ 18%] Built target clammspack_static
+[ 18%] Building C object libclamav/CMakeFiles/yara.dir/yara_compiler.c.o
+[ 18%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/encname.cpp.o
+[ 18%] Building C object libclamav/CMakeFiles/yara.dir/yara_exec.c.o
+   Compiling rayon-core v1.13.0
+[ 18%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/errhnd.cpp.o
+   Compiling getrandom v0.3.3
+   Compiling crossbeam-deque v0.8.6
+   Compiling thiserror v2.0.17
+[ 20%] Building C object libclamav/CMakeFiles/yara.dir/yara_hash.c.o
+   Compiling regex-automata v0.4.13
+   Compiling rustversion v1.0.22
+[ 20%] Building C object libclamav/CMakeFiles/yara.dir/yara_parser.c.o
+[ 22%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/extinfo.cpp.o
+   Compiling writeable v0.6.1
+[ 22%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/7zStream.c.o
+[ 22%] Building C object libclamav/CMakeFiles/yara.dir/yara_arena.c.o
+   Compiling zerofrom-derive v0.1.6
+[ 22%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Bcj2.c.o
+   Compiling yoke-derive v0.8.0
+   Compiling zerovec-derive v0.11.1
+[ 22%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/extract.cpp.o
+[ 22%] Building C object libclamav/CMakeFiles/yara.dir/yara_grammar.c.o
+[ 22%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Bra.c.o
+[ 23%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Bra86.c.o
+[ 23%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/BraIA64.c.o
+   Compiling displaydoc v0.2.5
+[ 23%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/CpuArch.c.o
+[ 23%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Delta.c.o
+   Compiling zerofrom v0.1.6
+[ 25%] Building C object libclamav/CMakeFiles/yara.dir/yara_lexer.c.o
+[ 25%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/filcreat.cpp.o
+   Compiling yoke v0.8.0
+   Compiling regex v1.12.2
+[ 27%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Lzma2Dec.c.o
+   Compiling equator-macro v0.4.2
+   Compiling zerovec v0.11.4
+[ 27%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/file.cpp.o
+[ 27%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/LzmaDec.c.o
+   Compiling serde_derive v1.0.228
+[ 27%] Built target yara
+[ 27%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Ppmd7.c.o
+   Compiling litemap v0.8.0
+   Compiling version_check v0.9.5
+   Compiling typenum v1.19.0
+[ 27%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Ppmd7Dec.c.o
+[ 28%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/filefn.cpp.o
+   Compiling simd-adler32 v0.3.7
+[ 30%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/Xz.c.o
+[ 30%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/XzCrc64.c.o
+[ 30%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/filestr.cpp.o
+   Compiling tinystr v0.8.1
+   Compiling anyhow v1.0.100
+   Compiling potential_utf v0.1.3
+[ 30%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/XzDec.c.o
+   Compiling icu_locale_core v2.0.0
+   Compiling generic-array v0.14.9
+   Compiling equator v0.4.2
+[ 30%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/find.cpp.o
+   Compiling zerotrie v0.2.2
+[ 30%] Building C object libclamav/CMakeFiles/lzma_sdk.dir/7z/XzIn.c.o
+   Compiling thiserror-impl v2.0.17
+[ 30%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/getbits.cpp.o
+[ 30%] Built target lzma_sdk
+[ 32%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/global.cpp.o
+[ 32%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/hash.cpp.o
+[ 32%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/headers.cpp.o
+[ 32%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/list.cpp.o
+[ 33%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/match.cpp.o
+[ 33%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/options.cpp.o
+[ 33%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/pathfn.cpp.o
+[ 33%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/qopen.cpp.o
+[ 35%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rar.cpp.o
+   Compiling jobserver v0.1.34
+[ 35%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rarvm.cpp.o
+   Compiling crc32fast v1.5.0
+[ 35%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rawread.cpp.o
+   Compiling icu_normalizer_data v2.0.0
+[ 35%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rdwrfn.cpp.o
+   Compiling lazy_static v1.5.0
+   Compiling find-msvc-tools v0.1.4
+[ 35%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/recvol.cpp.o
+   Compiling icu_properties_data v2.0.1
+   Compiling bumpalo v3.19.0
+   Compiling minimal-lexical v0.2.1
+[ 37%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/resource.cpp.o
+[ 37%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rijndael.cpp.o
+   Compiling smallvec v1.15.1
+   Compiling syn v1.0.109
+   Compiling nom v7.1.3
+   Compiling wasm-bindgen-backend v0.2.104
+   Compiling cc v1.2.41
+[ 37%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rs.cpp.o
+[ 37%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/rs16.cpp.o
+[ 38%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/scantree.cpp.o
+[ 38%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/secpassword.cpp.o
+[ 38%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/sha1.cpp.o
+[ 38%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/sha256.cpp.o
+[ 40%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/smallfn.cpp.o
+[ 40%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/strfn.cpp.o
+[ 40%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/strlist.cpp.o
+[ 40%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/system.cpp.o
+   Compiling icu_provider v2.0.0
+   Compiling aligned-vec v0.6.4
+[ 42%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/threadpool.cpp.o
+[ 42%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/timefn.cpp.o
+[ 42%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/ui.cpp.o
+[ 42%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/unicode.cpp.o
+[ 44%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/unpack.cpp.o
+   Compiling icu_collections v2.0.0
+[ 44%] Building CXX object libclamunrar/CMakeFiles/clamunrar_static.dir/volume.cpp.o
+   Compiling num-bigint v0.4.6
+   Compiling bindgen v0.65.1
+   Compiling pkg-config v0.3.32
+   Compiling arrayvec v0.7.6
+   Compiling adler2 v2.0.1
+   Compiling vcpkg v0.2.15
+   Compiling paste v1.0.15
+   Compiling zerocopy v0.8.27
+   Compiling bit-vec v0.6.3
+   Compiling bit-set v0.5.3
+   Compiling miniz_oxide v0.8.9
+   Compiling openssl-sys v0.9.117
+   Compiling v_frame v0.3.9
+   Compiling wasm-bindgen v0.2.104
+   Compiling wasm-bindgen-macro-support v0.2.104
+   Compiling num-rational v0.4.2
+[ 44%] Linking CXX static library libclamunrar_static.a
+[ 44%] Built target clamunrar_static
+[ 44%] Building CXX object libclamunrar_iface/CMakeFiles/clamunrar_iface_static.dir/unrar_iface.cpp.o
+   Compiling rayon v1.11.0
+   Compiling zerocopy-derive v0.8.27
+[ 44%] Linking CXX static library libclamunrar_iface_static.a
+[ 44%] Built target clamunrar_iface_static
+   Compiling as-slice v0.2.1
+   Compiling indexmap v1.9.3
+   Compiling built v0.8.0
+   Compiling once_cell v1.21.3
+   Compiling serde_json v1.0.145
+   Compiling utf8parse v0.2.2
+   Compiling av-scenechange v0.14.1
+   Compiling linux-raw-sys v0.4.15
+   Compiling linux-raw-sys v0.11.0
+   Compiling anstyle-parse v0.2.7
+   Compiling rav1e v0.8.1
+   Compiling aligned v0.4.3
+   Compiling icu_properties v2.0.1
+   Compiling icu_normalizer v2.0.0
+   Compiling wasm-bindgen-macro v0.2.104
+   Compiling fancy-regex v0.3.5
+   Compiling libloading v0.8.9
+   Compiling arg_enum_proc_macro v0.3.4
+   Compiling profiling-procmacros v1.0.17
+   Compiling num-derive v0.4.2
+   Compiling itertools v0.14.0
+   Compiling core2 v0.4.0
+   Compiling y4m v0.8.0
+   Compiling heck v0.5.0
+   Compiling cbindgen v0.25.0
+   Compiling anstyle-query v1.1.4
+   Compiling colorchoice v1.0.4
+   Compiling ryu v1.0.20
+   Compiling fastrand v2.3.0
+   Compiling home v0.5.11
+   Compiling itoa v1.0.15
+   Compiling quick-error v2.0.1
+   Compiling pastey v0.1.1
+   Compiling anstyle v1.0.13
+   Compiling iana-time-zone v0.1.64
+   Compiling hashbrown v0.12.3
+   Compiling is_terminal_polyfill v1.70.1
+   Compiling chrono v0.4.42
+   Compiling anstream v0.6.21
+   Compiling which v4.4.2
+   Compiling tempfile v3.23.0
+   Compiling bitstream-io v4.9.0
+   Compiling profiling v1.0.17
+   Compiling change-case v0.2.0
+   Compiling idna_adapter v1.2.1
+   Compiling half v2.7.1
+   Compiling toml v0.5.11
+   Compiling cexpr v0.6.0
+   Compiling maybe-rayon v0.1.1
+   Compiling flate2 v1.1.4
+   Compiling av1-grain v0.2.4
+   Compiling crypto-common v0.1.6
+   Compiling block-buffer v0.10.4
+   Compiling fax_derive v0.2.0
+   Compiling simd_helpers v0.1.0
+   Compiling tinyvec_macros v0.1.1
+   Compiling rustc-hash v1.1.0
+   Compiling bitflags v1.3.2
+   Compiling thiserror v1.0.69
+   Compiling weezl v0.1.10
+   Compiling clap_lex v0.7.6
+   Compiling imgref v1.12.0
+   Compiling zune-core v0.4.12
+   Compiling string-cases v0.2.0
+   Compiling utf8_iter v1.0.4
+   Compiling heck v0.4.1
+   Compiling percent-encoding v2.3.2
+   Compiling strsim v0.11.1
+   Compiling foreign-types-shared v0.1.1
+   Compiling openssl v0.10.81
+   Compiling new_debug_unreachable v1.0.6
+   Compiling strength_reduce v0.2.4
+   Compiling noop_proc_macro v0.3.0
+   Compiling peeking_take_while v0.1.2
+   Compiling either_n v0.2.0
+   Compiling lazycell v1.3.0
+   Compiling enum-variants-strings-derive v0.3.0
+   Compiling transpose v0.2.3
+   Compiling foreign-types v0.3.2
+   Compiling clap_builder v4.5.49
+   Compiling form_urlencoded v1.2.2
+   Compiling idna v1.1.0
+   Compiling zune-jpeg v0.4.21
+   Compiling loop9 v0.1.5
+   Compiling tinyvec v1.10.0
+   Compiling fax v0.2.6
+   Compiling digest v0.10.7
+   Compiling clam-sigutil v1.2.4 (https://github.com/Cisco-Talos/clamav-signature-util?tag=1.2.4#7cfeb7f6)
+   Compiling clap_derive v4.5.49
+   Compiling avif-serialize v0.8.6
+   Compiling zune-inflate v0.2.54
+   Compiling fdeflate v0.3.7
+   Compiling openssl-macros v0.1.1
+   Compiling thiserror-impl v1.0.69
+   Compiling enumflags2_derive v0.7.12
+   Compiling primal-check v0.3.4
+   Compiling num-complex v0.4.6
+   Compiling pxfm v0.1.25
+   Compiling bit_field v0.10.3
+   Compiling color_quant v1.1.0
+   Compiling cpufeatures v0.2.17
+   Compiling lebe v0.5.3
+   Compiling zune-core v0.5.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling bytemuck v1.24.0
+   Compiling rgb v0.8.52
+   Compiling byteorder-lite v0.1.0
+   Compiling ravif v0.12.0
+   Compiling image-webp v0.2.4
+   Compiling qoi v0.4.1
+   Compiling moxcms v0.7.7
+   Compiling flexi_logger v0.30.2
+   Compiling zune-jpeg v0.5.8
+   Compiling exr v1.74.0
+   Compiling gif v0.14.1
+   Compiling rustfft v6.4.1
+   Compiling enumflags2 v0.7.12
+   Compiling png v0.18.0
+   Compiling clap v4.5.49
+   Compiling url v2.5.7
+   Compiling tiff v0.10.3
+   Compiling enum-primitive-derive v0.2.2
+   Compiling clamav_rust v0.0.1 (/workspace/source/libclamav_rust)
+   Compiling enum-variants-strings v0.3.0
+   Compiling xattr v1.6.1
+   Compiling strum_macros v0.27.2
+   Compiling filetime v0.2.26
+   Compiling itertools v0.10.5
+   Compiling encoding_rs v0.8.35
+   Compiling equivalent v1.0.2
+   Compiling downcast-rs v2.0.2
+   Compiling hashbrown v0.16.0
+   Compiling widestring v1.2.1
+   Compiling hex v0.4.3
+   Compiling bytes v1.11.1
+   Compiling uuid v1.18.1
+   Compiling hex-literal v1.0.0
+   Compiling strum v0.27.2
+   Compiling humantime v2.3.0
+   Compiling onenote_parser v0.3.1 (/workspace/source/libclamav_rust/onenote_parser)
+warning: unused import: `crate::fsshttpb::data::exguid::ExGuid`
+ --> libclamav_rust/onenote_parser/src/onestore/mod.rs:3:5
+  |
+3 | use crate::fsshttpb::data::exguid::ExGuid;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `guid` and `serial` are never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data/serial_number.rs:12:9
+   |
+11 | pub struct SerialNumber {
+   |            ------------ fields in this struct
+12 |     pub guid: Guid,
+   |         ^^^^
+13 |     pub serial: u64,
+   |         ^^^^^^
+   |
+   = note: `SerialNumber` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `compound` and `length` are never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data/stream_object.rs:14:9
+   |
+13 | pub struct ObjectHeader {
+   |            ------------ fields in this struct
+14 |     pub compound: bool,
+   |         ^^^^^^^^
+15 |     pub object_type: ObjectType,
+16 |     pub length: u64,
+   |         ^^^^^^
+   |
+   = note: `ObjectHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `id`, `size`, `chunk_reference`, and `data` are never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:30:16
+   |
+29 | pub(crate) struct DataElementFragment {
+   |                   ------------------- fields in this struct
+30 |     pub(crate) id: ExGuid,
+   |                ^^
+31 |     pub(crate) size: u64,
+   |                ^^^^
+32 |     pub(crate) chunk_reference: DataElementFragmentChunkReference,
+   |                ^^^^^^^^^^^^^^^
+33 |     pub(crate) data: ReaderBlob,
+   |                ^^^^
+   |
+   = note: `DataElementFragment` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `offset` and `length` are never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:38:16
+   |
+37 | pub(crate) struct DataElementFragmentChunkReference {
+   |                   --------------------------------- fields in this struct
+38 |     pub(crate) offset: u64,
+   |                ^^^^^^
+39 |     pub(crate) length: u64,
+   |                ^^^^^^
+   |
+   = note: `DataElementFragmentChunkReference` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `metadata` is never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:22:16
+   |
+20 | pub(crate) struct ObjectGroup {
+   |                   ----------- field in this struct
+21 |     pub(crate) declarations: Vec<ObjectGroupDeclaration>,
+22 |     pub(crate) metadata: Vec<ObjectGroupMetadata>,
+   |                ^^^^^^^^
+   |
+   = note: `ObjectGroup` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `blob_id` is never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:42:9
+   |
+40 |     Blob {
+   |     ---- field in this variant
+41 |         object_id: ExGuid,
+42 |         blob_id: ExGuid,
+   |         ^^^^^^^
+   |
+   = note: `ObjectGroupDeclaration` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `change_frequency` is never read
+   --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:167:16
+    |
+166 | pub(crate) struct ObjectGroupMetadata {
+    |                   ------------------- field in this struct
+167 |     pub(crate) change_frequency: ObjectChangeFrequency,
+    |                ^^^^^^^^^^^^^^^^
+    |
+    = note: `ObjectGroupMetadata` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `serial` is never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:57:16
+   |
+55 | pub(crate) struct StorageIndexManifestMapping {
+   |                   --------------------------- field in this struct
+56 |     pub(crate) mapping_id: ExGuid,
+57 |     pub(crate) serial: SerialNumber,
+   |                ^^^^^^
+   |
+   = note: `StorageIndexManifestMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `serial` is never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:65:16
+   |
+62 | pub(crate) struct StorageIndexCellMapping {
+   |                   ----------------------- field in this struct
+...
+65 |     pub(crate) serial: SerialNumber,
+   |                ^^^^^^
+   |
+   = note: `StorageIndexCellMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `serial` is never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:72:16
+   |
+70 | pub(crate) struct StorageIndexRevisionMapping {
+   |                   --------------------------- field in this struct
+71 |     pub(crate) revision_mapping: ExGuid,
+72 |     pub(crate) serial: SerialNumber,
+   |                ^^^^^^
+   |
+   = note: `StorageIndexRevisionMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `file_type`, `file`, `legacy_file_version`, and `file_format` are never read
+  --> libclamav_rust/onenote_parser/src/fsshttpb/packaging.rs:16:16
+   |
+15 | pub(crate) struct OneStorePackaging {
+   |                   ----------------- fields in this struct
+16 |     pub(crate) file_type: Guid,
+   |                ^^^^^^^^^
+17 |     pub(crate) file: Guid,
+   |                ^^^^
+18 |     pub(crate) legacy_file_version: Guid,
+   |                ^^^^^^^^^^^^^^^^^^^
+19 |     pub(crate) file_format: Guid,
+   |                ^^^^^^^^^^^
+   |
+   = note: `OneStorePackaging` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `0` is never read
+  --> libclamav_rust/onenote_parser/src/one/property/time.rs:36:29
+   |
+36 | pub(crate) struct Timestamp(u64);
+   |                   --------- ^^^
+   |                   |
+   |                   field in this struct
+   |
+   = help: consider removing this field
+   = note: `Timestamp` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/embedded_file_node.rs:19:16
+   |
+18 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+19 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+20 |     pub(crate) picture_container: Option<ExGuid>,
+   |                ^^^^^^^^^^^^^^^^^
+...
+23 |     pub(crate) is_layout_size_set_by_user: bool,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+24 |     pub(crate) text: Option<String>,
+   |                ^^^^
+25 |     pub(crate) text_language_code: Option<u32>,
+   |                ^^^^^^^^^^^^^^^^^^
+26 |     pub(crate) layout_alignment_in_parent: Option<LayoutAlignment>,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+27 |     pub(crate) layout_alignment_self: Option<LayoutAlignment>,
+   |                ^^^^^^^^^^^^^^^^^^^^^
+...
+30 |     pub(crate) source_path: Option<String>,
+   |                ^^^^^^^^^^^
+31 |     pub(crate) file_type: FileType,
+32 |     pub(crate) picture_width: Option<f32>,
+   |                ^^^^^^^^^^^^^
+33 |     pub(crate) picture_height: Option<f32>,
+   |                ^^^^^^^^^^^^^^
+...
+37 |     pub(crate) recording_duration: Option<u32>,
+   |                ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `last_modified`, `is_layout_size_set_by_user`, and `language_code` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/image_node.rs:18:16
+   |
+17 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+18 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+...
+22 |     pub(crate) is_layout_size_set_by_user: bool,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+23 |     pub(crate) language_code: Option<u32>,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `created_at` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/note_tag_container.rs:26:16
+   |
+24 | pub(crate) struct Data {
+   |                   ---- field in this struct
+25 |     pub(crate) definition: Option<ExGuid>,
+26 |     pub(crate) created_at: Time,
+   |                ^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `last_modified` and `language_code` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/number_list_node.rs:17:16
+   |
+16 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+17 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+...
+23 |     pub(crate) language_code: Option<u32>,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/outline_element_node.rs:16:16
+   |
+15 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+16 |     pub(crate) created_at: Time,
+   |                ^^^^^^^^^^
+17 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+...
+23 |     pub(crate) author_original: ExGuid,
+   |                ^^^^^^^^^^^^^^^
+24 |     pub(crate) author_most_recent: ExGuid,
+   |                ^^^^^^^^^^^^^^^^^^
+25 |     pub(crate) rtl: bool,
+   |                ^^^
+26 |     pub(crate) is_deletable: bool,
+   |                ^^^^^^^^^^^^
+27 |     pub(crate) is_selectable: bool,
+   |                ^^^^^^^^^^^^^
+28 |     pub(crate) is_title_text: bool,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `last_modified` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/outline_group.rs:16:16
+   |
+15 | pub(crate) struct Data {
+   |                   ---- field in this struct
+16 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/outline_node.rs:18:16
+   |
+17 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+18 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+...
+25 |     pub(crate) layout_tight_alignment: bool,
+   |                ^^^^^^^^^^^^^^^^^^^^^^
+...
+33 |     pub(crate) is_deletable: bool,
+   |                ^^^^^^^^^^^^
+34 |     pub(crate) is_title_date: bool,
+   |                ^^^^^^^^^^^^^
+35 |     pub(crate) is_selectable: bool,
+   |                ^^^^^^^^^^^^^
+36 |     pub(crate) is_title_text: bool,
+   |                ^^^^^^^^^^^^^
+37 |     pub(crate) is_read_only: bool,
+   |                ^^^^^^^^^^^^
+38 |     pub(crate) descendants_cannot_be_moved: bool,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+39 |     pub(crate) tight_layout: bool,
+   |                ^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `entity_guid`, `cached_title`, `schema_revision_in_order_to_read`, `schema_revision_in_order_to_write`, `created_at`, and `is_deleted` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/page_metadata.rs:15:16
+   |
+14 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+15 |     pub(crate) entity_guid: Guid,
+   |                ^^^^^^^^^^^
+16 |     pub(crate) cached_title: String,
+   |                ^^^^^^^^^^^^
+17 |     pub(crate) schema_revision_in_order_to_read: Option<u32>, // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+18 |     pub(crate) schema_revision_in_order_to_write: Option<u32>, // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+19 |     pub(crate) page_level: i32,
+20 |     pub(crate) created_at: Timestamp,
+   |                ^^^^^^^^^^
+21 |     pub(crate) is_deleted: bool,
+   |                ^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/page_node.rs:18:16
+   |
+17 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+18 |     pub(crate) last_modified: Option<Time>,
+   |                ^^^^^^^^^^^^^
+19 |     pub(crate) cached_title: Option<String>,
+   |                ^^^^^^^^^^^^
+...
+23 |     pub(crate) orientation_portrait: bool,
+   |                ^^^^^^^^^^^^^^^^^^^^
+24 |     pub(crate) page_width: Option<f32>,  // FIXME: Force this?
+   |                ^^^^^^^^^^
+25 |     pub(crate) page_height: Option<f32>, // FIXME: Force this?
+26 |     pub(crate) page_margin_origin_x: Option<f32>,
+   |                ^^^^^^^^^^^^^^^^^^^^
+27 |     pub(crate) page_margin_origin_y: Option<f32>,
+   |                ^^^^^^^^^^^^^^^^^^^^
+28 |     pub(crate) page_margin_left: Option<f32>, // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^^
+29 |     pub(crate) page_margin_right: Option<f32>, // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^^^
+30 |     pub(crate) page_margin_top: Option<f32>,  // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^
+31 |     pub(crate) page_margin_bottom: Option<f32>, // FIXME: Force this?
+   |                ^^^^^^^^^^^^^^^^^^
+32 |     pub(crate) page_size: PageSize,
+   |                ^^^^^^^^^
+33 |     pub(crate) rtl: bool,
+   |                ^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `entity_guid`, `page_metadata`, and `created_at` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/page_series_node.rs:19:16
+   |
+18 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+19 |     pub(crate) entity_guid: Guid,
+   |                ^^^^^^^^^^^
+20 |     pub(crate) page_spaces: Vec<CellId>,
+21 |     pub(crate) page_metadata: Vec<ExGuid>,
+   |                ^^^^^^^^^^^^^
+22 |     pub(crate) created_at: Option<Timestamp>, // FIXME: Force this?
+   |                ^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `hyperlink_protected` and `hidden` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/paragraph_style_object.rs:37:16
+   |
+16 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+...
+37 |     pub(crate) hyperlink_protected: bool,
+   |                ^^^^^^^^^^^^^^^^^^^
+38 |     pub(crate) hidden: bool,
+   |                ^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/rich_text_node.rs:19:16
+   |
+18 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+19 |     pub(crate) last_modified_time: Time,
+   |                ^^^^^^^^^^^^^^^^^^
+20 |     pub(crate) tight_layout: bool,
+   |                ^^^^^^^^^^^^
+...
+30 |     pub(crate) is_title_time: bool,
+   |                ^^^^^^^^^^^^^
+31 |     pub(crate) is_boiler_text: bool,
+   |                ^^^^^^^^^^^^^^
+32 |     pub(crate) is_title_date: bool,
+   |                ^^^^^^^^^^^^^
+33 |     pub(crate) is_title_text: bool,
+   |                ^^^^^^^^^^^^^
+...
+36 |     pub(crate) language_code: Option<u32>,
+   |                ^^^^^^^^^^^^^
+37 |     pub(crate) rtl: bool,
+   |                ^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `schema_revision_in_order_to_read` and `schema_revision_in_order_to_write` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/section_metadata_node.rs:14:16
+   |
+13 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+14 |     pub(crate) schema_revision_in_order_to_read: u32,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+15 |     pub(crate) schema_revision_in_order_to_write: u32,
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `context_id`, `entity_guid`, and `created_at` are never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/section_node.rs:17:16
+   |
+16 | pub(crate) struct Data {
+   |                   ---- fields in this struct
+17 |     pub(crate) context_id: ExGuid,
+   |                ^^^^^^^^^^
+18 |     pub(crate) entity_guid: Guid,
+   |                ^^^^^^^^^^^
+19 |     pub(crate) page_series: Vec<ExGuid>,
+20 |     pub(crate) created_at: Timestamp,
+   |                ^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `last_modified` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/table_cell_node.rs:18:16
+   |
+17 | pub(crate) struct Data {
+   |                   ---- field in this struct
+18 |     pub(crate) last_modified: Option<Time>,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `last_modified` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/table_node.rs:19:16
+   |
+18 | pub(crate) struct Data {
+   |                   ---- field in this struct
+19 |     pub(crate) last_modified: Time,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `last_modified` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/table_row_node.rs:16:16
+   |
+15 | pub(crate) struct Data {
+   |                   ---- field in this struct
+16 |     pub(crate) last_modified: Option<Time>,
+   |                ^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `last_modified_time` is never read
+  --> libclamav_rust/onenote_parser/src/one/property_set/title_node.rs:17:16
+   |
+16 | pub(crate) struct Data {
+   |                   ---- field in this struct
+17 |     pub(crate) last_modified_time: Time,
+   |                ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `header` is never read
+  --> libclamav_rust/onenote_parser/src/onestore/mod.rs:25:5
+   |
+23 | pub(crate) struct OneStore<'a> {
+   |                   -------- field in this struct
+24 |     schema: Guid,
+25 |     header: StoreHeader,
+   |     ^^^^^^
+   |
+   = note: `OneStore` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `file_identity`, `ancestor_identity`, `last_code_version_that_wrote_to_it`, and `file_name_crc` are never read
+  --> libclamav_rust/onenote_parser/src/onestore/header.rs:16:5
+   |
+15 | pub(crate) struct StoreHeader {
+   |                   ----------- fields in this struct
+16 |     file_identity: Guid,
+   |     ^^^^^^^^^^^^^
+17 |     ancestor_identity: Guid,
+   |     ^^^^^^^^^^^^^^^^^
+18 |     last_code_version_that_wrote_to_it: Option<u32>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+19 |     file_name_crc: u32,
+   |     ^^^^^^^^^^^^^
+   |
+   = note: `StoreHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `id` and `context` are never read
+  --> libclamav_rust/onenote_parser/src/onestore/object_space.rs:24:5
+   |
+23 | pub(crate) struct ObjectSpace<'a> {
+   |                   ----------- fields in this struct
+24 |     id: ExGuid,
+   |     ^^
+25 |     context: ExGuid,
+   |     ^^^^^^^
+   |
+   = note: `ObjectSpace` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `0` is never read
+  --> libclamav_rust/onenote_parser/src/onestore/types/property.rs:21:16
+   |
+21 |     ContextIds(u32),
+   |     ---------- ^^^
+   |     |
+   |     field in this variant
+   |
+   = note: `PropertyValue` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+21 -     ContextIds(u32),
+21 +     ContextIds(()),
+   |
+
+warning: associated function `parse` is never used
+   --> libclamav_rust/onenote_parser/src/onestore/types/property.rs:115:19
+    |
+ 26 | impl PropertyValue {
+    | ------------------ associated function in this implementation
+...
+115 |     pub(crate) fn parse(property_id: PropertyId, reader: Reader) -> Result<PropertyValue> {
+    |                   ^^^^^
+
+warning: hiding a lifetime that's named elsewhere is confusing
+  --> libclamav_rust/onenote_parser/src/onestore/mod.rs:35:46
+   |
+35 |     pub(crate) fn data_root(&'a self) -> &'a ObjectSpace {
+   |                              --           -- ^^^^^^^^^^^ the same lifetime is hidden here
+   |                              |            |
+   |                              |            the same lifetime is named here
+   |                              the lifetime is named here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: consistently use `'a`
+   |
+35 |     pub(crate) fn data_root(&'a self) -> &'a ObjectSpace<'a> {
+   |                                                         ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> libclamav_rust/onenote_parser/src/onestore/mod.rs:44:36
+   |
+44 | pub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore> {
+   |                                    ^^^^^^^^^^^^^^^^^^            ^^^^^^^^ the same lifetime is hidden here
+   |                                    |
+   |                                    the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+   |
+44 | pub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore<'_>> {
+   |                                                                          ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> libclamav_rust/onenote_parser/src/onestore/object_space.rs:31:30
+   |
+31 |     pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object> {
+   |                              ^^^^^                        ^^^^^^^
+   |                              |                            ||
+   |                              |                            |the same lifetime is hidden here
+   |                              |                            the same lifetime is elided here
+   |                              the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+   |
+31 |     pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object<'_>> {
+   |                                                                  ++++
+
+   Compiling indexmap v2.11.4
+   Compiling tar v0.4.46
+   Compiling image v0.25.9
+   Compiling rustdct v0.7.1
+   Compiling sha1 v0.10.6
+   Compiling sha2 v0.10.9
+warning: `onenote_parser` (lib) generated 39 warnings (run `cargo fix --lib -p onenote_parser` to apply 4 suggestions)
+   Compiling bzip2-rs v0.1.2
+   Compiling delharc v0.6.1 (/workspace/source/libclamav_rust/delharc)
+   Compiling md5 v0.7.0
+   Compiling hex-literal v0.4.1
+   Compiling base64 v0.21.7
+   Compiling unicode-segmentation v1.12.0
+   Compiling byteorder v1.5.0
+warning: use of deprecated method `openssl::asn1::Asn1StringRef::as_utf8`: truncates at the first interior NUL byte; use `to_string` instead
+   --> libclamav_rust/src/codesign.rs:664:50
+    |
+664 |         .and_then(|name_entry| name_entry.data().as_utf8().ok())
+    |                                                  ^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: `clamav_rust` (lib) generated 1 warning
+warning: unused dependency `bindgen`
+  --> libclamav_rust/Cargo.toml:23:1
+   |
+23 | bindgen = "0.65"
+   | ^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `bindgen`
+warning: unused dependency `sha1`
+  --> libclamav_rust/Cargo.toml:21:1
+   |
+21 | sha1 = "0.10"
+   | ^^^^^^^^^^^^^
+   |
+help: consider removing the dependency on `sha1`
+warning: `clamav_rust` (manifest) generated 2 warnings
+    Finished `release` profile [optimized] target(s) in 2m 47s
+[ 44%] Built target clamav_rust_target
+[ 44%] Building C object libclamav/CMakeFiles/clamav_static.dir/conv.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/fpu.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/blob.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/hashtab.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/iowrap.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/json_api.c.o
+[ 45%] Building C object libclamav/CMakeFiles/clamav_static.dir/others_common.c.o
+[ 47%] Building C object libclamav/CMakeFiles/clamav_static.dir/qsort.c.o
+[ 47%] Building C object libclamav/CMakeFiles/clamav_static.dir/sf_base64decode.c.o
+[ 47%] Building C object libclamav/CMakeFiles/clamav_static.dir/str.c.o
+[ 47%] Building C object libclamav/CMakeFiles/clamav_static.dir/strlcat.c.o
+[ 49%] Building C object libclamav/CMakeFiles/clamav_static.dir/table.c.o
+[ 49%] Building C object libclamav/CMakeFiles/clamav_static.dir/text.c.o
+[ 49%] Building C object libclamav/CMakeFiles/clamav_static.dir/uniq.c.o
+[ 49%] Building C object libclamav/CMakeFiles/clamav_static.dir/www.c.o
+[ 50%] Building C object libclamav/CMakeFiles/clamav_static.dir/disasm.c.o
+[ 50%] Building C object libclamav/CMakeFiles/clamav_static.dir/filtering.c.o
+[ 50%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher-ac.c.o
+[ 50%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher-bm.c.o
+[ 52%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher-byte-comp.c.o
+[ 52%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher-hash.c.o
+[ 52%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher-pcre.c.o
+[ 52%] Building C object libclamav/CMakeFiles/clamav_static.dir/matcher.c.o
+[ 52%] Building C object libclamav/CMakeFiles/clamav_static.dir/regex_pcre.c.o
+[ 54%] Building C object libclamav/CMakeFiles/clamav_static.dir/cvd.c.o
+[ 54%] Building C object libclamav/CMakeFiles/clamav_static.dir/dconf.c.o
+[ 54%] Building C object libclamav/CMakeFiles/clamav_static.dir/dsig.c.o
+[ 54%] Building C object libclamav/CMakeFiles/clamav_static.dir/readdb.c.o
+[ 54%] Building C object libclamav/CMakeFiles/clamav_static.dir/crtmgr.c.o
+[ 55%] Building C object libclamav/CMakeFiles/clamav_static.dir/cache.c.o
+[ 55%] Building C object libclamav/CMakeFiles/clamav_static.dir/crypto.c.o
+[ 55%] Building C object libclamav/CMakeFiles/clamav_static.dir/filetypes.c.o
+[ 57%] Building C object libclamav/CMakeFiles/clamav_static.dir/fmap.c.o
+[ 57%] Building C object libclamav/CMakeFiles/clamav_static.dir/mpool.c.o
+[ 57%] Building C object libclamav/CMakeFiles/clamav_static.dir/others.c.o
+[ 57%] Building C object libclamav/CMakeFiles/clamav_static.dir/perflogging.c.o
+[ 59%] Building C object libclamav/CMakeFiles/clamav_static.dir/scan_layer.c.o
+[ 59%] Building C object libclamav/CMakeFiles/clamav_static.dir/scan_report.c.o
+[ 59%] Building C object libclamav/CMakeFiles/clamav_static.dir/scanners.c.o
+[ 59%] Building C object libclamav/CMakeFiles/clamav_static.dir/textdet.c.o
+[ 61%] Building C object libclamav/CMakeFiles/clamav_static.dir/version.c.o
+[ 61%] Building C object libclamav/CMakeFiles/clamav_static.dir/htmlnorm.c.o
+[ 61%] Building C object libclamav/CMakeFiles/clamav_static.dir/jsparse/js-norm.c.o
+[ 61%] Building C object libclamav/CMakeFiles/clamav_static.dir/textnorm.c.o
+[ 62%] Building C object libclamav/CMakeFiles/clamav_static.dir/partition_intersection.c.o
+[ 62%] Building C object libclamav/CMakeFiles/clamav_static.dir/special.c.o
+[ 62%] Building C object libclamav/CMakeFiles/clamav_static.dir/hostid_internal.c.o
+[ 62%] Building C object libclamav/CMakeFiles/clamav_static.dir/stats_json.c.o
+[ 62%] Building C object libclamav/CMakeFiles/clamav_static.dir/stats.c.o
+[ 64%] Building C object libclamav/CMakeFiles/clamav_static.dir/bytecode_api_decl.c.o
+[ 64%] Building C object libclamav/CMakeFiles/clamav_static.dir/bytecode_api.c.o
+[ 64%] Building C object libclamav/CMakeFiles/clamav_static.dir/bytecode_detect.c.o
+[ 64%] Building C object libclamav/CMakeFiles/clamav_static.dir/bytecode_vm.c.o
+[ 64%] Building C object libclamav/CMakeFiles/clamav_static.dir/events.c.o
+[ 66%] Building C object libclamav/CMakeFiles/clamav_static.dir/bytecode.c.o
+[ 66%] Building C object libclamav/CMakeFiles/clamav_static.dir/7z_iface.c.o
+[ 66%] Building C object libclamav/CMakeFiles/clamav_static.dir/explode.c.o
+[ 67%] Building C object libclamav/CMakeFiles/clamav_static.dir/inflate64.c.o
+[ 67%] Building C object libclamav/CMakeFiles/clamav_static.dir/lzma_iface.c.o
+[ 67%] Building C object libclamav/CMakeFiles/clamav_static.dir/lzw/lzwdec.c.o
+[ 69%] Building C object libclamav/CMakeFiles/clamav_static.dir/arc4.c.o
+[ 69%] Building C object libclamav/CMakeFiles/clamav_static.dir/xz_iface.c.o
+[ 69%] Building C object libclamav/CMakeFiles/clamav_static.dir/rijndael.c.o
+[ 69%] Building C object libclamav/CMakeFiles/clamav_static.dir/entconv.c.o
+[ 69%] Building C object libclamav/CMakeFiles/clamav_static.dir/dlp.c.o
+[ 71%] Building C object libclamav/CMakeFiles/clamav_static.dir/autoit.c.o
+[ 71%] Building C object libclamav/CMakeFiles/clamav_static.dir/binhex.c.o
+[ 71%] Building C object libclamav/CMakeFiles/clamav_static.dir/cpio.c.o
+[ 71%] Building C object libclamav/CMakeFiles/clamav_static.dir/ishield.c.o
+[ 71%] Building C object libclamav/CMakeFiles/clamav_static.dir/libmspack.c.o
+[ 72%] Building C object libclamav/CMakeFiles/clamav_static.dir/msexpand.c.o
+[ 72%] Building C object libclamav/CMakeFiles/clamav_static.dir/nsis/bzlib.c.o
+[ 72%] Building C object libclamav/CMakeFiles/clamav_static.dir/nsis/infblock.c.o
+[ 72%] Building C object libclamav/CMakeFiles/clamav_static.dir/nsis/nulsft.c.o
+[ 74%] Building C object libclamav/CMakeFiles/clamav_static.dir/hwp.c.o
+[ 74%] Building C object libclamav/CMakeFiles/clamav_static.dir/msdoc.c.o
+[ 74%] Building C object libclamav/CMakeFiles/clamav_static.dir/msxml_parser.c.o
+[ 74%] Building C object libclamav/CMakeFiles/clamav_static.dir/msxml.c.o
+[ 76%] Building C object libclamav/CMakeFiles/clamav_static.dir/ole2_extract.c.o
+[ 76%] Building C object libclamav/CMakeFiles/clamav_static.dir/xlm_extract.c.o
+[ 76%] Building C object libclamav/CMakeFiles/clamav_static.dir/ooxml.c.o
+[ 76%] Building C object libclamav/CMakeFiles/clamav_static.dir/rtf.c.o
+[ 77%] Building C object libclamav/CMakeFiles/clamav_static.dir/vba_extract.c.o
+[ 77%] Building C object libclamav/CMakeFiles/clamav_static.dir/asn1.c.o
+[ 77%] Building C object libclamav/CMakeFiles/clamav_static.dir/elf.c.o
+[ 77%] Building C object libclamav/CMakeFiles/clamav_static.dir/execs.c.o
+[ 79%] Building C object libclamav/CMakeFiles/clamav_static.dir/macho.c.o
+[ 79%] Building C object libclamav/CMakeFiles/clamav_static.dir/pe_icons.c.o
+[ 79%] Building C object libclamav/CMakeFiles/clamav_static.dir/pe.c.o
+[ 79%] Building C object libclamav/CMakeFiles/clamav_static.dir/rebuildpe.c.o
+[ 79%] Building C object libclamav/CMakeFiles/clamav_static.dir/fsg.c.o
+[ 81%] Building C object libclamav/CMakeFiles/clamav_static.dir/aspack.c.o
+[ 81%] Building C object libclamav/CMakeFiles/clamav_static.dir/mew.c.o
+[ 81%] Building C object libclamav/CMakeFiles/clamav_static.dir/packlibs.c.o
+[ 81%] Building C object libclamav/CMakeFiles/clamav_static.dir/petite.c.o
+[ 83%] Building C object libclamav/CMakeFiles/clamav_static.dir/spin.c.o
+[ 83%] Building C object libclamav/CMakeFiles/clamav_static.dir/unsp.c.o
+[ 83%] Building C object libclamav/CMakeFiles/clamav_static.dir/upack.c.o
+[ 83%] Building C object libclamav/CMakeFiles/clamav_static.dir/upx.c.o
+[ 84%] Building C object libclamav/CMakeFiles/clamav_static.dir/wwunpack.c.o
+[ 84%] Building C object libclamav/CMakeFiles/clamav_static.dir/yc.c.o
+[ 84%] Building C object libclamav/CMakeFiles/clamav_static.dir/line.c.o
+[ 84%] Building C object libclamav/CMakeFiles/clamav_static.dir/mbox.c.o
+[ 86%] Building C object libclamav/CMakeFiles/clamav_static.dir/message.c.o
+[ 86%] Building C object libclamav/CMakeFiles/clamav_static.dir/phish_domaincheck_db.c.o
+[ 86%] Building C object libclamav/CMakeFiles/clamav_static.dir/phish_allow_list.c.o
+[ 86%] Building C object libclamav/CMakeFiles/clamav_static.dir/phishcheck.c.o
+[ 88%] Building C object libclamav/CMakeFiles/clamav_static.dir/regex_list.c.o
+[ 88%] Building C object libclamav/CMakeFiles/clamav_static.dir/regex_suffix.c.o
+[ 88%] Building C object libclamav/CMakeFiles/clamav_static.dir/sis.c.o
+[ 88%] Building C object libclamav/CMakeFiles/clamav_static.dir/tnef.c.o
+[ 89%] Building C object libclamav/CMakeFiles/clamav_static.dir/uuencode.c.o
+[ 89%] Building C object libclamav/CMakeFiles/clamav_static.dir/swf.c.o
+[ 89%] Building C object libclamav/CMakeFiles/clamav_static.dir/pdf.c.o
+[ 89%] Building C object libclamav/CMakeFiles/clamav_static.dir/pdfng.c.o
+[ 89%] Building C object libclamav/CMakeFiles/clamav_static.dir/pdfdecode.c.o
+[ 91%] Building C object libclamav/CMakeFiles/clamav_static.dir/xdp.c.o
+[ 91%] Building C object libclamav/CMakeFiles/clamav_static.dir/unarj.c.o
+[ 91%] Building C object libclamav/CMakeFiles/clamav_static.dir/is_tar.c.o
+[ 91%] Building C object libclamav/CMakeFiles/clamav_static.dir/untar.c.o
+[ 93%] Building C object libclamav/CMakeFiles/clamav_static.dir/unzip.c.o
+[ 93%] Building C object libclamav/CMakeFiles/clamav_static.dir/adc.c.o
+[ 93%] Building C object libclamav/CMakeFiles/clamav_static.dir/dmg.c.o
+[ 93%] Building C object libclamav/CMakeFiles/clamav_static.dir/xar.c.o
+[ 94%] Building C object libclamav/CMakeFiles/clamav_static.dir/egg.c.o
+[ 94%] Building C object libclamav/CMakeFiles/clamav_static.dir/mbr.c.o
+[ 94%] Building C object libclamav/CMakeFiles/clamav_static.dir/gpt.c.o
+[ 94%] Building C object libclamav/CMakeFiles/clamav_static.dir/apm.c.o
+[ 96%] Building C object libclamav/CMakeFiles/clamav_static.dir/hfsplus.c.o
+[ 96%] Building C object libclamav/CMakeFiles/clamav_static.dir/iso9660.c.o
+[ 96%] Building C object libclamav/CMakeFiles/clamav_static.dir/openioc.c.o
+[ 96%] Building C object libclamav/CMakeFiles/clamav_static.dir/jpeg.c.o
+[ 98%] Building C object libclamav/CMakeFiles/clamav_static.dir/bmp.c.o
+[ 98%] Building C object libclamav/CMakeFiles/clamav_static.dir/jp2.c.o
+[ 98%] Building C object libclamav/CMakeFiles/clamav_static.dir/png.c.o
+[ 98%] Building C object libclamav/CMakeFiles/clamav_static.dir/tiff.c.o
+[100%] Building C object libclamav/CMakeFiles/clamav_static.dir/gif.c.o
+[100%] Building C object libclamav/CMakeFiles/clamav_static.dir/udf.c.o
+[100%] Linking CXX static library libclamav_static.a
+[100%] Built target clamav_static
+[100%] Built target clammspack_static

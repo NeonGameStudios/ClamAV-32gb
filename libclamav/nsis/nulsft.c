@@ -82,6 +82,34 @@ struct nsis_st {
     char ofn[1024];
 };
 
+static cl_error_t nsis_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t nsis_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static cl_error_t nsis_admit_empty_member(cli_ctx *ctx)
+{
+    cl_error_t status = cli_updatelimits(ctx, 0);
+
+    if (status != CL_SUCCESS && status != CL_ETIMEOUT && status != CL_BREAK)
+        cli_mark_scan_incomplete(ctx, "NSIS empty member exceeds configured scan limits");
+
+    return status;
+}
+
 #define LINESTR(x) #x
 #define LINESTR2(x) LINESTR(x)
 #define __AT__ " at "__FILE__ \
@@ -112,14 +140,19 @@ static int nsis_init(struct nsis_st *n)
     return CL_SUCCESS;
 }
 
-static void nsis_shutdown(struct nsis_st *n)
+static cl_error_t nsis_shutdown(struct nsis_st *n, cli_ctx *ctx)
 {
+    cl_error_t ret = CL_SUCCESS;
+
     if (!n->freecomp)
-        return;
+        return ret;
 
     switch (n->comp) {
         case COMP_BZIP2:
-            nsis_BZ2_bzDecompressEnd(&n->bz);
+            if (nsis_BZ2_bzDecompressEnd(&n->bz) != BZ_OK) {
+                cli_mark_scan_incomplete(ctx, "NSIS BZIP2 decompressor could not be finalized");
+                ret = CL_EUNPACK;
+            }
             break;
         case COMP_LZMA:
             cli_LzmaShutdown(&n->lz);
@@ -130,6 +163,7 @@ static void nsis_shutdown(struct nsis_st *n)
     }
 
     n->freecomp = 0;
+    return ret;
 }
 
 static void nsis_close_output(struct nsis_st *n)
@@ -148,8 +182,7 @@ static void nsis_note_close_failure(struct nsis_st *n, cli_ctx *ctx, cl_error_t 
         return;
 
     cli_mark_scan_incomplete(ctx, "NSIS temporary output could not be closed");
-    if (*ret == CL_SUCCESS || *ret == CL_CLEAN || *ret == CL_BREAK)
-        *ret = CL_EUNLINK;
+    *ret = cli_merge_cleanup_status(*ret, CL_EWRITE);
 }
 
 static void nsis_release_reservations(struct nsis_st *n, cli_ctx *ctx)
@@ -260,6 +293,10 @@ static cl_error_t nsis_write_output(struct nsis_st *n,
     if (length == 0)
         return CL_SUCCESS;
 
+    ret = nsis_checktimelimit(ctx, "NSIS output staging reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     if (*total_out > UINT64_MAX - (uint64_t)length) {
         cli_mark_scan_incomplete(ctx, "NSIS expanded member size overflowed");
         return CL_EFORMAT;
@@ -279,6 +316,12 @@ static cl_error_t nsis_write_output(struct nsis_st *n,
         return ret;
     }
     n->temporary_reserved += (uint64_t)length;
+    ret = nsis_checktimelimit(ctx, "NSIS output staging reached the configured time limit");
+    if (ret != CL_SUCCESS) {
+        cli_scan_release_temporary(ctx, (uint64_t)length);
+        n->temporary_reserved -= (uint64_t)length;
+        return ret;
+    }
     if (cli_writen(fd, buffer, length) != length) {
         cli_scan_release_temporary(ctx, (uint64_t)length);
         n->temporary_reserved -= (uint64_t)length;
@@ -298,13 +341,14 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
     unsigned char ibuf[NSIS_INPUT_CHUNK];
     unsigned char obuf[BUFSIZ];
 
+    ret = nsis_checktimelimit(ctx, "NSIS inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     if (n->eof) {
         cli_dbgmsg("NSIS: extraction complete\n");
         return CL_BREAK;
     }
-
-    if ((ret = cli_checklimits("NSIS", ctx, 0, 0, 0)) != CL_CLEAN)
-        return ret;
 
     if (n->fno)
         snprintf(n->ofn, 1023, "%s" PATHSEP "content.%.3u", n->dir, n->fno);
@@ -330,6 +374,10 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
         n->curpos += 4;
         loops = EC32(size);
         if (!(size = (loops & ~0x80000000))) {
+            n->asz -= 4;
+            ret = nsis_admit_empty_member(ctx);
+            if (ret != CL_SUCCESS)
+                return ret;
             cli_dbgmsg("NSIS: empty file found\n");
             return CL_SUCCESS;
         }
@@ -351,6 +399,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
         }
         if ((n->ofd = open(n->ofn, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
             cli_errmsg("NSIS: unable to create output file %s - aborting.\n", n->ofn);
+            cli_mark_scan_incomplete(ctx, "NSIS temporary output could not be created");
             return CL_ECREAT;
         }
         n->close_failed = 0;
@@ -363,6 +412,12 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
             if (loops == size) {
                 while (input_remaining != 0) {
                     size_t chunk = MIN(sizeof(ibuf), input_remaining);
+
+                    ret = nsis_checktimelimit(ctx, "NSIS member traversal reached the configured time limit");
+                    if (ret != CL_SUCCESS) {
+                        nsis_close_output(n);
+                        return ret;
+                    }
 
                     if (fmap_readn(n->map, ibuf, input_pos, chunk) != chunk) {
                         cli_mark_scan_incomplete(ctx, "NSIS member could not be read completely");
@@ -380,6 +435,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
                 if ((ret = nsis_init(n)) != CL_SUCCESS) {
                     cli_dbgmsg("NSIS: decompressor init failed"__AT__
                                "\n");
+                    cli_mark_scan_incomplete(ctx, "NSIS decoder could not be initialized");
                     nsis_close_output(n);
                     return ret;
                 }
@@ -391,14 +447,19 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
                 for (;;) {
                     size_t produced;
 
+                    ret = nsis_checktimelimit(ctx, "NSIS compressed member traversal reached the configured time limit");
+                    if (ret != CL_SUCCESS) {
+                        ret = cli_merge_cleanup_status(ret, nsis_shutdown(n, ctx));
+                        break;
+                    }
+
                     if (n->nsis.avail_in == 0 && input_remaining != 0) {
                         size_t chunk = MIN(sizeof(ibuf), input_remaining);
 
                         if (fmap_readn(n->map, ibuf, input_pos, chunk) != chunk) {
                             cli_mark_scan_incomplete(ctx, "NSIS member could not be read completely");
                             nsis_close_output(n);
-                            nsis_shutdown(n);
-                            return CL_EREAD;
+                            return cli_merge_cleanup_status(CL_EREAD, nsis_shutdown(n, ctx));
                         }
                         input_pos += chunk;
                         input_remaining -= chunk;
@@ -414,8 +475,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
                         gotsome = 1;
                         if ((write_ret = nsis_write_output(n, ctx, n->ofd, obuf, produced, &total_out)) != CL_SUCCESS) {
                             nsis_close_output(n);
-                            nsis_shutdown(n);
-                            return write_ret;
+                            return cli_merge_cleanup_status(write_ret, nsis_shutdown(n, ctx));
                         }
                         loops = 0;
                     } else if (++loops > 20) {
@@ -443,7 +503,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
                     }
                 }
 
-                nsis_shutdown(n);
+                ret = cli_merge_cleanup_status(ret, nsis_shutdown(n, ctx));
                 if (ret != CL_SUCCESS && ret != CL_BREAK) {
                     cli_dbgmsg("NSIS: bad stream"__AT__
                                "\n");
@@ -460,6 +520,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
         if (!n->solid_started) {
             if ((ret = nsis_init(n)) != CL_SUCCESS) {
                 cli_dbgmsg("NSIS: decompressor init failed\n");
+                cli_mark_scan_incomplete(ctx, "NSIS decoder could not be initialized");
                 return ret;
             }
             n->solid_input_pos       = n->curpos;
@@ -478,6 +539,9 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
         loops             = 0;
 
         while ((size_t)(n->nsis.next_out - obuf) < 4) {
+            ret = nsis_checktimelimit(ctx, "NSIS solid member-header traversal reached the configured time limit");
+            if (ret != CL_SUCCESS)
+                break;
             int refill = nsis_solid_refill(n, ctx);
             if (refill < 0)
                 return CL_EREAD;
@@ -501,19 +565,24 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
         if (ret != CL_SUCCESS) {
             cli_dbgmsg("NSIS: bad stream"__AT__
                        "\n");
+            if (ret == CL_ETIMEOUT)
+                return ret;
             cli_mark_scan_incomplete(ctx, "NSIS solid member header decompression was incomplete");
             return CL_EFORMAT;
         }
 
         size = cli_readint32(obuf);
+        if (size == 0) {
+            ret = nsis_admit_empty_member(ctx);
+            if (ret != CL_SUCCESS)
+                return ret;
+            cli_dbgmsg("NSIS: Empty file found.\n");
+            return CL_SUCCESS;
+        }
+
         if ((ret = cli_checklimits("NSIS", ctx, size, 0, 0)) != CL_CLEAN) {
             cli_mark_scan_incomplete(ctx, "NSIS solid member exceeds configured scan limits");
             return ret;
-        }
-
-        if (size == 0) {
-            cli_dbgmsg("NSIS: Empty file found.\n");
-            return CL_SUCCESS;
         }
 
         n->nsis.next_out  = obuf;
@@ -521,6 +590,7 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
 
         if ((n->ofd = open(n->ofn, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
             cli_errmsg("NSIS: unable to create output file %s - aborting.\n", n->ofn);
+            cli_mark_scan_incomplete(ctx, "NSIS temporary output could not be created");
             return CL_ECREAT;
         }
         n->close_failed = 0;
@@ -528,6 +598,9 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
 
         while (size) {
             unsigned int wsz;
+            ret = nsis_checktimelimit(ctx, "NSIS solid member traversal reached the configured time limit");
+            if (ret != CL_SUCCESS)
+                break;
             int refill = nsis_solid_refill(n, ctx);
 
             if (refill < 0) {
@@ -565,6 +638,10 @@ static int nsis_unpack_next(struct nsis_st *n, cli_ctx *ctx)
                 break;
         }
 
+        if (ret == CL_ETIMEOUT) {
+            nsis_close_output(n);
+            return ret;
+        }
         if (ret == CL_EFORMAT || size != 0) {
             cli_dbgmsg("NSIS: bad stream"__AT__
                        "\n");
@@ -604,12 +681,17 @@ static int nsis_headers(struct nsis_st *n, cli_ctx *ctx)
     int i;
     uint8_t comps[] = {0, 0, 0, 0}, trunc = 0;
 
+    if (nsis_checktimelimit(ctx, "NSIS header inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
     if (n->off > n->map->len || n->map->len - n->off < 0x1c) {
-        cli_mark_scan_incomplete(ctx, "NSIS header is outside the input map");
+        cli_mark_scan_incomplete(ctx, "NSIS header is truncated");
+        return CL_EPARSE;
+    }
+    if (!(buf = fmap_need_off_once(n->map, n->off, 0x1c))) {
+        cli_mark_scan_incomplete(ctx, "NSIS header could not be read completely");
         return CL_EREAD;
     }
-    if (!(buf = fmap_need_off_once(n->map, n->off, 0x1c)))
-        return CL_EREAD;
 
     n->hsz    = (uint32_t)cli_readint32(buf + 0x14);
     n->asz    = (uint32_t)cli_readint32(buf + 0x18);
@@ -636,6 +718,9 @@ static int nsis_headers(struct nsis_st *n, cli_ctx *ctx)
     for (i = 0, pos = 0; pos <= n->asz && n->asz - pos > 4; i++) {
         uint32_t nextsz;
         uint32_t rawsz;
+
+        if (nsis_checktimelimit(ctx, "NSIS member-table traversal reached the configured time limit") != CL_SUCCESS)
+            return CL_ETIMEOUT;
 
         buf = fmap_need_off_once(n->map, n->off + 0x1c + pos, 4);
         if (buf == NULL) {
@@ -696,8 +781,16 @@ cl_error_t cli_nulsft_header_check(cli_ctx *ctx, off_t offset)
     uint32_t header_size;
     uint32_t archive_size;
 
-    if (!ctx || !ctx->fmap)
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "NSIS header input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (nsis_checktimelimit(ctx, "NSIS header inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
     if (offset < 0 || (uint64_t)offset > ctx->fmap->len)
         return CL_EFORMAT;
 
@@ -717,19 +810,23 @@ cl_error_t cli_nulsft_header_check(cli_ctx *ctx, off_t offset)
         read_offset = ctx->fmap->offset + ctx->fmap->nested_offset + (size_t)offset;
         if ((off_t)read_offset < 0 || (uint64_t)(off_t)read_offset != read_offset)
             return CL_EFORMAT;
-        if (pread(fd, header, sizeof(header), (off_t)read_offset) != (ssize_t)sizeof(header))
+        if (pread(fd, header, sizeof(header), (off_t)read_offset) != (ssize_t)sizeof(header)) {
+            cli_mark_scan_incomplete(ctx, "NSIS header could not be read completely");
             return CL_EREAD;
+        }
         buf = header;
     } else {
-        if (!(buf = fmap_need_off(ctx->fmap, offset, sizeof(header))))
+        if (!(buf = fmap_need_off(ctx->fmap, offset, sizeof(header)))) {
+            cli_mark_scan_incomplete(ctx, "NSIS header could not be read completely");
             return CL_EREAD;
+        }
     }
 
     /* The four bytes immediately before the NullsoftInst signature are the
      * NSIS archive marker. The complete fixed header is required before an
      * embedded candidate can create a nested layer. */
-    if (cli_readint32(buf) != UINT32_C(0xdeadbeef) &&
-        cli_readint32(buf + 4) != UINT32_C(0xdeadbeef)) {
+    if ((uint32_t)cli_readint32(buf) != UINT32_C(0xdeadbeef) &&
+        (uint32_t)cli_readint32(buf + 4) != UINT32_C(0xdeadbeef)) {
         if (fd < 0)
             fmap_unneed_off(ctx->fmap, offset, sizeof(header));
         return CL_EFORMAT;
@@ -750,15 +847,29 @@ cl_error_t cli_nulsft_header_check(cli_ctx *ctx, off_t offset)
         (uint64_t)archive_size - remaining != 4)
         return CL_EPARSE;
 
-    return CL_SUCCESS;
+    return nsis_reconcile_status(ctx, CL_SUCCESS);
 }
 
 int cli_scannulsft(cli_ctx *ctx, off_t offset)
 {
-    int ret;
+    cl_error_t ret;
     struct nsis_st nsist;
 
     cli_dbgmsg("in scannulsft()\n");
+
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "NSIS input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+    ret = nsis_checktimelimit(ctx, "NSIS inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     memset(&nsist, 0, sizeof(struct nsis_st));
 
@@ -782,6 +893,9 @@ int cli_scannulsft(cli_ctx *ctx, off_t offset)
     if (ctx->engine->keeptmp) cli_dbgmsg("NSIS: Extracting files to %s\n", nsist.dir);
 
     do {
+        ret = nsis_checktimelimit(ctx, "NSIS member traversal reached the configured time limit");
+        if (ret != CL_SUCCESS)
+            break;
         ret = cli_nsis_unpack(&nsist, ctx);
         if (ret == CL_SUCCESS && nsist.opened == 0) {
             /* Don't scan a non-existent file */
@@ -792,6 +906,7 @@ int cli_scannulsft(cli_ctx *ctx, off_t offset)
             cli_dbgmsg("NSIS: Successfully extracted file #%u\n", nsist.fno);
             if (lseek(nsist.ofd, 0, SEEK_SET) == -1) {
                 cli_dbgmsg("NSIS: call to lseek() failed\n");
+                cli_mark_scan_incomplete(ctx, "NSIS extracted member could not be rewound");
                 ret = CL_ESEEK;
                 break;
             }
@@ -818,8 +933,7 @@ int cli_scannulsft(cli_ctx *ctx, off_t offset)
             if (!ctx->engine->keeptmp) {
                 if (cli_unlink(nsist.ofn)) {
                     cli_mark_scan_incomplete(ctx, "NSIS extracted member could not be removed");
-                    if (ret == CL_SUCCESS || ret == CL_CLEAN || ret == CL_BREAK)
-                        ret = CL_EUNLINK;
+                    ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
                 }
             }
         }
@@ -830,18 +944,17 @@ int cli_scannulsft(cli_ctx *ctx, off_t offset)
 
     nsis_close_output(&nsist);
     nsis_note_close_failure(&nsist, ctx, &ret);
-    nsis_shutdown(&nsist);
+    ret = cli_merge_cleanup_status(ret, nsis_shutdown(&nsist, ctx));
     nsis_release_reservations(&nsist, ctx);
 
     if (!ctx->engine->keeptmp) {
         if (cli_rmdirs(nsist.dir) != 0) {
             cli_mark_scan_incomplete(ctx, "NSIS temporary directory could not be removed");
-            if (ret == CL_SUCCESS || ret == CL_CLEAN || ret == CL_BREAK)
-                ret = CL_EUNLINK;
+            ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
         }
     }
 
     free(nsist.dir);
 
-    return ret;
+    return nsis_reconcile_status(ctx, ret);
 }

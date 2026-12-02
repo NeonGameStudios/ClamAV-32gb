@@ -151,7 +151,21 @@ function(find_rust_program RUST_PROGRAM)
     )
 
     if(${RUST_PROGRAM}_EXECUTABLE)
-        execute_process(COMMAND "${${RUST_PROGRAM}_EXECUTABLE}" --version
+        # Rustup shims consult rust-toolchain.toml even for harmless version
+        # probes.  On a pre-provisioned/offline runner that can cause the shim
+        # to attempt a channel sync before CMake has a chance to select the
+        # already-installed toolchain.  Use the same fail-closed environment
+        # as the later Rust build commands so discovery is deterministic and
+        # does not require a writable rustup home or network access.
+        set(CLAMAV_RUST_DISCOVERY_ENVIRONMENT "RUSTUP_SKIP_SELF_UPDATE=1")
+        if(RUSTUP_TOOLCHAIN)
+            list(APPEND CLAMAV_RUST_DISCOVERY_ENVIRONMENT
+                "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}")
+        endif()
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env
+                ${CLAMAV_RUST_DISCOVERY_ENVIRONMENT}
+                "${${RUST_PROGRAM}_EXECUTABLE}" --version
             OUTPUT_VARIABLE ${RUST_PROGRAM}_VERSION_OUTPUT
             ERROR_VARIABLE ${RUST_PROGRAM}_VERSION_ERROR
             RESULT_VARIABLE ${RUST_PROGRAM}_VERSION_RESULT
@@ -191,7 +205,7 @@ function(cargo_vendor)
     message(STATUS "Running `cargo vendor` to collect dependencies for ${ARGS_TARGET}. This may take a while if the local crates.io index needs to be updated ...")
     make_directory(${CMAKE_SOURCE_DIR}/.cargo)
     execute_process(
-        COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" ${cargo_EXECUTABLE} vendor "${CMAKE_SOURCE_DIR}/.cargo/vendor"
+        COMMAND ${CMAKE_COMMAND} -E env ${CLAMAV_RUSTUP_ENVIRONMENT} "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" ${cargo_EXECUTABLE} vendor "${CMAKE_SOURCE_DIR}/.cargo/vendor"
         WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
         OUTPUT_VARIABLE CARGO_VENDOR_OUTPUT
         ERROR_VARIABLE CARGO_VENDOR_ERROR
@@ -245,6 +259,7 @@ function(add_rust_executable)
     list(JOIN MY_CARGO_ARGS " " MY_CARGO_ARGS_STRING)
 
     list(APPEND ARGS_ENVIRONMENT "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "CARGO_INCLUDE_DIRECTORIES=\"${ARGS_INCLUDE_DIRECTORIES}\"")
+    list(APPEND ARGS_ENVIRONMENT ${CLAMAV_RUSTUP_ENVIRONMENT})
 
     # Build the executable.
     add_custom_command(
@@ -298,6 +313,7 @@ function(add_rust_library)
     list(JOIN MY_CARGO_ARGS " " MY_CARGO_ARGS_STRING)
 
     list(APPEND ARGS_ENVIRONMENT "CARGO_CMD=build" "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "MAINTAINER_MODE=${MAINTAINER_MODE}" "CARGO_INCLUDE_DIRECTORIES=\"${ARGS_INCLUDE_DIRECTORIES}\"" "RUSTFLAGS=${RUSTFLAGS}" "RUSTC=${rustc_EXECUTABLE}")
+    list(APPEND ARGS_ENVIRONMENT ${CLAMAV_RUSTUP_ENVIRONMENT})
 
     # Build the library and generate the c-binding
     if("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64;x86_64|x86_64;arm64)$")
@@ -384,8 +400,44 @@ function(add_rust_test)
     # flags and add the configured C sanitizer runtime only for test links.
     set(RUST_TESTFLAGS "${RUSTFLAGS}")
     string(REGEX MATCH "-fsanitize=[^ ]+" RUST_C_SANITIZER_FLAG "${CMAKE_EXE_LINKER_FLAGS}")
+    set(RUST_TEST_ENVIRONMENT ${CLAMAV_RUSTUP_ENVIRONMENT})
     if(RUST_C_SANITIZER_FLAG)
         string(APPEND RUST_TESTFLAGS " -C link-arg=${RUST_C_SANITIZER_FLAG}")
+
+        # Rust test executables load the C sanitizer runtimes after their
+        # other dependencies.  ASan aborts in that layout because it must be
+        # first in the initial library list.  Use Cargo's target runner to
+        # preload the compiler-selected runtimes for the test executable only;
+        # Cargo/rustc themselves must not inherit this environment while
+        # compiling the test binary.
+        if(UNIX)
+            string(FIND "${RUST_C_SANITIZER_FLAG}" "address" RUST_HAS_ASAN)
+            string(FIND "${RUST_C_SANITIZER_FLAG}" "undefined" RUST_HAS_UBSAN)
+            if(RUST_HAS_ASAN GREATER -1 AND RUST_HAS_UBSAN GREATER -1)
+                execute_process(
+                    COMMAND "${CMAKE_C_COMPILER}" -print-file-name=libasan.so
+                    OUTPUT_VARIABLE RUST_ASAN_RUNTIME
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE RUST_ASAN_RUNTIME_RESULT)
+                execute_process(
+                    COMMAND "${CMAKE_C_COMPILER}" -print-file-name=libubsan.so
+                    OUTPUT_VARIABLE RUST_UBSAN_RUNTIME
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE RUST_UBSAN_RUNTIME_RESULT)
+                if(NOT RUST_ASAN_RUNTIME_RESULT EQUAL 0 OR
+                   NOT RUST_UBSAN_RUNTIME_RESULT EQUAL 0 OR
+                   NOT EXISTS "${RUST_ASAN_RUNTIME}" OR
+                   NOT EXISTS "${RUST_UBSAN_RUNTIME}")
+                    message(FATAL_ERROR
+                        "C sanitizer runtimes are required to run Rust sanitizer tests")
+                endif()
+                string(TOUPPER "${RUST_COMPILER_TARGET}" RUST_TARGET_ENV_SUFFIX)
+                string(REPLACE "-" "_" RUST_TARGET_ENV_SUFFIX
+                    "${RUST_TARGET_ENV_SUFFIX}")
+                list(APPEND RUST_TEST_ENVIRONMENT
+                    "CARGO_TARGET_${RUST_TARGET_ENV_SUFFIX}_RUNNER=env LD_PRELOAD=${RUST_ASAN_RUNTIME}:${RUST_UBSAN_RUNTIME}")
+            endif()
+        endif()
     endif()
 
     if(ARGS_PRECOMPILE_TESTS)
@@ -402,7 +454,7 @@ function(add_rust_test)
 
     add_test(
         NAME ${ARGS_NAME}
-        COMMAND ${CMAKE_COMMAND} -E env "CARGO_CMD=test" "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "RUSTFLAGS=${RUST_TESTFLAGS}" "RUSTC=${rustc_EXECUTABLE}" ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --color always
+        COMMAND ${CMAKE_COMMAND} -E env ${RUST_TEST_ENVIRONMENT} "CARGO_CMD=test" "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "RUSTFLAGS=${RUST_TESTFLAGS}" "RUSTC=${rustc_EXECUTABLE}" ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --color always
         WORKING_DIRECTORY ${ARGS_SOURCE_DIRECTORY}
     )
 endfunction()
@@ -448,7 +500,10 @@ endif()
 # Determine the native libs required to link w/ rust static libs
 # message(STATUS "Detecting native static libs for rust: ${rustc_EXECUTABLE} --crate-type staticlib --print=native-static-libs ${EMPTY_FILE}")
 execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}" ${rustc_EXECUTABLE} --crate-type staticlib --print=native-static-libs ${EMPTY_FILE}
+    COMMAND ${CMAKE_COMMAND} -E env
+        ${CLAMAV_RUSTUP_ENVIRONMENT}
+        "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}"
+        ${rustc_EXECUTABLE} --crate-type staticlib --print=native-static-libs ${EMPTY_FILE}
     OUTPUT_VARIABLE RUST_NATIVE_STATIC_LIBS_OUTPUT
     ERROR_VARIABLE RUST_NATIVE_STATIC_LIBS_ERROR
     RESULT_VARIABLE RUST_NATIVE_STATIC_LIBS_RESULT
@@ -502,6 +557,16 @@ if(NOT RUST_COMPILER_TARGET)
 endif()
 
 set(CARGO_ARGS "build" "--locked")
+
+# Rustup shims otherwise try to refresh the channel named by
+# rust-toolchain.toml before every CTest Cargo invocation.  Keep self-update
+# disabled for all builds, and allow certified/offline runners to select an
+# already-installed toolchain explicitly (for example, RUSTUP_TOOLCHAIN=stable)
+# without changing the repository's pinned default for ordinary builds.
+set(CLAMAV_RUSTUP_ENVIRONMENT "RUSTUP_SKIP_SELF_UPDATE=1")
+if(RUSTUP_TOOLCHAIN)
+    list(APPEND CLAMAV_RUSTUP_ENVIRONMENT "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}")
+endif()
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/.cargo/vendor")
     list(APPEND CARGO_ARGS "--offline")

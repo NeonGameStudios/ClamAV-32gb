@@ -61,12 +61,29 @@ static bool cli_bm_add_u64(uint64_t left, uint64_t right, uint64_t *result)
     return true;
 }
 
+cl_error_t cli_bm_pattern_table_size(uint32_t pattern_count, size_t element_size, size_t *bytes)
+{
+    if (bytes == NULL || element_size == 0)
+        return CL_EARG;
+
+    if ((uint64_t)pattern_count > (uint64_t)SIZE_MAX / (uint64_t)element_size ||
+        (uint64_t)pattern_count > (uint64_t)CLI_MAX_ALLOCATION / (uint64_t)element_size)
+        return CL_ERESOURCE;
+
+    *bytes = (size_t)pattern_count * element_size;
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_bm_addpatt(struct cli_matcher *root, struct cli_bm_patt *pattern, const char *offset)
 {
     uint16_t idx, i;
     const unsigned char *pt = pattern->pattern;
     struct cli_bm_patt *prev, *next = NULL;
     cl_error_t ret;
+    size_t pattern_table_size;
+
+    if (root->bm_patterns == UINT32_MAX)
+        return CL_EMEM;
 
     if (pattern->length < BM_MIN_LENGTH) {
         cli_errmsg("cli_bm_addpatt: Signature for %s is too short\n", pattern->virname);
@@ -141,7 +158,11 @@ cl_error_t cli_bm_addpatt(struct cli_matcher *root, struct cli_bm_patt *pattern,
     root->bm_suffix[idx]->cnt++;
 
     if (root->bm_offmode) {
-        root->bm_pattab = (struct cli_bm_patt **)MPOOL_REALLOC2(root->mempool, root->bm_pattab, (root->bm_patterns + 1) * sizeof(struct cli_bm_patt *));
+        if (cli_bm_pattern_table_size(root->bm_patterns + 1, sizeof(struct cli_bm_patt *), &pattern_table_size) != CL_SUCCESS) {
+            cli_errmsg("cli_bm_addpatt: BM pattern table exceeds allocation limits\n");
+            return CL_EMEM;
+        }
+        root->bm_pattab = (struct cli_bm_patt **)MPOOL_REALLOC2(root->mempool, root->bm_pattab, pattern_table_size);
         if (!root->bm_pattab) {
             cli_errmsg("cli_bm_addpatt: Can't allocate memory for root->bm_pattab\n");
             return CL_EMEM;
@@ -182,6 +203,7 @@ cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *dat
     unsigned int i;
     struct cli_bm_patt *patt;
     uint64_t match_offset;
+    size_t offset_table_size;
 
     if (!root->bm_patterns) {
         data->offtab = data->offset = NULL;
@@ -190,12 +212,16 @@ cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *dat
     }
 
     data->cnt = data->pos = 0;
-    data->offtab          = (uint64_t *)malloc(root->bm_patterns * sizeof(uint64_t));
+    if (cli_bm_pattern_table_size(root->bm_patterns, sizeof(uint64_t), &offset_table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_bm_initoff: BM offset table exceeds allocation limits\n");
+        return CL_EMEM;
+    }
+    data->offtab          = (uint64_t *)cli_max_malloc(offset_table_size);
     if (!data->offtab) {
         cli_errmsg("cli_bm_initoff: Can't allocate memory for data->offtab\n");
         return CL_EMEM;
     }
-    data->offset = (uint64_t *)malloc(root->bm_patterns * sizeof(uint64_t));
+    data->offset = (uint64_t *)cli_max_malloc(offset_table_size);
     if (!data->offset) {
         cli_errmsg("cli_bm_initoff: Can't allocate memory for data->offset\n");
         free(data->offtab);
@@ -218,7 +244,7 @@ cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *dat
                    cli_bm_add_u64(data->offset[patt->offset_min], patt->prefix_length, &match_offset)) {
             if (!data->cnt || (match_offset != data->offtab[data->cnt - 1])) {
                 data->offtab[data->cnt] = match_offset;
-                if (data->offtab[data->cnt] >= info->fsize)
+                if (data->offtab[data->cnt] >= (uint64_t)info->fsize)
                     continue;
                 data->cnt++;
             }
@@ -397,6 +423,8 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                 }
 
                 if (found && p->length + p->prefix_length == j) {
+                    uint64_t match_offset = offset + i - p->prefix_length - BM_MIN_LENGTH + BM_BLOCK_SIZE;
+
                     if (!offdata && (p->offset_min != CLI_OFF_ANY64)) {
                         if (p->offdata[0] != CLI_OFF_ABSOLUTE) {
                             if (!info) {
@@ -412,7 +440,7 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                             off_min = p->offset_min;
                             off_max = p->offset_max;
                         }
-                        off = offset + i - p->prefix_length - BM_MIN_LENGTH + BM_BLOCK_SIZE;
+                        off = match_offset;
                         if (off_min == CLI_OFF_NONE64 || off_max < off || off_min > off) {
                             p = p->next;
                             continue;
@@ -420,6 +448,8 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                     }
 
                     viruses_found += 1;
+                    if (ctx != NULL)
+                        cli_set_match_offset(ctx, match_offset);
                     if (virname) {
                         *virname = p->virname;
                         if (ctx != NULL && SCAN_ALLMATCHES) {
@@ -440,7 +470,7 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                         *patt = p;
 
                     cli_dbgmsg("cli_bm_scanbuff: signature %s matched at " STDu64 "\n", p->virname,
-                               offset + i - p->prefix_length - BM_MIN_LENGTH + BM_BLOCK_SIZE);
+                               match_offset);
 
                     if (ctx != NULL && !SCAN_ALLMATCHES)
                         return CL_VIRUS;

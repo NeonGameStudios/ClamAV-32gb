@@ -1,0 +1,5 @@
+attempt	mcp_request_id	result	interpretation
+direct-behavior-unsampled	req_82ab1182deb94832ab10620fedf62afd	5/5 assertions; harness exit 0	Direct FFI behavior mode passed before resource capture; retained log only, no independent resource sidecar.
+direct-failure-unsampled	req_da8cec28c87d46379a2637924e23f2c1	2/2 assertions; harness exit 0	Direct FFI resource-failure mode passed before resource capture; normalized API result 2 is separate from harness exit 0; retained log only, no independent resource sidecar.
+direct-no-hold	req_f7c1d01a1743473da96dde359215d164	resource sampler failed: largefile_procfs_tree_metrics.py: requested process root disappeared from procfs: 511193; capture exit 1	Harness assertions passed, but no process-tree resource row was emitted; unqualified as resource evidence.
+python-wrapper-no-hold	req_b3b26f1aefd14b0d961b3a3d5f343754	7 samples; sampler command exit 0	Trace sampled only the wrapper PID (process_count=1) and missed the short-lived C child; retained but superseded, not treated as harness resource evidence.

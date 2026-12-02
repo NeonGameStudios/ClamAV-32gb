@@ -602,7 +602,7 @@ typedef off_t (*clcb_pread)(void *handle, void *buf, size_t count, off_t offset)
  * @param handle        A handle that may be accessed using lseek + read.
  * @param offset        Initial offset to start scanning.
  * @param len           Length of the data from the start (not the offset).
- * @param pread_cb      A callback function to read data from the handle.
+ * @param pread_cb      A non-NULL callback function to read data from the handle.
  * @param use_aging     Set to a non-zero value to enable aging.
  * @return cl_fmap_t*   A map representing the handle interface.
  */
@@ -931,6 +931,7 @@ extern cl_error_t cl_scan_layer_get_last_alert(
 #define LAYER_ATTRIBUTES_RETYPED 0x4    /**< This layer is a re-scan of the parent layer but as a new type (e.g. using HandlerType). */
 #define LAYER_ATTRIBUTES_EMBEDDED 0x8   /**< This layer was found within the parent layer using FTM signatures \
                                          *   (e.g. like ZIP entries found within an executable). */
+#define LAYER_ATTRIBUTES_ZIP_CENTRAL 0x10 /**< This embedded ZIP layer was structurally admitted using its central directory. */
 
 /**
  * @brief Get the attributes of a scan layer.
@@ -1040,6 +1041,11 @@ typedef enum scan_callback {
  *         You might want to do this if you trust the hash or verified a digital signature.
  *         The rest of the scan will be skipped FOR THIS layer.
  *         For contained files, this does NOT mean that the parent or adjacent layers are trusted.
+ *
+ * @return Other CL_E* values
+ *
+ *         Callback failure. The scan is marked incomplete and the error is
+ *         propagated to the caller; it is not treated as a clean result.
  */
 typedef cl_error_t (*clcb_scan)(cl_scan_layer_t *layer, void *context);
 /**
@@ -1112,6 +1118,9 @@ extern void cl_engine_set_clcb_pre_cache(struct cl_engine *engine, clcb_pre_cach
  * @return                    CL_BREAK = Whitelisted by callback - file is skipped and marked as clean.
  * @return                    CL_VIRUS = Blacklisted by callback - file is skipped and marked as infected.
  *
+ * Any other CL_E* return is treated as a callback failure and propagated as a
+ * non-clean, incomplete scan result.
+ *
  * This deprecated callback requires one contiguous buffer for the complete
  * layer. Layers larger than ClamAV's bounded single-allocation limit are not
  * dispatched to it; the scan returns an explicit incomplete/error result.
@@ -1161,6 +1170,9 @@ extern void cl_engine_set_clcb_file_inspection(struct cl_engine *engine, clcb_fi
  * @return          CL_SUCCESS = File is scanned.
  * @return          CL_BREAK = Allowed by callback - file is skipped and marked as clean.
  * @return          CL_VIRUS = Blocked by callback - file is skipped and marked as infected.
+ *
+ * Any other CL_E* return is treated as a callback failure and propagated as a
+ * non-clean, incomplete scan result.
  */
 typedef cl_error_t (*clcb_pre_scan)(int fd, const char *type, void *context);
 /**
@@ -1192,6 +1204,9 @@ extern void cl_engine_set_clcb_pre_scan(struct cl_engine *engine, clcb_pre_scan 
  * @return          CL_SUCCESS = File is scanned.
  * @return          CL_BREAK = Allowed by callback - file is skipped and marked as clean.
  * @return          CL_VIRUS = Blocked by callback - file is skipped and marked as infected.
+ *
+ * Any other CL_E* return is treated as a callback failure and propagated as a
+ * non-clean, incomplete scan result.
  */
 typedef cl_error_t (*clcb_post_scan)(int fd, int result, const char *virname, void *context);
 /**
@@ -1774,6 +1789,17 @@ extern cl_error_t cl_scan_report_get_last_alert(
     const cl_scan_report_t *report,
     const char **alert_out);
 
+/**
+ * @brief Return the exact root-object offset for the retained last alert.
+ *
+ * `present_out` is false when the alert came from a parser/child object, from
+ * a detector without a stable byte coordinate, or when no alert was retained.
+ */
+extern cl_error_t cl_scan_report_get_last_alert_offset(
+    const cl_scan_report_t *report,
+    uint64_t *offset_out,
+    bool *present_out);
+
 extern cl_error_t cl_scan_report_get_target(
     const cl_scan_report_t *report,
     const char **target_out);
@@ -1792,7 +1818,9 @@ extern cl_error_t cl_scan_report_get_file_type(
 /**
  * @brief Serialize a report as a JSON object.
  *
- * The caller owns the returned string and must release it with free().
+ * The caller owns the returned string and must release it with free().  On
+ * json-c versions without unsigned integer support, this returns CL_EARG
+ * rather than emitting a negative value when a counter exceeds INT64_MAX.
  */
 extern cl_error_t cl_scan_report_to_json(
     const cl_scan_report_t *report,

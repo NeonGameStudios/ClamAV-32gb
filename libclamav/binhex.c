@@ -48,28 +48,65 @@ static const uint8_t hqxtbl[] = {
 
 #define BH_FLUSH_SZ (BUFSIZ - 256)
 
+static cl_error_t binhex_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t binhex_merge_cleanup_status(cl_error_t status,
+                                               cl_error_t cleanup_status)
+{
+    if (cleanup_status == CL_SUCCESS)
+        return status;
+    if ((status == CL_SUCCESS) || (status == CL_VERIFIED) ||
+        (status == CL_BREAK))
+        return cleanup_status;
+    return status;
+}
+
 static void binhex_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
+                                        cl_error_t cleanup_status,
                                         const char *reason)
 {
     if ((NULL == ctx) || (NULL == status))
         return;
 
     cli_mark_scan_incomplete(ctx, reason);
-    if ((*status == CL_SUCCESS) || (*status == CL_BREAK))
-        *status = CL_EUNLINK;
+    *status = binhex_merge_cleanup_status(*status, cleanup_status);
+}
+
+static cl_error_t binhex_reconcile_result(const cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_CLEAN || status == CL_SUCCESS) &&
+        ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+static uint32_t binhex_read_be32(const uint8_t *value)
+{
+    return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) |
+           ((uint32_t)value[2] << 8) | (uint32_t)value[3];
 }
 
 int cli_binhex(cli_ctx *ctx)
 {
-    fmap_t *map            = ctx->fmap;
+    fmap_t *map;
     const uint8_t *encoded = NULL;
     uint8_t decoded[BUFSIZ], spare_bits = 0, last_byte = 0, this_byte = 0, offset = 0;
-    size_t enc_done = 0, enc_todo = map->len;
+    size_t enc_done = 0, enc_todo;
     unsigned int dec_done = 0, chunksz = 0, chunkoff = 0;
     uint32_t datalen = 0, reslen = 0;
     uint64_t data_size = 0, resource_size = 0;
     uint64_t data_reserved = 0, resource_reserved = 0;
-    int in_data = 0, in_run = 0, datafd, resfd, ret = CL_CLEAN;
+    int in_data = 0, in_run = 0, datafd, resfd;
+    cl_error_t ret = CL_CLEAN;
     enum binhex_phase { IN_BANNER,
                         IN_HEADER,
                         IN_DATA,
@@ -79,16 +116,41 @@ int cli_binhex(cli_ctx *ctx)
     char *dname, *rname;
 
     cli_dbgmsg("in cli_binhex\n");
-    if (!map->len) return CL_CLEAN;
-
-    if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &dname, &datafd)) != CL_SUCCESS)
+    if (ctx == NULL) {
+        cli_dbgmsg("BinHex: passed context was NULL\n");
+        return CL_ENULLARG;
+    }
+    map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "BinHex input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+    enc_todo = map->len;
+    ret = binhex_checktimelimit(ctx, "BinHex inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
         return ret;
+    if (!map->len) {
+        cli_mark_scan_incomplete(ctx, "BinHex stream is empty");
+        return CL_EPARSE;
+    }
+
+    if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &dname, &datafd)) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "BinHex data temporary output could not be created");
+        return ret;
+    }
 
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &rname, &resfd)) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "BinHex resource temporary output could not be created");
         if (close(datafd) == -1)
-            binhex_note_cleanup_failure(ctx, &ret, "BinHex data temporary output could not be closed");
+            binhex_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                         "BinHex data temporary output could not be closed");
         if (cli_unlink(dname))
-            binhex_note_cleanup_failure(ctx, &ret, "BinHex data temporary output could not be removed");
+            binhex_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                         "BinHex data temporary output could not be removed");
         free(dname);
         return ret;
     }
@@ -97,28 +159,35 @@ int cli_binhex(cli_ctx *ctx)
 
     while (1) {
         uint8_t b;
+
+        ret = binhex_checktimelimit(ctx, "BinHex traversal reached the configured time limit");
+        if (ret != CL_SUCCESS)
+            break;
+
         if (!enc_todo || dec_done >= BH_FLUSH_SZ) {
             if (write_phase == IN_HEADER) {
-                uint32_t namelen = (uint32_t)decoded[0], hdrlen = 1 + namelen + 1 + 4 + 4 + 2;
+                uint32_t namelen = (uint32_t)decoded[0];
+                uint32_t hdrlen  = 1 + namelen + 1 + 4 + 4 + 2;
+                uint32_t header_end = hdrlen + 4 + 4 + 2;
                 if (!dec_done) {
                     cli_dbgmsg("cli_binhex: file is empty\n");
                     cli_mark_scan_incomplete(ctx, "BinHex stream ended before its header was decoded");
                     ret = CL_EPARSE;
                     break;
                 }
-                datalen = (decoded[hdrlen] << 24) | (decoded[hdrlen + 1] << 16) | (decoded[hdrlen + 2] << 8) | decoded[hdrlen + 3];
-                hdrlen += 4;
-                reslen = (decoded[hdrlen] << 24) | (decoded[hdrlen + 1] << 16) | (decoded[hdrlen + 2] << 8) | decoded[hdrlen + 3];
-                hdrlen += 4 + 2;
-                data_size            = datalen;
-                resource_size        = reslen;
-                decoded[namelen + 1] = 0;
-                if (dec_done <= hdrlen) {
+                if (dec_done <= header_end) {
                     cli_dbgmsg("cli_binhex: file too short for header\n");
                     cli_mark_scan_incomplete(ctx, "BinHex header was truncated");
                     ret = CL_EPARSE;
                     break;
                 }
+                datalen = binhex_read_be32(decoded + hdrlen);
+                hdrlen += 4;
+                reslen = binhex_read_be32(decoded + hdrlen);
+                hdrlen = header_end;
+                data_size            = datalen;
+                resource_size        = reslen;
+                decoded[namelen + 1] = 0;
                 if ((ret = cli_checklimits("cli_binhex(data)", ctx, datalen, 0, 0)) != CL_CLEAN)
                     break;
                 if ((ret = cli_checklimits("cli_binhex(resources)", ctx, reslen, 0, 0)) != CL_CLEAN)
@@ -133,6 +202,8 @@ int cli_binhex(cli_ctx *ctx)
                     break;
                 }
                 resource_reserved = resource_size;
+                if ((ret = binhex_checktimelimit(ctx, "BinHex output temporary admission reached the configured time limit")) != CL_SUCCESS)
+                    break;
                 cli_dbgmsg("cli_binhex: decoding '%s' - %u bytes of data to %s - %u bytes or resources to %s\n", decoded + 1, datalen, dname, reslen, rname);
                 memmove(decoded, &decoded[hdrlen], dec_done - hdrlen);
                 dec_done -= hdrlen;
@@ -142,7 +213,10 @@ int cli_binhex(cli_ctx *ctx)
                 unsigned int todo = MIN(dec_done, datalen);
                 datalen -= todo;
                 dec_done -= todo;
+                if ((ret = binhex_checktimelimit(ctx, "BinHex data fork output reached the configured time limit")) != CL_SUCCESS)
+                    break;
                 if (cli_writen(datafd, decoded, todo) != todo) {
+                    cli_mark_scan_incomplete(ctx, "BinHex data fork output could not be written completely");
                     ret = CL_EWRITE;
                     break;
                 }
@@ -150,11 +224,16 @@ int cli_binhex(cli_ctx *ctx)
                     write_phase++;
                     if (lseek(datafd, 0, SEEK_SET) == -1) {
                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+                        cli_mark_scan_incomplete(ctx, "BinHex data fork could not be rewound for nested scanning");
                         ret = CL_ESEEK;
                         break;
                     }
                     {
-                        cl_error_t scan_ret = cli_magic_scan_desc_type_reserved(datafd, dname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+                        cl_error_t scan_ret;
+
+                        if ((ret = binhex_checktimelimit(ctx, "BinHex data fork nested-scan handoff reached the configured time limit")) != CL_SUCCESS)
+                            break;
+                        scan_ret = cli_magic_scan_desc_type_reserved(datafd, dname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
                         if (scan_ret != CL_SUCCESS)
                             ret = scan_ret;
                     }
@@ -199,18 +278,26 @@ int cli_binhex(cli_ctx *ctx)
                 unsigned int todo = MIN(dec_done, reslen);
                 reslen -= todo;
                 dec_done -= todo;
+                if ((ret = binhex_checktimelimit(ctx, "BinHex resource fork output reached the configured time limit")) != CL_SUCCESS)
+                    break;
                 if (cli_writen(resfd, decoded, todo) != todo) {
+                    cli_mark_scan_incomplete(ctx, "BinHex resource fork output could not be written completely");
                     ret = CL_EWRITE;
                     break;
                 }
                 if (!reslen) {
                     if (lseek(resfd, 0, SEEK_SET) == -1) {
                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+                        cli_mark_scan_incomplete(ctx, "BinHex resource fork could not be rewound for nested scanning");
                         ret = CL_ESEEK;
                         break;
                     }
                     {
-                        cl_error_t scan_ret = cli_magic_scan_desc_type_reserved(resfd, rname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+                        cl_error_t scan_ret;
+
+                        if ((ret = binhex_checktimelimit(ctx, "BinHex resource fork nested-scan handoff reached the configured time limit")) != CL_SUCCESS)
+                            break;
+                        scan_ret = cli_magic_scan_desc_type_reserved(resfd, rname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
                         if (scan_ret != CL_SUCCESS)
                             ret = scan_ret;
                     }
@@ -297,8 +384,14 @@ int cli_binhex(cli_ctx *ctx)
             if (!this_byte)
                 this_byte = 0x90;
             else {
-                while (--this_byte)
+                while (--this_byte) {
+                    ret = binhex_checktimelimit(ctx, "BinHex run-length traversal reached the configured time limit");
+                    if (ret != CL_SUCCESS)
+                        break;
                     decoded[dec_done++] = last_byte;
+                }
+                if (ret != CL_SUCCESS)
+                    break;
                 continue;
             }
         } else if (this_byte == 0x90) {
@@ -310,14 +403,18 @@ int cli_binhex(cli_ctx *ctx)
     }
 
     if (close(datafd) == -1)
-        binhex_note_cleanup_failure(ctx, &ret, "BinHex data temporary output could not be closed");
+        binhex_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                     "BinHex data temporary output could not be closed");
     if (close(resfd) == -1)
-        binhex_note_cleanup_failure(ctx, &ret, "BinHex resource temporary output could not be closed");
+        binhex_note_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                     "BinHex resource temporary output could not be closed");
     if (!ctx->engine->keeptmp) {
         if (cli_unlink(dname))
-            binhex_note_cleanup_failure(ctx, &ret, "BinHex data temporary output could not be removed");
+            binhex_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                         "BinHex data temporary output could not be removed");
         if (cli_unlink(rname))
-            binhex_note_cleanup_failure(ctx, &ret, "BinHex resource temporary output could not be removed");
+            binhex_note_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                         "BinHex resource temporary output could not be removed");
     }
     if (data_reserved)
         cli_scan_release_temporary(ctx, data_reserved);
@@ -325,5 +422,5 @@ int cli_binhex(cli_ctx *ctx)
         cli_scan_release_temporary(ctx, resource_reserved);
     free(dname);
     free(rname);
-    return ret;
+    return binhex_reconcile_result(ctx, ret);
 }

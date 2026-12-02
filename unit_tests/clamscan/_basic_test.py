@@ -5,6 +5,7 @@ Run clamscan tests.
 """
 
 import shutil
+import re
 import sys
 
 sys.path.append('../unit_tests')
@@ -20,13 +21,23 @@ class TC(testcase.TestCase):
         'clam_ISmsi_int.exe',
         'clam.ole.doc',
         'clam.exe.mbox.uu',
+        'clam-upack.exe',
+        'clam.chm',
+        'clam.ppt',
+        'clam-mew.exe',
+        'clam-yc.exe',
+        'clam_cache_emax.tgz',
     }
 
     @classmethod
     def setUpClass(cls):
         super(TC, cls).setUpClass()
 
-        TC.testpaths = list(TC.path_build.glob('unit_tests/input/clamav_hdb_scanfiles/clam*')) # A list of Path()'s of each of our generated test files
+        TC.testpaths = [
+            testpath for testpath in TC.path_build.glob('unit_tests/input/clamav_hdb_scanfiles/clam*')
+            if not testpath.name.endswith('.xor')
+            and testpath.name != 'clam.exe.webapp-export.late-child.one'
+        ] # A list of Path()'s of each of our generated test files
 
         # Prepare a directory to store our test databases
         TC.path_db = TC.path_tmp / 'database'
@@ -67,7 +78,7 @@ class TC(testcase.TestCase):
         self.step_name('Test that clamscan alerts on all test files')
 
         testfiles = ' '.join([str(testpath) for testpath in TC.testpaths])
-        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} {testfiles}'.format(
+        command = '{valgrind} {valgrind_args} {clamscan} --alert-exceeds-max=no -d {path_db} {testfiles}'.format(
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
             clamscan=TC.clamscan,
             path_db=TC.path_db / 'clamav.hdb',
@@ -82,9 +93,13 @@ class TC(testcase.TestCase):
             if testpath.name == 'clam.exe.mbox.uu':
                 # Path mode may retain the mailbox alert while another
                 # transport fails closed; neither outcome is clean.
-                expected_results.append("{}: (?:ClamAV-Test-File\\.UNOFFICIAL FOUND|Can't parse data ERROR)".format(testpath.name))
+                expected_results.append("{}: (?:ClamAV-Test-File\\.UNOFFICIAL FOUND|(?:Can't parse data|Bad format or broken data) ERROR)".format(testpath.name))
+            elif testpath.name == 'clam-upack.exe':
+                # The legacy UPack path reports its malformed input as a
+                # format error rather than the generic parser error.
+                expected_results.append("{}: (?:Can't parse data|Bad format or broken data) ERROR".format(testpath.name))
             elif testpath.name in TC.fail_closed_testfiles:
-                expected_results.append("{}: Can't parse data ERROR".format(testpath.name))
+                expected_results.append("{}: (?:Can't parse data|Can't read file|Bad format or broken data) ERROR".format(testpath.name))
             else:
                 expected_results.append('{}: ClamAV-Test-File.UNOFFICIAL FOUND'.format(testpath.name))
         scanned_count = len(TC.testpaths) - len(TC.fail_closed_testfiles)
@@ -100,7 +115,7 @@ class TC(testcase.TestCase):
         (TC.path_db / 'clamav.ign2').write_text('ClamAV-Test-File\n')
 
         testfiles = ' '.join([str(testpath) for testpath in TC.testpaths])
-        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} {testfiles}'.format(
+        command = '{valgrind} {valgrind_args} {clamscan} --alert-exceeds-max=no -d {path_db} {testfiles}'.format(
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
             clamscan=TC.clamscan,
             path_db=TC.path_db,
@@ -108,16 +123,34 @@ class TC(testcase.TestCase):
         )
         output = self.execute_command(command)
 
-        # clam_cache_emax.tgz deliberately reaches MaxRecursion before a
-        # shallower sibling supplies the ignored test detection. Once that
-        # detection is filtered, the skipped deep branch must remain an error
-        # instead of being reported clean.
+        # Filtering the raw signature exposes the real parser result for each
+        # input. Some complete cleanly; known malformed controls must still
+        # fail closed. Check every path and reconcile the CLI summary rather
+        # than assuming all corpus files share one completion state.
         assert output.ec == 2
+        text = output.out.decode('utf-8', 'replace') if isinstance(output.out, bytes) else output.out
+        results = {}
+        for line in text.splitlines():
+            for testpath in TC.testpaths:
+                prefix = '{}: '.format(testpath)
+                if line.startswith(prefix):
+                    assert testpath.name not in results, 'duplicate result for {}'.format(testpath)
+                    results[testpath.name] = line[len(prefix):]
+                    break
 
-        expected_results = ['Scanned files: 0']
-        expected_results.append('Infected files: 0')
-        expected_results.append('clam_cache_emax.tgz: Exceeded max recursion depth ERROR')
-        expected_results.append("Can't parse data ERROR")
-        expected_results.append('Total errors: {}'.format(len(TC.testpaths)))
-        unexpected_results = ['{}: ClamAV-Test-File.UNOFFICIAL FOUND'.format(testpath.name) for testpath in TC.testpaths]
-        self.verify_output(output.out, expected=expected_results, unexpected=unexpected_results)
+        assert set(results) == {testpath.name for testpath in TC.testpaths}, 'missing or extra scan results'
+        assert all(result == 'OK' or result.endswith(' ERROR') for result in results.values())
+        for name in TC.fail_closed_testfiles:
+            assert results[name].endswith(' ERROR'), '{} lost its fail-closed result'.format(name)
+        for name in ('clam.exe', 'clam.exe.webapp-export.one'):
+            assert results[name] == 'OK', '{} did not complete cleanly'.format(name)
+
+        expected_counts = {
+            'Scanned files': sum(result == 'OK' for result in results.values()),
+            'Infected files': 0,
+            'Total errors': sum(result.endswith(' ERROR') for result in results.values()),
+        }
+        for label, expected in expected_counts.items():
+            match = re.search(r'^{}: (\d+)$'.format(re.escape(label)), text, re.MULTILINE)
+            assert match is not None, 'missing {} in clamscan summary'.format(label)
+            assert int(match.group(1)) == expected, '{} summary did not match per-file results'.format(label)

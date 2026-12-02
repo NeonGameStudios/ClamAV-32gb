@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "purpose": "Single bounded source-bound exact-size PCRE/RSS requalification; not overall release qualification.",
+  "source": {
+    "manifest_sha256": "c9268d0b58fbc2c1f073ae7a37862aa3a8e9737813a87ed7497066807e5e03ff",
+    "package_sha256": "9d9564ad6eddba2803a674244bbc32609429a5eea432767d01b862a79f055922",
+    "scanner_path": "/qualification/clamav32gb-v4-fmapabi-repair-20261006/build-fmapabi-release/clamscan/clamscan",
+    "scanner_sha256": "015ffe7c264b8af79fa6142d06e43638967f81327adebf64b1c606de9fac53aa",
+    "build_identity_sha256": "d003532d6c45c295fe9c8f3672afae3d55b056f94fec1b1f3292fed3f8e503a8"
+  },
+  "fixture": {
+    "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+    "bytes": 34359738368,
+    "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "hash_status": "recorded in prior source-bound receipt; this run checks exact size, avoids a second full 32-GiB hash read"
+  },
+  "seccomp": {
+    "baseline": "Moby profiles/seccomp v0.1.0 default.json",
+    "baseline_url": "https://raw.githubusercontent.com/moby/profiles/seccomp/v0.1.0/seccomp/default.json",
+    "baseline_sha256": "614a10576200907b151a3d6dfc6f6dcbe13b38fb7f8ac3ae7db5cfa1ffaed57d",
+    "custom_profile_path": "/tmp/clamav-qualification-disk-lv-v1/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/seccomp-userfaultfd-v010.json",
+    "custom_profile_sha256": "d32813942626321b8d0dec02484d3748003fe75b8a9267cdea91157b3b38835b",
+    "delta": "exactly one syscall rule; userfaultfd allowed only when arg0 == O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY (526337 / 0x80801); all remaining rules equal baseline"
+  },
+  "container": {
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "pull": "never",
+    "network": "none",
+    "read_only_rootfs": true,
+    "user": "1000:1000",
+    "memory_bytes": 42949672960,
+    "memory_swap_bytes": 42949672960,
+    "tmpfs": "/tmp 512 MiB rw,noexec,nosuid,nodev",
+    "pids_limit": 128,
+    "cap_add": [],
+    "default_capabilities": "unchanged; no additions",
+    "host_pid_namespace": false,
+    "privileged": false,
+    "restart_policy": "no",
+    "auto_remove": false
+  },
+  "mounts": [
+    {
+      "source": "/tmp/clamav-qualification-disk-lv-v1",
+      "destination": "/qualification",
+      "read_only": true
+    },
+    {
+      "source": "/tmp/clamav-qualification-disk-lv-v1/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2",
+      "destination": "/qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2",
+      "read_only": false
+    }
+  ],
+  "roadmap_limits": {
+    "whole_workload_rss_kb": 33554432,
+    "pcre_phase_rss_kb": 41943040,
+    "post_pcre_rss_kb_strictly_less_than": 12582912,
+    "max_filesize_bytes": 34359738368,
+    "max_scansize_bytes": 68719476736,
+    "max_matcher_work_bytes": 274877906944,
+    "max_temporary_bytes": 68719476736,
+    "max_contiguous_bytes": 34359738368,
+    "max_pcre_subject_bytes": 34359738368,
+    "max_scantime_ms": 14400000,
+    "max_files": 10000,
+    "max_recursion": 17
+  },
+  "cases": [
+    "matcher:pcre:full-subject-tail",
+    "matcher:pcre:full-subject-release"
+  ],
+  "safety": "Does not alter existing containers, Docker daemon, host sysctls, host networking, or source/build/fixture. Test evidence writes only within this new attempt directory. Stopped test containers retained for review. Attempt 1 exited in argparse before clamscan launch; it remains preserved separately."
+}

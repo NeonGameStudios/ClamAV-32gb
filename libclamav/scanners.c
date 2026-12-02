@@ -25,6 +25,7 @@
 
 #ifndef _WIN32
 #include <sys/time.h>
+#include <time.h>
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -61,6 +62,8 @@
 #include "matcher-ac.h"
 #include "matcher-bm.h"
 #include "matcher.h"
+#include "deferred-root.h"
+#include "deferred-zip.h"
 #include "ole2_extract.h"
 #include "vba_extract.h"
 #include "xlm_extract.h"
@@ -68,7 +71,7 @@
 #include "mbox.h"
 #include "libmspack.h"
 #include "pe.h"
-#include "elf.h"
+#include "clamav_elf.h"
 #include "filetypes.h"
 #include "htmlnorm.h"
 #include "untar.h"
@@ -93,9 +96,17 @@
 #include "ishield.h"
 #include "7z_iface.h"
 #include "fmap.h"
+#include "r89-pcre-trace.h"
+#include "ram_owned_input.h"
+#include <openssl/evp.h>
+#ifdef C_LINUX
+#include <sys/vfs.h>
+#endif
 #include "cache.h"
 #include "events.h"
 #include "swf.h"
+#include "bmp.h"
+#include "jp2.h"
 #include "jpeg.h"
 #include "gif.h"
 #include "png.h"
@@ -126,13 +137,64 @@
 #include <fcntl.h>
 #include <string.h>
 
+cl_error_t cli_merge_cleanup_status(cl_error_t status, cl_error_t cleanup_status)
+{
+    if (cleanup_status == CL_SUCCESS)
+        return status;
+    if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
+        return cleanup_status;
+    return status;
+}
+
 static cl_error_t cli_cleanup_compressed_temp(cli_ctx *ctx, int *fd, char *tempfile,
                                               cl_error_t status, uint64_t temporary_reserved,
                                               const char *close_reason,
                                               const char *remove_reason);
 
+static cl_error_t cli_write_temp_output(cli_ctx *ctx, int fd, const void *data, size_t bytes,
+                                        const char *time_reason, const char *write_reason);
+
 static cl_error_t cli_magic_scan_dir_internal(const char *dir, cli_ctx *ctx, uint32_t attributes,
                                               bool temporary_already_reserved);
+
+static cl_error_t cli_magic_scan_validate_recursion_state(cli_ctx *ctx, const char *who)
+{
+    if (ctx == NULL)
+        return CL_ENULLARG;
+
+    if (ctx->recursion_stack == NULL || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_mark_scan_incomplete(ctx, "scan recursion state is unavailable");
+        cli_dbgmsg("%s: scan recursion state is unavailable\n", who);
+        return CL_ENULLARG;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_magic_scan_validate_options(cli_ctx *ctx, const char *who)
+{
+    if (ctx == NULL || ctx->options == NULL) {
+        if (ctx != NULL && ctx->options == NULL)
+            cli_errmsg("%s: CRITICAL: options == NULL\n", who);
+        return CL_ENULLARG;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_magic_scan_validate_dconf(cli_ctx *ctx, const char *who)
+{
+    if (ctx == NULL || ctx->dconf == NULL) {
+        if (ctx != NULL && ctx->dconf == NULL) {
+            cli_mark_scan_incomplete(ctx, "scan dynamic configuration is unavailable");
+            cli_dbgmsg("%s: scan dynamic configuration is unavailable\n", who);
+        }
+        return CL_ENULLARG;
+    }
+
+    return CL_SUCCESS;
+}
 
 static cl_error_t cli_magic_scan_file_reserved(const char *filename, cli_ctx *ctx,
                                                 const char *original_name, uint32_t attributes)
@@ -152,8 +214,7 @@ done:
     if (fd >= 0) {
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "reserved temporary directory file could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-                ret = CL_EREAD;
+            ret = cli_merge_cleanup_status(ret, CL_EREAD);
         }
     }
 
@@ -174,8 +235,20 @@ static cl_error_t cli_magic_scan_dir_internal(const char *dir, cli_ctx *ctx, uin
     STATBUF statbuf;
     char *fname = NULL;
 
-    if (dir == NULL || ctx == NULL)
+    if (dir == NULL || ctx == NULL || ctx->engine == NULL)
         return CL_ENULLARG;
+
+    status = cli_magic_scan_validate_recursion_state(ctx, "cli_magic_scan_dir");
+    if (status != CL_SUCCESS)
+        goto done;
+
+    status = cli_magic_scan_validate_options(ctx, "cli_magic_scan_dir");
+    if (status != CL_SUCCESS)
+        goto done;
+
+    status = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan_dir");
+    if (status != CL_SUCCESS)
+        goto done;
 
     if ((dd = opendir(dir)) != NULL) {
         while (1) {
@@ -248,8 +321,7 @@ done:
     if (NULL != dd) {
         if (closedir(dd) != 0) {
             cli_mark_scan_incomplete(ctx, "temporary scan directory could not be closed");
-            if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
         }
     }
     if (NULL != fname) {
@@ -301,6 +373,19 @@ static cl_error_t cli_rar_error_to_scan_result(cl_unrar_error_t unrar_ret)
             return CL_EMEM;
         case UNRAR_EOPEN:
             return CL_EOPEN;
+        case UNRAR_ECREATE:
+            return CL_ECREAT;
+        case UNRAR_ECLOSE:
+            /* The backend uses one close status for extracted output and the
+             * archive handle. There is no public CL_ECLOSE, so preserve it as
+             * an explicit I/O failure rather than a generic format error. */
+            return CL_EWRITE;
+        case UNRAR_EREAD:
+            return CL_EREAD;
+        case UNRAR_EWRITE:
+            return CL_EWRITE;
+        case UNRAR_EOUTPUT:
+            return CL_EUNPACK;
         case UNRAR_ENCRYPTED:
             return CL_EUNPACK;
         case UNRAR_BREAK:
@@ -309,13 +394,2424 @@ static cl_error_t cli_rar_error_to_scan_result(cl_unrar_error_t unrar_ret)
             return CL_SUCCESS;
         case UNRAR_ERR:
         default:
-            return CL_EFORMAT;
+            return CL_EPARSE; /* UNRAR_ERR is a generic malformed/incomplete backend result. */
     }
+}
+
+static cl_error_t cli_rar_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t cli_rar_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+#define RAR_COMMENT_WRITE_CHUNK (64U * 1024U)
+
+static cl_error_t cli_rar_write_comment(cli_ctx *ctx, int fd, const char *comment, uint32_t comment_size)
+{
+    uint32_t offset = 0;
+
+    while (offset < comment_size) {
+        uint32_t remaining = comment_size - offset;
+        size_t chunk       = (remaining > RAR_COMMENT_WRITE_CHUNK) ? RAR_COMMENT_WRITE_CHUNK : (size_t)remaining;
+        cl_error_t status  = cli_rar_checktimelimit(ctx, "RAR archive comment output reached the configured time limit");
+
+        if (status != CL_SUCCESS)
+            return status;
+        if (cli_writen(fd, comment + offset, chunk) != chunk) {
+            cli_mark_scan_incomplete(ctx, "RAR archive comment could not be written completely");
+            return CL_EWRITE;
+        }
+        offset += (uint32_t)chunk;
+    }
+
+    return cli_rar_checktimelimit(ctx, "RAR archive comment output reached the configured time limit");
+}
+
+static int cli_rar_progress_callback(void *opaque)
+{
+    return cli_rar_checktimelimit((cli_ctx *)opaque, "RAR decoder reached the configured time limit") != CL_SUCCESS;
+}
+
+static cl_error_t cli_rar_skip_file_with_deadline(void *hArchive, cli_ctx *ctx)
+{
+    cl_unrar_error_t unrar_ret;
+    cl_error_t status;
+
+    status = cli_rar_checktimelimit(ctx, "RAR member skip reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
+    unrar_ret = cli_unrar_skip_file_ex(hArchive, cli_rar_progress_callback, ctx);
+    status    = cli_rar_checktimelimit(ctx, "RAR member skip reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
+    return cli_rar_error_to_scan_result(unrar_ret);
+}
+
+static cl_error_t cli_rar_skip_failure_to_scan_result(cl_error_t skip_status)
+{
+    /* Decoder-side read, write, allocation, and output failures are
+     * operational failures and must not be relabeled as generic format
+     * errors. CL_BREAK while skipping a declared member means the archive
+     * ended before that member was consumed, so retain the parse disposition
+     * for that one decoder result. */
+    if (skip_status == CL_BREAK)
+        return CL_EFORMAT;
+
+    return skip_status;
+}
+
+static cl_error_t cli_ai_model_malformed(cli_ctx *ctx, const char *reason)
+{
+    cli_mark_scan_incomplete(ctx, reason);
+    return CL_EPARSE;
+}
+
+static cl_error_t cli_ai_model_read(cli_ctx *ctx, uint64_t *offset, void *buffer, size_t size)
+{
+    uint64_t file_len;
+    size_t native_offset;
+    cl_error_t status;
+
+    if (ctx == NULL || ctx->fmap == NULL || offset == NULL || (buffer == NULL && size != 0))
+        return CL_ENULLARG;
+
+    file_len = (uint64_t)ctx->fmap->len;
+    if (*offset > file_len || (uint64_t)size > file_len - *offset)
+        return cli_ai_model_malformed(ctx, "AI model header or metadata is truncated");
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        return status;
+
+    native_offset = (size_t)*offset;
+    {
+        size_t bytes_read = fmap_readn(ctx->fmap, buffer, native_offset, size);
+
+        if (bytes_read == (size_t)-1) {
+            cli_mark_scan_incomplete(ctx, "AI model input backing read failed");
+            return CL_EREAD;
+        }
+        if (bytes_read != size)
+            return cli_ai_model_malformed(ctx, "AI model input could not be read completely");
+    }
+
+    *offset += (uint64_t)size;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_skip(cli_ctx *ctx, uint64_t *offset, uint64_t size)
+{
+    uint8_t buffer[4096];
+    uint64_t file_len;
+    cl_error_t status;
+    size_t chunk;
+    size_t bytes_read;
+
+    if (ctx == NULL || ctx->fmap == NULL || offset == NULL)
+        return CL_ENULLARG;
+
+    file_len = (uint64_t)ctx->fmap->len;
+    if (*offset > file_len || size > file_len - *offset)
+        return cli_ai_model_malformed(ctx, "AI model header or metadata is truncated");
+
+    while (size != 0) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            return status;
+
+        chunk = size > sizeof(buffer) ? sizeof(buffer) : (size_t)size;
+        bytes_read = fmap_readn(ctx->fmap, buffer, (size_t)*offset, chunk);
+        if (bytes_read == (size_t)-1) {
+            cli_mark_scan_incomplete(ctx, "AI model skipped backing read failed");
+            return CL_EREAD;
+        }
+        if (bytes_read != chunk)
+            return cli_ai_model_malformed(ctx, "AI model skipped input could not be read completely");
+
+        *offset += (uint64_t)bytes_read;
+        size -= (uint64_t)bytes_read;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_get_u32(cli_ctx *ctx, uint64_t *offset, uint32_t *value)
+{
+    uint8_t bytes[sizeof(uint32_t)];
+    cl_error_t status;
+
+    status = cli_ai_model_read(ctx, offset, bytes, sizeof(bytes));
+    if (status != CL_SUCCESS)
+        return status;
+
+    *value = ((uint32_t)bytes[0]) |
+             ((uint32_t)bytes[1] << 8) |
+             ((uint32_t)bytes[2] << 16) |
+             ((uint32_t)bytes[3] << 24);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_get_u64(cli_ctx *ctx, uint64_t *offset, uint64_t *value)
+{
+    uint8_t bytes[sizeof(uint64_t)];
+    cl_error_t status;
+    unsigned int i;
+
+    status = cli_ai_model_read(ctx, offset, bytes, sizeof(bytes));
+    if (status != CL_SUCCESS)
+        return status;
+
+    *value = 0;
+    for (i = 0; i < sizeof(bytes); i++)
+        *value |= (uint64_t)bytes[i] << (i * 8);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_skip_gguf_value(cli_ctx *ctx, uint64_t *offset,
+                                                uint32_t value_type, unsigned int depth)
+{
+    cl_error_t status;
+    uint64_t size;
+    uint64_t count;
+    uint32_t element_type;
+    uint64_t i;
+
+    if (depth > 32)
+        return cli_ai_model_malformed(ctx, "GGUF metadata array nesting is too deep");
+
+    switch (value_type) {
+        case 0: /* UINT8 */
+        case 1: /* INT8 */
+        case 7: /* BOOL */
+            return cli_ai_model_skip(ctx, offset, 1);
+
+        case 2: /* UINT16 */
+        case 3: /* INT16 */
+            return cli_ai_model_skip(ctx, offset, 2);
+
+        case 4: /* UINT32 */
+        case 5: /* INT32 */
+        case 6: /* FLOAT32 */
+            return cli_ai_model_skip(ctx, offset, 4);
+
+        case 8: /* STRING */
+            status = cli_ai_model_get_u64(ctx, offset, &size);
+            if (status != CL_SUCCESS)
+                return status;
+            return cli_ai_model_skip(ctx, offset, size);
+
+        case 9: /* ARRAY */
+            status = cli_ai_model_get_u32(ctx, offset, &element_type);
+            if (status != CL_SUCCESS)
+                return status;
+            /* Validate the element type even for an empty array. Without
+             * this check, an invalid type is only reached through the loop
+             * below and a zero-count array can make malformed metadata look
+             * structurally complete. */
+            if (element_type > 12)
+                return cli_ai_model_malformed(ctx, "GGUF metadata array element type is invalid");
+            status = cli_ai_model_get_u64(ctx, offset, &count);
+            if (status != CL_SUCCESS)
+                return status;
+
+            /* Every GGUF scalar consumes at least one byte. This preflight
+             * prevents a hostile count from turning into an unbounded loop. */
+            if (count > (uint64_t)ctx->fmap->len - *offset)
+                return cli_ai_model_malformed(ctx, "GGUF metadata array exceeds the input");
+
+            for (i = 0; i < count; i++) {
+                status = cli_ai_model_skip_gguf_value(ctx, offset, element_type, depth + 1);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            return CL_SUCCESS;
+
+        case 10: /* UINT64 */
+        case 11: /* INT64 */
+        case 12: /* FLOAT64 */
+            return cli_ai_model_skip(ctx, offset, 8);
+
+        default:
+            return cli_ai_model_malformed(ctx, "GGUF metadata value type is invalid");
+    }
+}
+
+/* Return the GGML storage geometry for the GGUF tensor types that this
+ * structural parser can validate without decoding model payloads. The byte
+ * count is per quantization block, not per element. */
+static int cli_ai_model_gguf_tensor_format(uint32_t tensor_type,
+                                           uint32_t *block_size,
+                                           uint32_t *block_bytes)
+{
+    if (!block_size || !block_bytes)
+        return 0;
+
+    switch (tensor_type) {
+        case 0:  /* F32 */
+            *block_size = 1;
+            *block_bytes = 4;
+            break;
+        case 1:  /* F16 */
+            *block_size = 1;
+            *block_bytes = 2;
+            break;
+        case 2:  /* Q4_0 */
+            *block_size = 32;
+            *block_bytes = 18;
+            break;
+        case 3:  /* Q4_1 */
+            *block_size = 32;
+            *block_bytes = 20;
+            break;
+        case 6:  /* Q5_0 */
+            *block_size = 32;
+            *block_bytes = 22;
+            break;
+        case 7:  /* Q5_1 */
+            *block_size = 32;
+            *block_bytes = 24;
+            break;
+        case 8:  /* Q8_0 */
+            *block_size = 32;
+            *block_bytes = 34;
+            break;
+        case 9:  /* Q8_1 */
+            *block_size = 32;
+            *block_bytes = 36;
+            break;
+        case 10: /* Q2_K */
+            *block_size = 256;
+            *block_bytes = 84;
+            break;
+        case 11: /* Q3_K */
+            *block_size = 256;
+            *block_bytes = 110;
+            break;
+        case 12: /* Q4_K */
+            *block_size = 256;
+            *block_bytes = 144;
+            break;
+        case 13: /* Q5_K */
+            *block_size = 256;
+            *block_bytes = 176;
+            break;
+        case 14: /* Q6_K */
+            *block_size = 256;
+            *block_bytes = 210;
+            break;
+        case 15: /* Q8_K */
+            *block_size = 256;
+            *block_bytes = 292;
+            break;
+        case 16: /* IQ2_XXS */
+            *block_size = 256;
+            *block_bytes = 66;
+            break;
+        case 17: /* IQ2_XS */
+            *block_size = 256;
+            *block_bytes = 74;
+            break;
+        case 18: /* IQ3_XXS */
+            *block_size = 256;
+            *block_bytes = 98;
+            break;
+        case 19: /* IQ1_S */
+            *block_size = 256;
+            *block_bytes = 50;
+            break;
+        case 20: /* IQ4_NL */
+            *block_size = 32;
+            *block_bytes = 18;
+            break;
+        case 21: /* IQ3_S */
+            *block_size = 256;
+            *block_bytes = 110;
+            break;
+        case 22: /* IQ2_S */
+            *block_size = 256;
+            *block_bytes = 82;
+            break;
+        case 23: /* IQ4_XS */
+            *block_size = 256;
+            *block_bytes = 136;
+            break;
+        case 24: /* I8 */
+            *block_size = 1;
+            *block_bytes = 1;
+            break;
+        case 25: /* I16 */
+            *block_size = 1;
+            *block_bytes = 2;
+            break;
+        case 26: /* I32 */
+            *block_size = 1;
+            *block_bytes = 4;
+            break;
+        case 27: /* I64 */
+        case 28: /* F64 */
+            *block_size = 1;
+            *block_bytes = 8;
+            break;
+        case 29: /* IQ1_M */
+            *block_size = 256;
+            *block_bytes = 56;
+            break;
+        case 30: /* BF16 */
+            *block_size = 1;
+            *block_bytes = 2;
+            break;
+        case 34: /* TQ1_0 */
+            *block_size = 256;
+            *block_bytes = 54;
+            break;
+        case 35: /* TQ2_0 */
+            *block_size = 256;
+            *block_bytes = 66;
+            break;
+        case 39: /* MXFP4 */
+            *block_size = 32;
+            *block_bytes = 17;
+            break;
+        case 40: /* NVFP4 */
+            *block_size = 64;
+            *block_bytes = 36;
+            break;
+        case 41: /* Q1_0 */
+            *block_size = 128;
+            *block_bytes = 18;
+            break;
+        case 42: /* Q2_0 */
+            *block_size = 64;
+            *block_bytes = 18;
+            break;
+        default:
+            return 0;
+    }
+    return 1;
+}
+
+/* TFLite stores a Model table in a FlatBuffer with the four-byte file
+ * identifier "TFL3" at offset four.  Validate the container topology without
+ * materializing model weights.  The generic table walk deliberately limits
+ * itself to the Model table and its direct table vectors; the tensor and
+ * operator payloads remain opaque to this structural parser and are still
+ * covered by the mandatory outer matcher. */
+#define CLI_AI_MODEL_TFLITE_MAX_TABLES       1048576U
+#define CLI_AI_MODEL_TFLITE_MAX_TENSOR_TYPE 22U
+
+typedef struct cli_ai_model_tflite_validator {
+    cli_ctx *ctx;
+    uint64_t file_len;
+    uint32_t tables;
+} cli_ai_model_tflite_validator_t;
+
+typedef struct cli_ai_model_tflite_table {
+    uint64_t offset;
+    uint64_t vtable_offset;
+    uint16_t vtable_size;
+    uint16_t object_size;
+} cli_ai_model_tflite_table_t;
+
+static cl_error_t cli_ai_model_tflite_string(cli_ai_model_tflite_validator_t *validator,
+                                              uint64_t field_offset);
+
+static cl_error_t cli_ai_model_tflite_get_u16(cli_ctx *ctx, uint64_t *offset, uint16_t *value)
+{
+    uint8_t bytes[sizeof(uint16_t)];
+    cl_error_t status;
+
+    status = cli_ai_model_read(ctx, offset, bytes, sizeof(bytes));
+    if (status != CL_SUCCESS)
+        return status;
+
+    *value = (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_get_u32(cli_ctx *ctx, uint64_t *offset, uint32_t *value)
+{
+    uint8_t bytes[sizeof(uint32_t)];
+    cl_error_t status;
+
+    status = cli_ai_model_read(ctx, offset, bytes, sizeof(bytes));
+    if (status != CL_SUCCESS)
+        return status;
+
+    *value = ((uint32_t)bytes[0]) |
+             ((uint32_t)bytes[1] << 8) |
+             ((uint32_t)bytes[2] << 16) |
+             ((uint32_t)bytes[3] << 24);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_uoffset(cli_ctx *ctx,
+                                               uint64_t file_len,
+                                               uint64_t field_offset,
+                                               uint64_t *target)
+{
+    uint64_t offset = field_offset;
+    uint32_t relative;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_get_u32(ctx, &offset, &relative);
+    if (status != CL_SUCCESS)
+        return status;
+    if (relative == 0) {
+        *target = 0;
+        return CL_SUCCESS;
+    }
+    if ((uint64_t)relative > file_len - field_offset)
+        return cli_ai_model_malformed(ctx, "TFLite FlatBuffer offset exceeds the input");
+
+    *target = field_offset + (uint64_t)relative;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_table(cli_ai_model_tflite_validator_t *validator,
+                                             uint64_t table_offset,
+                                             cli_ai_model_tflite_table_t *table)
+{
+    uint64_t offset;
+    uint32_t raw_vtable_offset;
+    uint16_t field_offset;
+    uint16_t i;
+    cl_error_t status;
+
+    if (!validator || !table)
+        return CL_ENULLARG;
+    if (validator->tables >= CLI_AI_MODEL_TFLITE_MAX_TABLES)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer table count exceeds the parser limit");
+    validator->tables++;
+
+    if (table_offset > validator->file_len || validator->file_len - table_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer table is truncated");
+
+    offset = table_offset;
+    status = cli_ai_model_tflite_get_u32(validator->ctx, &offset, &raw_vtable_offset);
+    if (status != CL_SUCCESS)
+        return status;
+
+    /* FlatBuffers stores a positive backwards vtable distance. Treating its
+     * raw word as a signed delta can reinterpret bytes after the table. */
+    if (raw_vtable_offset == 0 || (uint64_t)raw_vtable_offset > table_offset)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer vtable offset is invalid");
+    table->offset        = table_offset;
+    table->vtable_offset = table_offset - (uint64_t)raw_vtable_offset;
+    offset               = table->vtable_offset;
+    status               = cli_ai_model_tflite_get_u16(validator->ctx, &offset, &table->vtable_size);
+    if (status != CL_SUCCESS)
+        return status;
+    status = cli_ai_model_tflite_get_u16(validator->ctx, &offset, &table->object_size);
+    if (status != CL_SUCCESS)
+        return status;
+
+    if (table->vtable_size < 4 || (table->vtable_size & 1U) != 0 ||
+        (uint64_t)table->vtable_size > table->offset - table->vtable_offset ||
+        (uint64_t)table->vtable_size > validator->file_len - table->vtable_offset)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer vtable is invalid");
+    if (table->object_size < sizeof(uint32_t) ||
+        (uint64_t)table->object_size > validator->file_len - table->offset)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer table size is invalid");
+
+    for (i = 4; i < table->vtable_size; i += sizeof(uint16_t)) {
+        offset = table->vtable_offset + i;
+        status = cli_ai_model_tflite_get_u16(validator->ctx, &offset, &field_offset);
+        if (status != CL_SUCCESS)
+            return status;
+        if (field_offset != 0 &&
+            (field_offset < sizeof(uint32_t) || field_offset >= table->object_size))
+            return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer field offset is outside its table");
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_field(cli_ctx *ctx,
+                                             const cli_ai_model_tflite_table_t *table,
+                                             uint16_t field_index,
+                                             uint64_t *field_offset,
+                                             bool *present)
+{
+    uint64_t entry_offset;
+    uint16_t vtable_field_offset;
+    cl_error_t status;
+
+    if (!ctx || !table || !field_offset || !present)
+        return CL_ENULLARG;
+    *present = false;
+    entry_offset = (uint64_t)field_index * sizeof(uint16_t) + sizeof(uint32_t);
+    if (entry_offset + sizeof(uint16_t) > table->vtable_size)
+        return CL_SUCCESS;
+
+    entry_offset += table->vtable_offset;
+    status = cli_ai_model_tflite_get_u16(ctx, &entry_offset, &vtable_field_offset);
+    if (status != CL_SUCCESS)
+        return status;
+    if (vtable_field_offset == 0)
+        return CL_SUCCESS;
+    if ((uint64_t)vtable_field_offset > (uint64_t)table->object_size - sizeof(uint32_t))
+        return cli_ai_model_malformed(ctx, "TFLite FlatBuffer field value exceeds its table");
+
+    *field_offset = table->offset + vtable_field_offset;
+    *present      = true;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_vector(cli_ai_model_tflite_validator_t *validator,
+                                              uint64_t field_offset,
+                                              uint32_t element_width,
+                                              bool table_elements,
+                                              uint32_t *count_out)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint32_t count;
+    uint32_t i;
+    cl_error_t status;
+
+    if (element_width == 0)
+        return CL_ENULLARG;
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS)
+        return status;
+    if (vector_offset == 0) {
+        if (count_out)
+            *count_out = 0;
+        return CL_SUCCESS;
+    }
+
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / element_width)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer vector exceeds the input");
+    if (count_out)
+        *count_out = count;
+    if (!table_elements)
+        return CL_SUCCESS;
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer table vector exceeds the parser limit");
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * element_width;
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            continue;
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_scalar_u8(cli_ai_model_tflite_validator_t *validator,
+                                                 const cli_ai_model_tflite_table_t *table,
+                                                 uint16_t field_index,
+                                                 uint8_t default_value,
+                                                 uint8_t *value,
+                                                 bool *present)
+{
+    uint64_t field_offset = 0;
+    cl_error_t status;
+
+    if (!validator || !table || !value || !present)
+        return CL_ENULLARG;
+    status = cli_ai_model_tflite_field(validator->ctx, table, field_index, &field_offset, present);
+    if (status != CL_SUCCESS || !*present) {
+        if (status == CL_SUCCESS)
+            *value = default_value;
+        return status;
+    }
+    if (field_offset < table->offset || field_offset - table->offset >
+                                               (uint64_t)table->object_size - sizeof(uint8_t) ||
+        field_offset > validator->file_len || validator->file_len - field_offset < sizeof(uint8_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite scalar byte field exceeds its table");
+    return cli_ai_model_read(validator->ctx, &field_offset, value, sizeof(*value));
+}
+
+static cl_error_t cli_ai_model_tflite_scalar_u32(cli_ai_model_tflite_validator_t *validator,
+                                                  const cli_ai_model_tflite_table_t *table,
+                                                  uint16_t field_index,
+                                                  uint32_t default_value,
+                                                  uint32_t *value,
+                                                  bool *present)
+{
+    uint64_t field_offset = 0;
+    cl_error_t status;
+
+    if (!validator || !table || !value || !present)
+        return CL_ENULLARG;
+    status = cli_ai_model_tflite_field(validator->ctx, table, field_index, &field_offset, present);
+    if (status != CL_SUCCESS || !*present) {
+        if (status == CL_SUCCESS)
+            *value = default_value;
+        return status;
+    }
+    if (field_offset < table->offset || field_offset - table->offset >
+                                               (uint64_t)table->object_size - sizeof(uint32_t) ||
+        field_offset > validator->file_len || validator->file_len - field_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite scalar field exceeds its table");
+    return cli_ai_model_tflite_get_u32(validator->ctx, &field_offset, value);
+}
+
+static cl_error_t cli_ai_model_tflite_signed_vector(cli_ai_model_tflite_validator_t *validator,
+                                                     uint64_t field_offset,
+                                                     uint32_t maximum_rank)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint32_t count;
+    uint32_t raw_dimension;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0)
+        return status;
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite signed vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite signed vector exceeds the input");
+    if (count > maximum_rank)
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor rank exceeds the parser limit");
+
+    for (i = 0; i < count; i++) {
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &raw_dimension);
+        if (status != CL_SUCCESS)
+            return status;
+        /* TFLite uses signed int32 dimensions; -1 is the only negative
+         * dimension reserved for an unknown shape component. */
+        if (raw_dimension > INT32_MAX && raw_dimension != UINT32_MAX)
+            return cli_ai_model_malformed(validator->ctx, "TFLite tensor dimension is outside int32 range");
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_tensor_index_vector(cli_ai_model_tflite_validator_t *validator,
+                                                           uint64_t field_offset,
+                                                           uint32_t tensor_count,
+                                                           bool allow_optional)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint32_t count;
+    uint32_t raw_index;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0)
+        return status;
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor-index vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor-index vector exceeds the input");
+
+    for (i = 0; i < count; i++) {
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &raw_index);
+        if (status != CL_SUCCESS)
+            return status;
+        if (raw_index == UINT32_MAX && allow_optional)
+            continue;
+        if (raw_index > INT32_MAX || raw_index >= tensor_count)
+            return cli_ai_model_malformed(validator->ctx, "TFLite tensor index exceeds the subgraph");
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_tensor_table(cli_ai_model_tflite_validator_t *validator,
+                                                    const cli_ai_model_tflite_table_t *table,
+                                                    uint32_t buffer_count)
+{
+    uint64_t field_offset;
+    uint32_t buffer_index;
+    uint8_t tensor_type;
+    bool present;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_field(validator->ctx, table, 0, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_signed_vector(validator, field_offset, 64);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    status = cli_ai_model_tflite_scalar_u8(validator, table, 1, 0, &tensor_type, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    /* TensorType is an int8 enum in the schema. Keep the accepted range
+     * bounded to the currently defined schema values; unknown enum bytes
+     * must not silently turn a malformed model into a complete one. */
+    if (present && tensor_type > CLI_AI_MODEL_TFLITE_MAX_TENSOR_TYPE)
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor type is unsupported");
+
+    status = cli_ai_model_tflite_scalar_u32(validator, table, 2, 0, &buffer_index, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (buffer_count == 0 || buffer_index >= buffer_count)
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor buffer index exceeds the model");
+
+    status = cli_ai_model_tflite_field(validator->ctx, table, 3, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_string(validator, field_offset);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(validator->ctx, table, 7, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_signed_vector(validator, field_offset, 64);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_tensor_vector(cli_ai_model_tflite_validator_t *validator,
+                                                     uint64_t field_offset,
+                                                     uint32_t buffer_count,
+                                                     uint32_t *count_out)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint32_t count;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0) {
+        if (status == CL_SUCCESS && count_out)
+            *count_out = 0;
+        return status;
+    }
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor vector exceeds the input");
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite tensor vector exceeds the parser limit");
+    if (count_out)
+        *count_out = count;
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            return cli_ai_model_malformed(validator->ctx, "TFLite tensor vector contains a null table");
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+        status = cli_ai_model_tflite_tensor_table(validator, &table, buffer_count);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_operator_table(cli_ai_model_tflite_validator_t *validator,
+                                                      const cli_ai_model_tflite_table_t *table,
+                                                      uint32_t operator_code_count,
+                                                      uint32_t tensor_count)
+{
+    uint64_t field_offset;
+    uint32_t opcode_index;
+    bool present;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_scalar_u32(validator, table, 0, 0, &opcode_index, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (operator_code_count == 0 || opcode_index >= operator_code_count)
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator code index exceeds the model");
+
+    status = cli_ai_model_tflite_field(validator->ctx, table, 1, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_tensor_index_vector(validator, field_offset, tensor_count, true);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(validator->ctx, table, 2, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_tensor_index_vector(validator, field_offset, tensor_count, false);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_operator_vector(cli_ai_model_tflite_validator_t *validator,
+                                                       uint64_t field_offset,
+                                                       uint32_t operator_code_count,
+                                                       uint32_t tensor_count)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint32_t count;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0)
+        return status;
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator vector exceeds the input");
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator vector exceeds the parser limit");
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            return cli_ai_model_malformed(validator->ctx, "TFLite operator vector contains a null table");
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+        status = cli_ai_model_tflite_operator_table(validator, &table, operator_code_count, tensor_count);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_subgraph_table(cli_ai_model_tflite_validator_t *validator,
+                                                      const cli_ai_model_tflite_table_t *table,
+                                                      uint32_t operator_code_count,
+                                                      uint32_t buffer_count)
+{
+    uint64_t field_offset;
+    uint32_t tensor_count;
+    bool present;
+    cl_error_t status;
+
+    tensor_count = 0;
+    status       = cli_ai_model_tflite_field(validator->ctx, table, 0, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_tensor_vector(validator, field_offset, buffer_count, &tensor_count);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    status = cli_ai_model_tflite_field(validator->ctx, table, 1, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_tensor_index_vector(validator, field_offset, tensor_count, false);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(validator->ctx, table, 2, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_tensor_index_vector(validator, field_offset, tensor_count, false);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(validator->ctx, table, 3, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_operator_vector(validator, field_offset, operator_code_count, tensor_count);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(validator->ctx, table, 4, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present)
+        return cli_ai_model_tflite_string(validator, field_offset);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_operator_code_vector(cli_ai_model_tflite_validator_t *validator,
+                                                            uint64_t field_offset,
+                                                            uint32_t *count_out)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint32_t count;
+    uint32_t builtin_code;
+    uint32_t version;
+    uint32_t i;
+    bool present;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0) {
+        if (status == CL_SUCCESS && count_out)
+            *count_out = 0;
+        return status;
+    }
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator-code vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator-code vector exceeds the input");
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite operator-code vector exceeds the parser limit");
+    if (count_out)
+        *count_out = count;
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            return cli_ai_model_malformed(validator->ctx, "TFLite operator-code vector contains a null table");
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+
+        status = cli_ai_model_tflite_scalar_u32(validator, &table, 2, 1, &version, &present);
+        if (status != CL_SUCCESS)
+            return status;
+        if (present && (version == 0 || version > INT32_MAX))
+            return cli_ai_model_malformed(validator->ctx, "TFLite operator-code version is invalid");
+        status = cli_ai_model_tflite_scalar_u32(validator, &table, 3, 0, &builtin_code, &present);
+        if (status != CL_SUCCESS)
+            return status;
+        if (present && builtin_code > INT32_MAX)
+            return cli_ai_model_malformed(validator->ctx, "TFLite builtin operator code is outside int32 range");
+        status = cli_ai_model_tflite_field(validator->ctx, &table, 1, &element_offset, &present);
+        if (status != CL_SUCCESS)
+            return status;
+        if (present) {
+            status = cli_ai_model_tflite_string(validator, element_offset);
+            if (status != CL_SUCCESS)
+                return status;
+        }
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_subgraph_vector(cli_ai_model_tflite_validator_t *validator,
+                                                       uint64_t field_offset,
+                                                       uint32_t operator_code_count,
+                                                       uint32_t buffer_count,
+                                                       uint32_t *count_out)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint32_t count;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS || vector_offset == 0) {
+        if (status == CL_SUCCESS && count_out)
+            *count_out = 0;
+        return status;
+    }
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite subgraph vector is truncated");
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite subgraph vector exceeds the input");
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite subgraph vector exceeds the parser limit");
+    if (count_out)
+        *count_out = count;
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            return cli_ai_model_malformed(validator->ctx, "TFLite subgraph vector contains a null table");
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+        status = cli_ai_model_tflite_subgraph_table(validator, &table, operator_code_count, buffer_count);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_buffer_vector(cli_ai_model_tflite_validator_t *validator,
+                                                     uint64_t field_offset,
+                                                     uint32_t *count_out)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint64_t target;
+    uint64_t data_offset;
+    uint32_t count;
+    uint32_t i;
+    bool present;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS)
+        return status;
+    if (vector_offset == 0) {
+        if (count_out)
+            *count_out = 0;
+        return CL_SUCCESS;
+    }
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite buffer vector is truncated");
+
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite buffer vector exceeds the input");
+    if (count_out)
+        *count_out = count;
+    if (count > CLI_AI_MODEL_TFLITE_MAX_TABLES - validator->tables)
+        return cli_ai_model_malformed(validator->ctx, "TFLite buffer vector exceeds the parser limit");
+
+    for (i = 0; i < count; i++) {
+        cli_ai_model_tflite_table_t table;
+
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_uoffset(validator->ctx,
+                                                      validator->file_len,
+                                                      element_offset,
+                                                      &target);
+        if (status != CL_SUCCESS)
+            return status;
+        if (target == 0)
+            continue;
+        status = cli_ai_model_tflite_table(validator, target, &table);
+        if (status != CL_SUCCESS)
+            return status;
+
+        /* Buffer.data is a scalar byte vector. Validate its complete range so
+         * a recognized model cannot claim a payload outside the FlatBuffer and
+         * still be treated as structurally complete. */
+        status = cli_ai_model_tflite_field(validator->ctx, &table, 0, &data_offset, &present);
+        if (status != CL_SUCCESS)
+            return status;
+        if (present) {
+            status = cli_ai_model_tflite_vector(validator, data_offset, sizeof(uint8_t), false, NULL);
+            if (status != CL_SUCCESS)
+                return status;
+        }
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_index_vector(cli_ai_model_tflite_validator_t *validator,
+                                                    uint64_t field_offset,
+                                                    uint32_t limit)
+{
+    uint64_t vector_offset;
+    uint64_t element_offset;
+    uint32_t count;
+    uint32_t raw_index;
+    uint32_t i;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx, validator->file_len, field_offset, &vector_offset);
+    if (status != CL_SUCCESS)
+        return status;
+    if (vector_offset == 0)
+        return CL_SUCCESS;
+    if (vector_offset > validator->file_len || validator->file_len - vector_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer index vector is truncated");
+
+    element_offset = vector_offset;
+    status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &count);
+    if (status != CL_SUCCESS)
+        return status;
+    if (count > (validator->file_len - vector_offset - sizeof(uint32_t)) / sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer index vector exceeds the input");
+
+    for (i = 0; i < count; i++) {
+        element_offset = vector_offset + sizeof(uint32_t) + (uint64_t)i * sizeof(uint32_t);
+        status         = cli_ai_model_tflite_get_u32(validator->ctx, &element_offset, &raw_index);
+        if (status != CL_SUCCESS)
+            return status;
+        /* The schema declares metadata_buffer as [int], not [uint]. Decode
+         * the signed range explicitly before comparing it with the buffers
+         * vector count; a negative index must never become a large valid
+         * buffer reference through an implementation-defined cast. */
+        if (raw_index > INT32_MAX)
+            return cli_ai_model_malformed(validator->ctx, "TFLite metadata_buffer index is negative");
+        if (raw_index >= limit)
+            return cli_ai_model_malformed(validator->ctx, "TFLite metadata_buffer index exceeds the buffers vector");
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_tflite_string(cli_ai_model_tflite_validator_t *validator,
+                                              uint64_t field_offset)
+{
+    uint64_t string_offset;
+    uint64_t end;
+    uint32_t length;
+    uint8_t terminator;
+    cl_error_t status;
+
+    status = cli_ai_model_tflite_uoffset(validator->ctx,
+                                         validator->file_len,
+                                         field_offset,
+                                         &string_offset);
+    if (status != CL_SUCCESS || string_offset == 0)
+        return status;
+    if (string_offset > validator->file_len || validator->file_len - string_offset < sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer string is truncated");
+
+    end    = string_offset;
+    status = cli_ai_model_tflite_get_u32(validator->ctx, &end, &length);
+    if (status != CL_SUCCESS)
+        return status;
+    if ((uint64_t)length >= validator->file_len - string_offset - sizeof(uint32_t))
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer string exceeds the input");
+
+    end = string_offset + sizeof(uint32_t) + length;
+    status = cli_ai_model_read(validator->ctx, &end, &terminator, sizeof(terminator));
+    if (status != CL_SUCCESS)
+        return status;
+    if (terminator != '\0')
+        return cli_ai_model_malformed(validator->ctx, "TFLite FlatBuffer string is not terminated");
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_parse_tflite(cli_ctx *ctx)
+{
+    cli_ai_model_tflite_validator_t validator;
+    cli_ai_model_tflite_table_t model;
+    uint64_t offset;
+    uint64_t field_offset;
+    uint32_t subgraphs;
+    uint32_t operator_codes = 0;
+    uint32_t buffers = 0;
+    uint32_t root_offset;
+    uint8_t identifier[sizeof("TFL3") - 1];
+    bool present;
+    cl_error_t status;
+
+    if (!ctx || !ctx->fmap)
+        return CL_ENULLARG;
+    validator.ctx      = ctx;
+    validator.file_len = (uint64_t)ctx->fmap->len;
+    validator.tables   = 0;
+
+    if (validator.file_len < 8)
+        return cli_ai_model_malformed(ctx, "TFLite FlatBuffer header is truncated");
+    offset = 4;
+    status = cli_ai_model_read(ctx, &offset, identifier, sizeof(identifier));
+    if (status != CL_SUCCESS)
+        return status;
+    if (memcmp(identifier, "TFL3", sizeof(identifier)) != 0)
+        return cli_ai_model_malformed(ctx, "TFLite FlatBuffer identifier is invalid");
+
+    offset = 0;
+    status = cli_ai_model_tflite_get_u32(ctx, &offset, &root_offset);
+    if (status != CL_SUCCESS)
+        return status;
+    if (root_offset < 8 || (uint64_t)root_offset > validator.file_len - sizeof(uint32_t))
+        return cli_ai_model_malformed(ctx, "TFLite FlatBuffer root table offset is invalid");
+    status = cli_ai_model_tflite_table(&validator, root_offset, &model);
+    if (status != CL_SUCCESS)
+        return status;
+
+    /* Model fields are version, operator_codes, subgraphs, description,
+     * buffers, metadata_buffer, metadata, signature_defs,
+     * external_buffer_groups, and external_buffers. */
+    status = cli_ai_model_tflite_field(ctx, &model, 1, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_operator_code_vector(&validator, field_offset, &operator_codes);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 3, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_string(&validator, field_offset);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 4, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_buffer_vector(&validator, field_offset, &buffers);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    status = cli_ai_model_tflite_field(ctx, &model, 2, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (!present)
+        return cli_ai_model_malformed(ctx, "TFLite model has no subgraph vector");
+    status = cli_ai_model_tflite_subgraph_vector(&validator,
+                                                  field_offset,
+                                                  operator_codes,
+                                                  buffers,
+                                                  &subgraphs);
+    if (status != CL_SUCCESS)
+        return status;
+    if (subgraphs == 0)
+        return cli_ai_model_malformed(ctx, "TFLite model has no subgraphs");
+
+    status = cli_ai_model_tflite_field(ctx, &model, 5, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        /* Model.metadata_buffer is a vector of scalar int32 buffer indices,
+         * not a vector of table offsets. Treating its values as uoffsets can
+         * reject a valid model or walk into attacker-controlled table data. */
+        status = cli_ai_model_tflite_index_vector(&validator, field_offset, buffers);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 6, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_vector(&validator, field_offset, sizeof(uint32_t), true, NULL);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 7, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_vector(&validator, field_offset, sizeof(uint32_t), true, NULL);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 8, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_vector(&validator, field_offset, sizeof(uint32_t), true, NULL);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    status = cli_ai_model_tflite_field(ctx, &model, 9, &field_offset, &present);
+    if (status != CL_SUCCESS)
+        return status;
+    if (present) {
+        status = cli_ai_model_tflite_vector(&validator, field_offset, sizeof(uint32_t), true, NULL);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    return CL_SUCCESS;
+}
+
+/* ONNX ModelProto is a protobuf message.  Walk its wire representation
+ * directly from the fmap: length-delimited strings and tensor raw_data are
+ * skipped after checked range validation, while known message-bearing paths
+ * are recursively validated.  This provides structural admission without
+ * allocating a model-sized buffer or interpreting model operators. */
+#define CLI_AI_MODEL_ONNX_MAX_FIELDS 1048576U
+#define CLI_AI_MODEL_ONNX_MAX_DEPTH 64U
+#define CLI_AI_MODEL_ONNX_MAX_TENSOR_DATA_TYPE 28U
+#define CLI_AI_MODEL_ONNX_MAX_ATTRIBUTE_TYPE 14U
+
+enum cli_ai_model_onnx_message_kind {
+    CLI_AI_MODEL_ONNX_MODEL,
+    CLI_AI_MODEL_ONNX_GRAPH,
+    CLI_AI_MODEL_ONNX_NODE,
+    CLI_AI_MODEL_ONNX_ATTRIBUTE,
+    CLI_AI_MODEL_ONNX_TENSOR,
+    CLI_AI_MODEL_ONNX_SPARSE_TENSOR,
+    CLI_AI_MODEL_ONNX_OPERATOR_SET,
+    CLI_AI_MODEL_ONNX_METADATA,
+    /* A known length-delimited message whose full schema is outside this
+     * structural walk. Keep range and wire validation without applying a
+     * different message's field-number rules to its payload. */
+    CLI_AI_MODEL_ONNX_OPAQUE,
+};
+
+typedef struct cli_ai_model_onnx_validator {
+    cli_ctx *ctx;
+    uint64_t file_len;
+    uint32_t fields;
+} cli_ai_model_onnx_validator_t;
+
+static cl_error_t cli_ai_model_onnx_varint(cli_ai_model_onnx_validator_t *validator,
+                                            uint64_t *offset,
+                                            uint64_t end,
+                                            uint64_t *value)
+{
+    uint64_t result = 0;
+    uint64_t shift  = 0;
+    uint8_t byte;
+    unsigned int i;
+    cl_error_t status;
+
+    if (!validator || !offset || !value || *offset > end || end > validator->file_len)
+        return CL_ENULLARG;
+    for (i = 0; i < 10; i++) {
+        if (*offset >= end)
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf varint is truncated");
+        status = cli_ai_model_read(validator->ctx, offset, &byte, sizeof(byte));
+        if (status != CL_SUCCESS)
+            return status;
+        if (i == 9 && byte > 1)
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf varint overflows");
+        result |= (uint64_t)(byte & 0x7fU) << shift;
+        if ((byte & 0x80U) == 0) {
+            *value = result;
+            return CL_SUCCESS;
+        }
+        shift += 7;
+    }
+
+    return cli_ai_model_malformed(validator->ctx, "ONNX protobuf varint is too long");
+}
+
+static bool cli_ai_model_onnx_message_field(enum cli_ai_model_onnx_message_kind kind,
+                                             uint32_t field)
+{
+    switch (kind) {
+        case CLI_AI_MODEL_ONNX_MODEL:
+            return field == 7 || field == 8 || field == 14 || field == 20 || field == 25 ||
+                   field == 26;
+        case CLI_AI_MODEL_ONNX_GRAPH:
+            return field == 1 || field == 5 || field == 11 || field == 12 || field == 13 ||
+                   field == 14 || field == 15 || field == 16;
+        case CLI_AI_MODEL_ONNX_NODE:
+            return field == 5 || field == 9 || field == 10;
+        case CLI_AI_MODEL_ONNX_ATTRIBUTE:
+            return field == 5 || field == 6 || field == 10 || field == 11 || field == 14 ||
+                   field == 15 || field == 22 || field == 23;
+        case CLI_AI_MODEL_ONNX_TENSOR:
+            return field == 3 || field == 13 || field == 16;
+        case CLI_AI_MODEL_ONNX_SPARSE_TENSOR:
+            return field == 1 || field == 2;
+        case CLI_AI_MODEL_ONNX_OPERATOR_SET:
+        case CLI_AI_MODEL_ONNX_METADATA:
+        case CLI_AI_MODEL_ONNX_OPAQUE:
+            return false;
+    }
+    return false;
+}
+
+static enum cli_ai_model_onnx_message_kind cli_ai_model_onnx_child_kind(
+    enum cli_ai_model_onnx_message_kind kind,
+    uint32_t field)
+{
+    switch (kind) {
+        case CLI_AI_MODEL_ONNX_MODEL:
+            if (field == 7)
+                return CLI_AI_MODEL_ONNX_GRAPH;
+            if (field == 8)
+                return CLI_AI_MODEL_ONNX_OPERATOR_SET;
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_GRAPH:
+            if (field == 1)
+                return CLI_AI_MODEL_ONNX_NODE;
+            if (field == 5)
+                return CLI_AI_MODEL_ONNX_TENSOR;
+            if (field == 15)
+                return CLI_AI_MODEL_ONNX_SPARSE_TENSOR;
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_ATTRIBUTE:
+            if (field == 5 || field == 10)
+                return CLI_AI_MODEL_ONNX_TENSOR;
+            if (field == 6 || field == 11)
+                return CLI_AI_MODEL_ONNX_GRAPH;
+            if (field == 22 || field == 23)
+                return CLI_AI_MODEL_ONNX_SPARSE_TENSOR;
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_NODE:
+            if (field == 5)
+                return CLI_AI_MODEL_ONNX_ATTRIBUTE;
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_TENSOR:
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_SPARSE_TENSOR:
+            if (field == 1 || field == 2)
+                return CLI_AI_MODEL_ONNX_TENSOR;
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+        case CLI_AI_MODEL_ONNX_OPERATOR_SET:
+        case CLI_AI_MODEL_ONNX_METADATA:
+        case CLI_AI_MODEL_ONNX_OPAQUE:
+            return CLI_AI_MODEL_ONNX_OPAQUE;
+    }
+    return CLI_AI_MODEL_ONNX_METADATA;
+}
+
+static bool cli_ai_model_onnx_wire_matches(enum cli_ai_model_onnx_message_kind kind,
+                                           uint32_t field,
+                                           uint32_t wire)
+{
+    if (kind == CLI_AI_MODEL_ONNX_MODEL) {
+        if (field == 1 || field == 5)
+            return wire == 0;
+        if (field == 2 || field == 3 || field == 4 || field == 6 || field == 7 ||
+            field == 8 || field == 14 || field == 20 || field == 25 || field == 26)
+            return wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_OPERATOR_SET) {
+        if (field == 1)
+            return wire == 2;
+        if (field == 2)
+            return wire == 0;
+    } else if (kind == CLI_AI_MODEL_ONNX_GRAPH) {
+        if (field == 1 || field == 2 || field == 5 || field == 10 || field == 11 ||
+            field == 12 || field == 13 || field == 14 || field == 15 || field == 16)
+            return wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_NODE) {
+        if (field == 1 || field == 2 || field == 3 || field == 4 || field == 5 ||
+            field == 6 || field == 7 || field == 8 || field == 9 || field == 10)
+            return wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_ATTRIBUTE) {
+        if (field == 1 || field == 4 || field == 5 || field == 6 || field == 9 ||
+            field == 10 || field == 11 || field == 13 || field == 14 || field == 15 ||
+            field == 21 || field == 22 || field == 23)
+            return wire == 2;
+        if (field == 2)
+            return wire == 5;
+        if (field == 3 || field == 20)
+            return wire == 0;
+        if (field == 7)
+            return wire == 2 || wire == 5;
+        if (field == 8)
+            return wire == 0 || wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_TENSOR) {
+        if (field == 1 || field == 5 || field == 7 || field == 11)
+            return wire == 0 || wire == 2;
+        if (field == 2 || field == 14)
+            return wire == 0;
+        if (field == 3 || field == 6 || field == 8 || field == 9 || field == 12 ||
+            field == 13 || field == 16)
+            return wire == 2;
+        if (field == 4)
+            return wire == 2 || wire == 5;
+        if (field == 10)
+            return wire == 1 || wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_SPARSE_TENSOR) {
+        if (field == 1 || field == 2)
+            return wire == 2;
+        if (field == 3)
+            return wire == 0 || wire == 2;
+    } else if (kind == CLI_AI_MODEL_ONNX_METADATA) {
+        if (field == 1 || field == 2)
+            return wire == 2;
+    }
+    return true;
+}
+
+static cl_error_t cli_ai_model_onnx_message(cli_ai_model_onnx_validator_t *validator,
+                                             uint64_t start,
+                                             uint64_t end,
+                                             enum cli_ai_model_onnx_message_kind kind,
+                                             unsigned int depth)
+{
+    uint64_t offset = start;
+    uint64_t key;
+    uint64_t length;
+    uint64_t child_end;
+    uint32_t field;
+    uint32_t wire;
+    uint64_t i;
+    bool has_ir_version = false;
+    bool has_opset_import = false;
+    bool has_graph = false;
+    bool has_opset_version = false;
+    bool has_attribute_name = false;
+    bool has_tensor_data_type = false;
+    cl_error_t status;
+
+    if (!validator || start > end || end > validator->file_len)
+        return CL_ENULLARG;
+    if (depth > CLI_AI_MODEL_ONNX_MAX_DEPTH)
+        return cli_ai_model_malformed(validator->ctx, "ONNX protobuf nesting is too deep");
+
+    while (offset < end) {
+        if (validator->fields >= CLI_AI_MODEL_ONNX_MAX_FIELDS)
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field count exceeds the parser limit");
+        validator->fields++;
+        status = cli_ai_model_onnx_varint(validator, &offset, end, &key);
+        if (status != CL_SUCCESS)
+            return status;
+        if ((key >> 3) > 0x1fffffffU)
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field number is invalid");
+        field = (uint32_t)(key >> 3);
+        wire  = (uint32_t)(key & 7U);
+        if (field == 0 || wire == 3 || wire == 4 || wire > 5)
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field wire type is invalid");
+        if (!cli_ai_model_onnx_wire_matches(kind, field, wire))
+            return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field has an invalid wire type");
+
+        if (kind == CLI_AI_MODEL_ONNX_MODEL) {
+            if (field == 1 && wire == 0)
+                has_ir_version = true;
+            else if (field == 8 && wire == 2)
+                has_opset_import = true;
+            else if (field == 7 && wire == 2)
+                has_graph = true;
+        } else if (kind == CLI_AI_MODEL_ONNX_OPERATOR_SET && field == 2 && wire == 0) {
+            has_opset_version = true;
+        } else if (kind == CLI_AI_MODEL_ONNX_ATTRIBUTE && field == 1 && wire == 2) {
+            has_attribute_name = true;
+        } else if (kind == CLI_AI_MODEL_ONNX_TENSOR && field == 2 && wire == 0) {
+            has_tensor_data_type = true;
+        }
+
+        switch (wire) {
+            case 0:
+                status = cli_ai_model_onnx_varint(validator, &offset, end, &i);
+                if (status != CL_SUCCESS)
+                    return status;
+                if (kind == CLI_AI_MODEL_ONNX_ATTRIBUTE && field == 20 &&
+                    i > CLI_AI_MODEL_ONNX_MAX_ATTRIBUTE_TYPE)
+                    return cli_ai_model_malformed(validator->ctx, "ONNX AttributeProto type is invalid");
+                if (kind == CLI_AI_MODEL_ONNX_TENSOR && field == 2 &&
+                    i > CLI_AI_MODEL_ONNX_MAX_TENSOR_DATA_TYPE)
+                    return cli_ai_model_malformed(validator->ctx, "ONNX TensorProto data type is invalid");
+                if (kind == CLI_AI_MODEL_ONNX_TENSOR && field == 14 && i > 1)
+                    return cli_ai_model_malformed(validator->ctx, "ONNX TensorProto data location is invalid");
+                break;
+            case 1:
+                if (end - offset < sizeof(uint64_t))
+                    return cli_ai_model_malformed(validator->ctx, "ONNX protobuf fixed64 field is truncated");
+                status = cli_ai_model_skip(validator->ctx, &offset, sizeof(uint64_t));
+                if (status != CL_SUCCESS)
+                    return status;
+                break;
+            case 2:
+                status = cli_ai_model_onnx_varint(validator, &offset, end, &length);
+                if (status != CL_SUCCESS)
+                    return status;
+                if (length > end - offset)
+                    return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field exceeds the input");
+                child_end = offset + length;
+                if (cli_ai_model_onnx_message_field(kind, field)) {
+                    status = cli_ai_model_onnx_message(validator,
+                                                       offset,
+                                                       child_end,
+                                                       cli_ai_model_onnx_child_kind(kind, field),
+                                                       depth + 1);
+                    if (status != CL_SUCCESS)
+                        return status;
+                }
+                status = cli_ai_model_skip(validator->ctx, &offset, length);
+                if (status != CL_SUCCESS)
+                    return status;
+                break;
+            case 5:
+                if (end - offset < sizeof(uint32_t))
+                    return cli_ai_model_malformed(validator->ctx, "ONNX protobuf fixed32 field is truncated");
+                status = cli_ai_model_skip(validator->ctx, &offset, sizeof(uint32_t));
+                if (status != CL_SUCCESS)
+                    return status;
+                break;
+            default:
+                return cli_ai_model_malformed(validator->ctx, "ONNX protobuf field wire type is unsupported");
+        }
+    }
+
+    if (kind == CLI_AI_MODEL_ONNX_MODEL &&
+        (!has_ir_version || !has_opset_import || !has_graph))
+        return cli_ai_model_malformed(validator->ctx, "ONNX ModelProto is missing a required field");
+    if (kind == CLI_AI_MODEL_ONNX_OPERATOR_SET && !has_opset_version)
+        return cli_ai_model_malformed(validator->ctx, "ONNX OperatorSetIdProto is missing its version");
+    if (kind == CLI_AI_MODEL_ONNX_ATTRIBUTE && !has_attribute_name)
+        return cli_ai_model_malformed(validator->ctx, "ONNX AttributeProto is missing its name");
+    if (kind == CLI_AI_MODEL_ONNX_TENSOR && !has_tensor_data_type)
+        return cli_ai_model_malformed(validator->ctx, "ONNX TensorProto is missing its data type");
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_ai_model_parse_onnx(cli_ctx *ctx)
+{
+    cli_ai_model_onnx_validator_t validator;
+
+    if (!ctx || !ctx->fmap)
+        return CL_ENULLARG;
+    validator.ctx      = ctx;
+    validator.file_len = (uint64_t)ctx->fmap->len;
+    validator.fields   = 0;
+    return cli_ai_model_onnx_message(&validator,
+                                     0,
+                                     validator.file_len,
+                                     CLI_AI_MODEL_ONNX_MODEL,
+                                     0);
+}
+
+static cl_error_t cli_ai_model_parse_gguf(cli_ctx *ctx, uint64_t offset)
+{
+    const char alignment_name[] = "general.alignment";
+    uint64_t file_len;
+    uint64_t tensor_count;
+    uint64_t metadata_count;
+    uint64_t key_size;
+    uint64_t expected_tensor_offset = 0;
+    uint64_t required_tensor_end;
+    uint64_t data_offset;
+    uint64_t remainder;
+    uint64_t tensor_bytes;
+    uint64_t tensor_offset;
+    uint64_t padded_tensor_bytes;
+    uint64_t tensor_blocks;
+    uint64_t elements;
+    uint64_t first_dimension = 1;
+    uint64_t dimension;
+    uint32_t version;
+    uint32_t alignment = 32;
+    uint32_t value_type;
+    uint32_t dimensions;
+    uint32_t tensor_type;
+    uint32_t block_size;
+    uint32_t block_bytes;
+    uint32_t dimension_index;
+    uint8_t key[sizeof(alignment_name)];
+    bool alignment_seen = false;
+    cl_error_t status;
+    uint64_t i;
+
+    file_len = (uint64_t)ctx->fmap->len;
+    required_tensor_end = 0;
+    status   = cli_ai_model_get_u32(ctx, &offset, &version);
+    if (status != CL_SUCCESS)
+        return status;
+    if (version < 1 || version > 3)
+        return cli_ai_model_malformed(ctx, "GGUF version is unsupported");
+
+    status = cli_ai_model_get_u64(ctx, &offset, &tensor_count);
+    if (status != CL_SUCCESS)
+        return status;
+    status = cli_ai_model_get_u64(ctx, &offset, &metadata_count);
+    if (status != CL_SUCCESS)
+        return status;
+
+    /* A metadata entry is at least an 8-byte string length, followed by a
+     * 4-byte value type. Reject impossible counts before iteration. */
+    if (metadata_count > (file_len - offset) / 12)
+        return cli_ai_model_malformed(ctx, "GGUF metadata count exceeds the input");
+
+    for (i = 0; i < metadata_count; i++) {
+        bool is_alignment_key = false;
+
+        status = cli_ai_model_get_u64(ctx, &offset, &key_size);
+        if (status != CL_SUCCESS)
+            return status;
+        if (key_size == 0)
+            return cli_ai_model_malformed(ctx, "GGUF metadata key is empty");
+        if (key_size > file_len - offset)
+            return cli_ai_model_malformed(ctx, "GGUF metadata key exceeds the input");
+
+        if (key_size < sizeof(key)) {
+            status = cli_ai_model_read(ctx, &offset, key, (size_t)key_size);
+            if (status != CL_SUCCESS)
+                return status;
+            key[key_size] = '\0';
+            is_alignment_key = key_size == sizeof(alignment_name) - 1 &&
+                               memcmp(key, alignment_name, sizeof(alignment_name) - 1) == 0;
+        } else {
+            status = cli_ai_model_skip(ctx, &offset, key_size);
+            if (status != CL_SUCCESS)
+                return status;
+        }
+
+        status = cli_ai_model_get_u32(ctx, &offset, &value_type);
+        if (status != CL_SUCCESS)
+            return status;
+
+        if (is_alignment_key) {
+            if (alignment_seen)
+                return cli_ai_model_malformed(ctx, "GGUF metadata contains duplicate tensor alignment keys");
+            alignment_seen = true;
+            if (value_type != 4)
+                return cli_ai_model_malformed(ctx, "GGUF tensor alignment has the wrong type");
+            status = cli_ai_model_get_u32(ctx, &offset, &alignment);
+            if (status != CL_SUCCESS)
+                return status;
+            if (alignment < 8 || (alignment & (alignment - 1)) != 0 || alignment > (1U << 20))
+                return cli_ai_model_malformed(ctx, "GGUF tensor alignment is invalid");
+        } else {
+            status = cli_ai_model_skip_gguf_value(ctx, &offset, value_type, 0);
+            if (status != CL_SUCCESS)
+                return status;
+        }
+    }
+
+    /* A tensor descriptor is at least an empty name, dimension count, type,
+     * and data offset. Dimensions and names are checked again per entry. */
+#define CLI_AI_MODEL_MAX_TENSOR_NAME 64U
+    if (tensor_count > (file_len - offset) / 24)
+        return cli_ai_model_malformed(ctx, "GGUF tensor count exceeds the input");
+
+    for (i = 0; i < tensor_count; i++) {
+        uint64_t name_size;
+
+        status = cli_ai_model_get_u64(ctx, &offset, &name_size);
+        if (status != CL_SUCCESS)
+            return status;
+        if (name_size >= CLI_AI_MODEL_MAX_TENSOR_NAME)
+            return cli_ai_model_malformed(ctx, "GGUF tensor name exceeds the format limit");
+        status = cli_ai_model_skip(ctx, &offset, name_size);
+        if (status != CL_SUCCESS)
+            return status;
+        status = cli_ai_model_get_u32(ctx, &offset, &dimensions);
+        if (status != CL_SUCCESS)
+            return status;
+        /* GGML represents a scalar tensor with zero dimensions; only the
+         * upper rank bound is format-invalid here. */
+        if (dimensions > 4 ||
+            (uint64_t)dimensions > (file_len - offset) / sizeof(uint64_t))
+            return cli_ai_model_malformed(ctx, "GGUF tensor dimensions exceed the input");
+
+        elements = 1;
+        for (dimension_index = 0; dimension_index < dimensions; dimension_index++) {
+            status = cli_ai_model_get_u64(ctx, &offset, &dimension);
+            if (status != CL_SUCCESS)
+                return status;
+            if (dimension > (UINT64_MAX >> 1))
+                return cli_ai_model_malformed(ctx, "GGUF tensor dimension exceeds the signed ggml range");
+            if (dimension_index == 0)
+                first_dimension = dimension;
+            /* GGML permits zero-element tensors. Preserve the zero product
+             * after reading the complete shape while retaining overflow
+             * checks for non-zero dimensions. */
+            if (dimension == 0) {
+                elements = 0;
+            } else if (elements != 0) {
+                if (elements > UINT64_MAX / dimension)
+                    return cli_ai_model_malformed(ctx, "GGUF tensor shape is invalid");
+                elements *= dimension;
+            }
+        }
+
+        status = cli_ai_model_get_u32(ctx, &offset, &tensor_type);
+        if (status != CL_SUCCESS)
+            return status;
+        if (!cli_ai_model_gguf_tensor_format(tensor_type, &block_size, &block_bytes))
+            return cli_ai_model_malformed(ctx, "GGUF tensor type is unsupported");
+        if (first_dimension % block_size != 0)
+            return cli_ai_model_malformed(ctx, "GGUF tensor row shape is not aligned to its block size");
+        if (elements % block_size != 0)
+            return cli_ai_model_malformed(ctx, "GGUF tensor shape is not aligned to its block size");
+        tensor_blocks = elements / block_size;
+        if (tensor_blocks > UINT64_MAX / block_bytes)
+            return cli_ai_model_malformed(ctx, "GGUF tensor size overflows");
+        tensor_bytes = tensor_blocks * block_bytes;
+
+        status = cli_ai_model_get_u64(ctx, &offset, &tensor_offset);
+        if (status != CL_SUCCESS)
+            return status;
+        /* GGUF tensor offsets are relative to the tensor-data blob. The
+         * reference reader requires each descriptor to begin immediately
+         * after the preceding tensor's alignment-padded range; accepting a
+         * hole or overlap would make the model layout ambiguous. */
+        if (tensor_offset != expected_tensor_offset)
+            return cli_ai_model_malformed(ctx, "GGUF tensor data offsets are not contiguous");
+        remainder           = tensor_bytes % alignment;
+        padded_tensor_bytes = tensor_bytes;
+        if (remainder != 0) {
+            if (padded_tensor_bytes > UINT64_MAX - (alignment - remainder))
+                return cli_ai_model_malformed(ctx, "GGUF tensor data offset overflows");
+            padded_tensor_bytes += alignment - remainder;
+        }
+        if (expected_tensor_offset > UINT64_MAX - padded_tensor_bytes)
+            return cli_ai_model_malformed(ctx, "GGUF tensor data offset overflows");
+        if (expected_tensor_offset > UINT64_MAX - tensor_bytes)
+            return cli_ai_model_malformed(ctx, "GGUF tensor data offset overflows");
+        required_tensor_end = expected_tensor_offset + tensor_bytes;
+        expected_tensor_offset += padded_tensor_bytes;
+    }
+
+    data_offset = offset;
+    remainder   = data_offset % alignment;
+    if (remainder != 0) {
+        uint64_t padding = alignment - remainder;
+        if (data_offset > UINT64_MAX - padding)
+            return cli_ai_model_malformed(ctx, "GGUF tensor data offset overflows");
+        data_offset += padding;
+    }
+    /* Alignment is required before each tensor, but the file need not carry
+     * padding after its final tensor. Check the actual final payload end
+     * rather than the padded offset reserved for a possible next tensor. */
+    if (data_offset > file_len || required_tensor_end > file_len - data_offset)
+        return cli_ai_model_malformed(ctx, "GGUF tensor data exceeds the input");
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_scan_ai_model(cli_ctx *ctx)
+{
+    uint8_t magic[4];
+    uint8_t identifier[4];
+    uint64_t offset = 0;
+    cl_error_t status;
+
+    status = cli_ai_model_read(ctx, &offset, magic, sizeof(magic));
+    if (status != CL_SUCCESS)
+        return status;
+
+    if (memcmp(magic, "GGUF", sizeof(magic)) != 0)
+    {
+        if (ctx->fmap->len >= 8) {
+            offset = 4;
+            status = cli_ai_model_read(ctx, &offset, identifier, sizeof(identifier));
+            if (status != CL_SUCCESS)
+                return status;
+            if (memcmp(identifier, "TFL3", sizeof(identifier)) == 0)
+                return cli_ai_model_parse_tflite(ctx);
+        }
+        return cli_ai_model_parse_onnx(ctx);
+    }
+
+    return cli_ai_model_parse_gguf(ctx, offset);
+}
+
+/* Python bytecode files contain a small version-dependent header followed by
+ * a marshal-encoded code object. The scanner does not execute bytecode or
+ * materialize marshal strings; it only walks the bounded object graph so a
+ * recognized .pyc is not reported clean after inspecting a raw prefix. */
+#define CLI_PYTHON_MAX_OBJECTS 1048576U
+#define CLI_PYTHON_MAX_DEPTH   64U
+#define CLI_PYTHON_SKIP_CHUNK  4096U
+
+typedef struct cli_python_reader {
+    cli_ctx *ctx;
+    uint64_t file_len;
+    uint64_t offset;
+    uint64_t objects;
+    uint64_t references;
+    uint64_t string_references;
+} cli_python_reader_t;
+
+typedef struct cli_python_code_layout {
+    unsigned int leading_ints;
+    unsigned int object_count;
+    bool modern_line_tables;
+} cli_python_code_layout_t;
+
+static cl_error_t cli_python_read(cli_python_reader_t *reader, void *buffer, size_t size)
+{
+    cl_error_t status;
+
+    if (!reader || !reader->ctx || !reader->ctx->fmap || (!buffer && size != 0))
+        return CL_ENULLARG;
+    if (reader->offset > reader->file_len || (uint64_t)size > reader->file_len - reader->offset)
+        return CL_EPARSE;
+
+    status = cli_checktimelimit(reader->ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    {
+        size_t bytes_read = fmap_readn(reader->ctx->fmap, buffer, (size_t)reader->offset, size);
+
+        if (bytes_read == (size_t)-1) {
+            cli_mark_scan_incomplete(reader->ctx, "Python compiled bytecode input backing read failed");
+            return CL_EREAD;
+        }
+        if (bytes_read != size)
+            return CL_EPARSE;
+    }
+
+    reader->offset += (uint64_t)size;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_python_skip(cli_python_reader_t *reader, uint64_t size)
+{
+    uint8_t buffer[CLI_PYTHON_SKIP_CHUNK];
+    cl_error_t status;
+    size_t chunk;
+    size_t bytes_read;
+
+    if (!reader || !reader->ctx || !reader->ctx->fmap || reader->offset > reader->file_len ||
+        size > reader->file_len - reader->offset)
+        return CL_EPARSE;
+
+    while (size != 0) {
+        status = cli_checktimelimit(reader->ctx);
+        if (status != CL_SUCCESS)
+            return status;
+
+        chunk = size > sizeof(buffer) ? sizeof(buffer) : (size_t)size;
+        bytes_read = fmap_readn(reader->ctx->fmap, buffer, (size_t)reader->offset, chunk);
+        if (bytes_read == (size_t)-1) {
+            cli_mark_scan_incomplete(reader->ctx, "Python compiled bytecode skipped backing read failed");
+            return CL_EREAD;
+        }
+        if (bytes_read != chunk)
+            return CL_EPARSE;
+
+        reader->offset += (uint64_t)bytes_read;
+        size -= (uint64_t)bytes_read;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_python_u8(cli_python_reader_t *reader, uint8_t *value)
+{
+    return cli_python_read(reader, value, sizeof(*value));
+}
+
+static cl_error_t cli_python_u32(cli_python_reader_t *reader, uint32_t *value)
+{
+    uint8_t bytes[sizeof(uint32_t)];
+    cl_error_t status;
+
+    status = cli_python_read(reader, bytes, sizeof(bytes));
+    if (status != CL_SUCCESS)
+        return status;
+    *value = ((uint32_t)bytes[0]) |
+             ((uint32_t)bytes[1] << 8) |
+             ((uint32_t)bytes[2] << 16) |
+             ((uint32_t)bytes[3] << 24);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_python_i32(cli_python_reader_t *reader, int64_t *value)
+{
+    uint32_t raw;
+    cl_error_t status;
+
+    status = cli_python_u32(reader, &raw);
+    if (status != CL_SUCCESS)
+        return status;
+    if (raw & 0x80000000U)
+        *value = -((int64_t)((~raw) + 1U));
+    else
+        *value = (int64_t)raw;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_python_skip_length(cli_python_reader_t *reader)
+{
+    int64_t length;
+    cl_error_t status;
+
+    status = cli_python_i32(reader, &length);
+    if (status != CL_SUCCESS)
+        return status;
+    if (length < 0)
+        return CL_EPARSE;
+    return cli_python_skip(reader, (uint64_t)length);
+}
+
+static cl_error_t cli_python_skip_object(cli_python_reader_t *reader,
+                                         unsigned int depth,
+                                         const cli_python_code_layout_t *layout);
+
+static bool cli_python_type_can_reference(uint8_t type)
+{
+    switch (type & 0x7fU) {
+        case 'i':
+        case 'I':
+        case 'l':
+        case 'f':
+        case 'g':
+        case 'x':
+        case 'y':
+        case 's':
+        case 't':
+        case 'u':
+        case 'a':
+        case 'A':
+        case 'z':
+        case 'Z':
+        case '(':
+        case ')':
+        case '[':
+        case '{':
+        case '}':
+        case '<':
+        case '>':
+        case ':':
+        case 'c':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static cl_error_t cli_python_account_object(cli_python_reader_t *reader, uint8_t type)
+{
+    uint8_t base_type;
+
+    if (!reader || reader->objects >= CLI_PYTHON_MAX_OBJECTS)
+        return CL_EPARSE;
+    reader->objects++;
+    base_type = type & 0x7fU;
+    if (base_type == 't') {
+        if (reader->string_references >= CLI_PYTHON_MAX_OBJECTS)
+            return CL_EPARSE;
+        reader->string_references++;
+    }
+    if ((type & 0x80U) && cli_python_type_can_reference(type)) {
+        if (reader->references >= CLI_PYTHON_MAX_OBJECTS)
+            return CL_EPARSE;
+        reader->references++;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_python_skip_object_type(cli_python_reader_t *reader,
+                                              uint8_t encoded_type,
+                                              unsigned int depth,
+                                              const cli_python_code_layout_t *layout)
+{
+    uint8_t type = encoded_type & 0x7fU; /* marshal FLAG_REF */
+    uint8_t length;
+    int64_t count;
+    int64_t digits;
+    uint64_t i;
+    cl_error_t status;
+
+    if (depth > CLI_PYTHON_MAX_DEPTH)
+        return CL_EPARSE;
+    if ((type == 'r' || type == 'R') && (encoded_type & 0x80U))
+        return CL_EPARSE;
+
+    switch (type) {
+        case 'N': /* None */
+        case 'F': /* False */
+        case 'T': /* True */
+        case 'S': /* StopIteration */
+        case '.': /* Ellipsis */
+            return CL_SUCCESS;
+
+        case 'r': { /* reference */
+            uint32_t reference;
+
+            status = cli_python_u32(reader, &reference);
+            if (status != CL_SUCCESS)
+                return status;
+            return reference < reader->references ? CL_SUCCESS : CL_EPARSE;
+        }
+
+        case 'R': { /* string reference */
+            uint32_t reference;
+
+            status = cli_python_u32(reader, &reference);
+            if (status != CL_SUCCESS)
+                return status;
+            /* Python 2's TYPE_STRINGREF indexes the separate table populated
+             * by TYPE_INTERNED, not Python 3's FLAG_REF object table. Do not
+             * accept a forward or otherwise out-of-range string reference. */
+            return reference < reader->string_references ? CL_SUCCESS : CL_EPARSE;
+        }
+
+        case 'i': /* 32-bit integer */
+            return cli_python_skip(reader, sizeof(uint32_t));
+        case 'I': /* 64-bit integer */
+            return cli_python_skip(reader, sizeof(uint64_t));
+        case 'l': /* arbitrary precision integer */
+            status = cli_python_i32(reader, &digits);
+            if (status != CL_SUCCESS)
+                return status;
+            if (digits < 0)
+                digits = -digits;
+            if ((uint64_t)digits > UINT64_MAX / 2U)
+                return CL_EPARSE;
+            return cli_python_skip(reader, (uint64_t)digits * 2U);
+        case 'f': /* legacy textual float */
+        case 'x': /* legacy textual complex */
+            status = cli_python_u8(reader, &length);
+            if (status != CL_SUCCESS)
+                return status;
+            status = cli_python_skip(reader, length);
+            if (status != CL_SUCCESS || type != 'x')
+                return status;
+            status = cli_python_u8(reader, &length);
+            if (status != CL_SUCCESS)
+                return status;
+            return cli_python_skip(reader, length);
+        case 'g': /* binary float */
+            return cli_python_skip(reader, sizeof(double));
+        case 'y': /* binary complex */
+            return cli_python_skip(reader, sizeof(double) * 2U);
+
+        case 's': /* bytes */
+        case 't': /* interned bytes */
+        case 'u': /* unicode */
+        case 'a': /* ASCII */
+        case 'A': /* interned ASCII */
+            return cli_python_skip_length(reader);
+        case 'z': /* short ASCII */
+        case 'Z': /* interned short ASCII */
+            status = cli_python_u8(reader, &length);
+            if (status != CL_SUCCESS)
+                return status;
+            return cli_python_skip(reader, length);
+
+        case '(':
+        case '[':
+        case '<':
+        case '>':
+            status = cli_python_i32(reader, &count);
+            if (status != CL_SUCCESS)
+                return status;
+            if (count < 0)
+                return CL_EPARSE;
+            for (i = 0; i < (uint64_t)count; i++) {
+                status = cli_python_skip_object(reader, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            return CL_SUCCESS;
+
+        case ')': /* small tuple */
+            status = cli_python_u8(reader, &length);
+            if (status != CL_SUCCESS)
+                return status;
+            for (i = 0; i < length; i++) {
+                status = cli_python_skip_object(reader, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            return CL_SUCCESS;
+
+        case '{': /* dictionary, terminated by TYPE_NULL */
+        case '}': /* frozendict, terminated by TYPE_NULL */
+            for (;;) {
+                status = cli_python_u8(reader, &length);
+                if (status != CL_SUCCESS)
+                    return status;
+                if (length == 0)
+                    return CL_SUCCESS;
+                status = cli_python_account_object(reader, length);
+                if (status != CL_SUCCESS)
+                    return status;
+                status = cli_python_skip_object_type(reader, length, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+                status = cli_python_skip_object(reader, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+
+        case ':': /* slice (marshal protocol version 5+) */
+            for (i = 0; i < 3U; i++) {
+                status = cli_python_skip_object(reader, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            return CL_SUCCESS;
+
+        case 'c': /* code object */
+            if (!layout)
+                return CL_EPARSE;
+            for (i = 0; i < layout->leading_ints; i++) {
+                status = cli_python_skip(reader, sizeof(uint32_t));
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            /* The layout-specific eight object fields include code,
+             * constants, names, local-variable metadata, filename, and
+             * name; modern layouts use locals-plus metadata and add qualname. */
+            for (i = 0; i < layout->object_count; i++) {
+                status = cli_python_skip_object(reader, depth + 1U, layout);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+            status = cli_python_skip(reader, sizeof(uint32_t)); /* first line */
+            if (status != CL_SUCCESS)
+                return status;
+            status = cli_python_skip_object(reader, depth + 1U, layout); /* line table */
+            if (status != CL_SUCCESS || !layout->modern_line_tables)
+                return status;
+            return cli_python_skip_object(reader, depth + 1U, layout); /* exception table */
+
+        default:
+            return CL_EPARSE;
+    }
+}
+
+static cl_error_t cli_python_skip_object(cli_python_reader_t *reader,
+                                         unsigned int depth,
+                                         const cli_python_code_layout_t *layout)
+{
+    uint8_t type;
+    cl_error_t status;
+
+    status = cli_python_u8(reader, &type);
+    if (status != CL_SUCCESS || type == 0)
+        return status == CL_SUCCESS ? CL_EPARSE : status;
+    status = cli_python_account_object(reader, type);
+    if (status != CL_SUCCESS)
+        return status;
+    return cli_python_skip_object_type(reader, type, depth, layout);
+}
+
+static cl_error_t cli_python_try_layout(cli_ctx *ctx,
+                                        uint64_t file_len,
+                                        size_t header_size,
+                                        const cli_python_code_layout_t *layout)
+{
+    cli_python_reader_t reader;
+    uint8_t type;
+    cl_error_t status;
+
+    if ((uint64_t)header_size > file_len)
+        return CL_EPARSE;
+
+    reader.ctx      = ctx;
+    reader.file_len = file_len;
+    reader.offset   = header_size;
+    reader.objects   = 0;
+    reader.references = 0;
+    reader.string_references = 0;
+
+    status = cli_python_u8(&reader, &type);
+    if (status != CL_SUCCESS)
+        return status;
+    if ((type & 0x7fU) != 'c')
+        return CL_EPARSE;
+    status = cli_python_account_object(&reader, type);
+    if (status != CL_SUCCESS)
+        return status;
+    status = cli_python_skip_object_type(&reader, type, 0, layout);
+    if (status != CL_SUCCESS)
+        return status;
+    return reader.offset == file_len ? CL_SUCCESS : CL_EPARSE;
+}
+
+static cl_error_t cli_scan_python_compiled(cli_ctx *ctx)
+{
+    static const size_t header_sizes[] = {8U, 12U, 16U};
+    static const cli_python_code_layout_t layouts[] = {
+        {4U, 8U, false}, /* Python 2 and earlier */
+        {5U, 8U, false}, /* Python 3.0 through 3.7 */
+        {6U, 8U, false}, /* Python 3.8 through 3.10 */
+        {6U, 8U, true},  /* Python 3.11 and newer */
+    };
+    uint8_t magic[4];
+    uint64_t file_len;
+    cl_error_t status;
+    size_t header_index;
+    size_t layout_index;
+
+    if (!ctx || !ctx->fmap)
+        return CL_ENULLARG;
+    file_len = (uint64_t)ctx->fmap->len;
+    if (file_len < sizeof(magic))
+        goto malformed;
+
+    {
+        cli_python_reader_t reader = {ctx, file_len, 0, 0, 0, 0};
+        status = cli_python_read(&reader, magic, sizeof(magic));
+    }
+    if (status != CL_SUCCESS)
+        return status;
+    if (magic[2] != 0x0d || magic[3] != 0x0a)
+        goto malformed;
+
+    for (header_index = 0; header_index < sizeof(header_sizes) / sizeof(header_sizes[0]); header_index++) {
+        for (layout_index = 0; layout_index < sizeof(layouts) / sizeof(layouts[0]); layout_index++) {
+            status = cli_python_try_layout(ctx, file_len, header_sizes[header_index], &layouts[layout_index]);
+            if (status == CL_SUCCESS)
+                return CL_SUCCESS;
+            if (status != CL_EPARSE)
+                return status;
+        }
+    }
+
+malformed:
+    cli_mark_scan_incomplete(ctx, "Python compiled bytecode is malformed or unsupported");
+    return CL_EPARSE;
 }
 
 static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
 {
     cl_error_t status          = CL_EPARSE;
+    cl_error_t deadline_status = CL_SUCCESS;
+    cl_error_t skip_status     = CL_SUCCESS;
     cl_unrar_error_t unrar_ret = UNRAR_ERR;
 
     unsigned int file_count = 0;
@@ -332,6 +2828,7 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
     char *extract_fullpath = NULL;
     char *comment_fullpath = NULL;
     uint64_t temporary_reserved = 0;
+    int extracted_fd = -1;
 
     UNUSEDPARAM(desc);
 
@@ -348,6 +2845,10 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
     /*
      * Open the archive.
      */
+    status = cli_rar_checktimelimit(ctx, "RAR archive inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        goto done;
+
     if (UNRAR_OK != (unrar_ret = cli_unrar_open(filepath, &hArchive, &comment, &comment_size, cli_debug_flag))) {
         if (unrar_ret == UNRAR_ENCRYPTED) {
             cli_dbgmsg("RAR: Encrypted main header\n");
@@ -357,10 +2858,12 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
             goto done;
         }
         status = cli_rar_error_to_scan_result(unrar_ret);
-        if (status == CL_EFORMAT)
-            cli_mark_scan_incomplete(ctx, "RAR archive header could not be opened completely");
+        cli_mark_scan_incomplete(ctx, "RAR archive header could not be opened completely");
         goto done;
     }
+    status = cli_rar_checktimelimit(ctx, "RAR archive inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        goto done;
 
     /* If the archive header had a comment, write it to the comment dir. */
     if ((comment != NULL) && (comment_size > 0)) {
@@ -368,6 +2871,7 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
         if (ctx->engine->keeptmp) {
             int comment_fd = -1;
             if (!(comment_fullpath = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "comments"))) {
+                cli_mark_scan_incomplete(ctx, "RAR archive comment output could not be allocated");
                 status = CL_EMEM;
                 goto done;
             }
@@ -375,12 +2879,28 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
             comment_fd = open(comment_fullpath, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
             if (comment_fd < 0) {
                 cli_dbgmsg("RAR: ERROR: Failed to open output file\n");
+                cli_mark_scan_incomplete(ctx, "RAR archive comment output could not be opened");
+                status = CL_ECREAT;
+                goto done;
             } else {
                 cli_dbgmsg("RAR: Writing the archive comment to temp file: %s\n", comment_fullpath);
-                if (0 == write(comment_fd, comment, comment_size)) {
+                status = cli_rar_write_comment(ctx, comment_fd, comment, comment_size);
+                if (status != CL_SUCCESS) {
                     cli_dbgmsg("RAR: ERROR: Failed to write to output file\n");
+                    if (close(comment_fd) != 0) {
+                        cli_mark_scan_incomplete(ctx, "RAR archive comment output could not be closed");
+                        status = cli_merge_cleanup_status(status, CL_EWRITE);
+                    }
+                    comment_fd = -1;
+                    goto done;
                 }
-                close(comment_fd);
+                if (close(comment_fd) != 0) {
+                    cli_mark_scan_incomplete(ctx, "RAR archive comment output could not be closed");
+                    status = cli_merge_cleanup_status(status, CL_EWRITE);
+                    comment_fd = -1;
+                    goto done;
+                }
+                comment_fd = -1;
             }
         }
 
@@ -404,6 +2924,10 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
     do {
         status = CL_SUCCESS;
 
+        status = cli_rar_checktimelimit(ctx, "RAR archive inspection reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
+
         /* Zero out the metadata struct before we read the header */
         memset(&metadata, 0, sizeof(unrar_metadata_t));
 
@@ -411,17 +2935,27 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
          * Get the header information for the next file in the archive.
          */
         unrar_ret = cli_unrar_peek_file_header(hArchive, &metadata);
+        deadline_status = cli_rar_checktimelimit(ctx, "RAR archive inspection reached the configured time limit");
+        if (deadline_status != CL_SUCCESS) {
+            status = deadline_status;
+            goto done;
+        }
         if (unrar_ret != UNRAR_OK) {
             if (unrar_ret == UNRAR_ENCRYPTED) {
                 /* Found an encrypted file header, must skip. */
                 cli_dbgmsg("RAR: Encrypted file header, unable to reading file metadata and file contents. Skipping file...\n");
                 nEncryptedFilesFound += 1;
 
-                if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                skip_status = cli_rar_skip_file_with_deadline(hArchive, ctx);
+                if (CL_SUCCESS != skip_status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
-                    cli_mark_scan_incomplete(ctx, "RAR encrypted member could not be skipped completely");
-                    status = CL_EFORMAT;
+                    if (skip_status != CL_ETIMEOUT) {
+                        cli_mark_scan_incomplete(ctx, "RAR encrypted member could not be skipped completely");
+                        status = cli_rar_skip_failure_to_scan_result(skip_status);
+                    } else {
+                        status = skip_status;
+                    }
                     break;
                 }
                 cli_mark_scan_incomplete(ctx, "RAR encrypted member contents were not inspected");
@@ -461,11 +2995,16 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                 /* Entry is a directory. Skip. */
                 cli_dbgmsg("RAR: Found directory. Skipping to next file.\n");
 
-                if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                skip_status = cli_rar_skip_file_with_deadline(hArchive, ctx);
+                if (CL_SUCCESS != skip_status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("RAR: Failed to skip directory. RAR archive extraction has failed.\n");
-                    cli_mark_scan_incomplete(ctx, "RAR directory member could not be skipped completely");
-                    status = CL_EFORMAT;
+                    if (skip_status != CL_ETIMEOUT) {
+                        cli_mark_scan_incomplete(ctx, "RAR directory member could not be skipped completely");
+                        status = cli_rar_skip_failure_to_scan_result(skip_status);
+                    } else {
+                        status = skip_status;
+                    }
                     break;
                 }
             } else if ((status = cli_checklimits("RAR", ctx, metadata.unpack_size, 0, 0)) != CL_SUCCESS) {
@@ -474,11 +3013,16 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
 
                 cli_dbgmsg("RAR: Next file is too large (%" PRIu64 " bytes); it would exceed max scansize.  Skipping to next file.\n", metadata.unpack_size);
 
-                if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                skip_status = cli_rar_skip_file_with_deadline(hArchive, ctx);
+                if (CL_SUCCESS != skip_status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
-                    cli_mark_scan_incomplete(ctx, "RAR limited member could not be skipped completely");
-                    status = CL_EFORMAT;
+                    if (skip_status != CL_ETIMEOUT) {
+                        cli_mark_scan_incomplete(ctx, "RAR limited member could not be skipped completely");
+                        status = cli_rar_skip_failure_to_scan_result(skip_status);
+                    } else {
+                        status = skip_status;
+                    }
                     break;
                 }
             } else if (metadata.encrypted != 0) {
@@ -487,10 +3031,12 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                 nEncryptedFilesFound += 1;
                 cli_mark_scan_incomplete(ctx, "RAR encrypted member contents were not inspected");
 
-                if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                skip_status = cli_rar_skip_file_with_deadline(hArchive, ctx);
+                if (CL_SUCCESS != skip_status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
-                    status = CL_EFORMAT;
+                    status = (skip_status == CL_ETIMEOUT) ? skip_status :
+                             cli_rar_skip_failure_to_scan_result(skip_status);
                     break;
                 }
             } else {
@@ -514,6 +3060,7 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                 }
                 if (NULL == extract_fullpath) {
                     cli_dbgmsg("RAR: Memory error allocating filename for extracted file.");
+                    cli_mark_scan_incomplete(ctx, "RAR extracted member temporary output could not be allocated");
                     cli_scan_release_temporary(ctx, temporary_reserved);
                     temporary_reserved = 0;
                     status = CL_EMEM;
@@ -521,8 +3068,23 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                 }
                 cli_dbgmsg("RAR: Extracting file: %s to %s\n", metadata.filename, extract_fullpath);
 
-                unrar_ret = cli_unrar_extract_file(hArchive, extract_fullpath, NULL);
-                if (unrar_ret != UNRAR_OK) {
+                status = cli_rar_checktimelimit(ctx, "RAR member extraction reached the configured time limit");
+                if (status != CL_SUCCESS)
+                    goto done;
+
+                unrar_ret = cli_unrar_extract_file_ex(hArchive, extract_fullpath, NULL,
+                                                      cli_rar_progress_callback, ctx,
+                                                      metadata.unpack_size);
+                deadline_status = cli_rar_checktimelimit(ctx, "RAR member extraction reached the configured time limit");
+                if (deadline_status != CL_SUCCESS) {
+                    status = deadline_status;
+                    if (!ctx->engine->keeptmp && cli_unlink(extract_fullpath)) {
+                        cli_mark_scan_incomplete(ctx, "RAR extracted member could not be removed");
+                        status = cli_merge_cleanup_status(status, CL_EUNLINK);
+                    }
+                    cli_scan_release_temporary(ctx, temporary_reserved);
+                    temporary_reserved = 0;
+                } else if (unrar_ret != UNRAR_OK) {
                     /*
                      * Some other error extracting the file
                      */
@@ -531,12 +3093,15 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                     status = cli_rar_error_to_scan_result(unrar_ret);
                     if (status == CL_SUCCESS || status == CL_BREAK)
                         status = CL_EUNPACK;
-                    if (!ctx->engine->keeptmp)
-                        (void)cli_unlink(extract_fullpath);
+                    if (!ctx->engine->keeptmp && cli_unlink(extract_fullpath)) {
+                        cli_mark_scan_incomplete(ctx, "RAR extracted member could not be removed");
+                        status = cli_merge_cleanup_status(status, CL_EUNLINK);
+                    }
                     cli_scan_release_temporary(ctx, temporary_reserved);
                     temporary_reserved = 0;
                 } else {
                     bool extracted_file_exists;
+                    STATBUF extracted_stat;
 
                     /*
                      * File should be extracted...
@@ -558,25 +3123,35 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                      */
                     cli_dbgmsg("RAR: Extraction complete.  Scanning now...\n");
                     extracted_file_exists = (access(extract_fullpath, F_OK) == 0);
-                    if (temporary_reserved) {
-                        status = cli_magic_scan_file_reserved(extract_fullpath, ctx, filename_base,
-                                                              LAYER_ATTRIBUTES_NONE);
-                    } else {
-                        status = cli_magic_scan_file(extract_fullpath, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
+                    if (!extracted_file_exists) {
+                        cli_mark_scan_incomplete(ctx, "RAR extracted member output was not materialized");
+                        status = CL_EUNPACK;
+                        goto done;
                     }
-                    if (CL_EOPEN == status && !extracted_file_exists) {
-                        /* A successful extractor may report no output for an
-                         * empty or unsupported member. Only that no-file case
-                         * is optional; an existing output that cannot be
-                         * opened means required content was not inspected. */
-                        status = CL_SUCCESS;
-                    } else if (CL_SUCCESS != status) {
-                        if (CL_EOPEN == status) {
-                            cli_mark_scan_incomplete(ctx, "RAR extracted member could not be opened");
-                            status = CL_EPARSE;
-                        }
-                        if (!ctx->engine->keeptmp && extracted_file_exists) {
-                            (void)cli_unlink(extract_fullpath);
+
+                    extracted_fd = safe_open(extract_fullpath, O_RDONLY | O_BINARY);
+                    if (extracted_fd < 0 || FSTAT(extracted_fd, &extracted_stat) != 0 ||
+                        extracted_stat.st_size < 0 || !S_ISREG(extracted_stat.st_mode) ||
+                        (uint64_t)extracted_stat.st_size != metadata.unpack_size) {
+                        cli_mark_scan_incomplete(ctx, "RAR extracted member size or type did not match its declaration");
+                        status = CL_EUNPACK;
+                        goto done;
+                    }
+
+                    status = cli_magic_scan_desc_type_reserved(extracted_fd, extract_fullpath, ctx, CL_TYPE_ANY,
+                                                               filename_base, LAYER_ATTRIBUTES_NONE);
+                    if (close(extracted_fd) != 0) {
+                        extracted_fd = -1;
+                        cli_mark_scan_incomplete(ctx, "RAR extracted member descriptor could not be closed");
+                        status = cli_merge_cleanup_status(status, CL_EREAD);
+                    } else {
+                        extracted_fd = -1;
+                    }
+
+                    if (CL_SUCCESS != status) {
+                        if (!ctx->engine->keeptmp && extracted_file_exists && cli_unlink(extract_fullpath)) {
+                            cli_mark_scan_incomplete(ctx, "RAR extracted member could not be removed");
+                            status = cli_merge_cleanup_status(status, CL_EUNLINK);
                         }
                         goto done;
                     }
@@ -586,8 +3161,7 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
                         if (cli_unlink(extract_fullpath)) {
                             cli_dbgmsg("RAR: Failed to unlink the extracted file: %s\n", extract_fullpath);
                             cli_mark_scan_incomplete(ctx, "RAR extracted member could not be removed");
-                            if (status == CL_SUCCESS || status == CL_VERIFIED)
-                                status = CL_EUNLINK;
+                            status = cli_merge_cleanup_status(status, CL_EUNLINK);
                         }
                     }
                 }
@@ -620,21 +3194,35 @@ static cl_error_t cli_scanrar_file(const char *filepath, int desc, cli_ctx *ctx)
     }
 
 done:
+    if (extracted_fd != -1) {
+        if (close(extracted_fd) != 0) {
+            cli_mark_scan_incomplete(ctx, "RAR extracted member descriptor could not be closed");
+            status = cli_merge_cleanup_status(status, CL_EREAD);
+        }
+        extracted_fd = -1;
+    }
+
     if (NULL != comment) {
         free(comment);
         comment = NULL;
     }
 
     if (NULL != comment_fullpath) {
-        if (!ctx->engine->keeptmp) {
-            cli_rmdirs(comment_fullpath);
+        if (!ctx->engine->keeptmp && cli_rmdirs(comment_fullpath) != 0) {
+            cli_mark_scan_incomplete(ctx, "RAR archive comment temporary directory could not be removed");
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
         free(comment_fullpath);
         comment_fullpath = NULL;
     }
 
     if (NULL != hArchive) {
-        cli_unrar_close(hArchive);
+        cl_error_t close_status = cli_rar_error_to_scan_result(cli_unrar_close_ex(hArchive));
+
+        if (close_status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "RAR decoder archive could not be closed");
+            status = cli_merge_cleanup_status(status, close_status);
+        }
         hArchive = NULL;
     }
 
@@ -647,8 +3235,7 @@ done:
         if (!ctx->engine->keeptmp && access(extract_fullpath, F_OK) == 0 &&
             cli_unlink(extract_fullpath)) {
             cli_mark_scan_incomplete(ctx, "RAR extracted member could not be removed");
-            if (status == CL_SUCCESS || status == CL_VERIFIED)
-                status = CL_EUNLINK;
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
         free(extract_fullpath);
         extract_fullpath = NULL;
@@ -677,6 +3264,49 @@ done:
     return status;
 }
 
+static cl_error_t cli_rar_stage_fmap(cli_ctx *ctx, char **tmpname, int *tmpfd)
+{
+    uint8_t buffer[FILEBUFF];
+    size_t copied = 0;
+    cl_error_t status;
+
+    if (!ctx || !ctx->fmap || !tmpname || !tmpfd)
+        return CL_EARG;
+
+    *tmpname = NULL;
+    *tmpfd   = -1;
+
+    status = cli_gentempfd(ctx->this_layer_tmpdir, tmpname, tmpfd);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "RAR temporary input could not be created");
+        return status;
+    }
+
+    while (copied < ctx->fmap->len) {
+        size_t chunk = MIN(sizeof(buffer), ctx->fmap->len - copied);
+        size_t nread;
+
+        status = cli_rar_checktimelimit(ctx, "RAR temporary input staging reached the configured time limit");
+        if (status != CL_SUCCESS)
+            return status;
+
+        nread = fmap_readn(ctx->fmap, buffer, copied, chunk);
+        if (nread != chunk) {
+            cli_mark_scan_incomplete(ctx, "RAR input could not be staged completely");
+            return CL_EREAD;
+        }
+
+        status = cli_write_temp_output(ctx, *tmpfd, buffer, chunk,
+                                       "RAR temporary input staging reached the configured time limit",
+                                       "RAR input could not be staged completely");
+        if (status != CL_SUCCESS)
+            return status;
+        copied += chunk;
+    }
+
+    return CL_SUCCESS;
+}
+
 static cl_error_t cli_scanrar(cli_ctx *ctx)
 {
     cl_error_t status = CL_SUCCESS;
@@ -689,6 +3319,15 @@ static cl_error_t cli_scanrar(cli_ctx *ctx)
     uint64_t temporary_size = 0;
     bool temporary_reserved = false;
 
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "RAR input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+
     if ((SCAN_UNPRIVILEGED) ||
         (NULL == ctx->fmap->path) ||
         (0 != access(ctx->fmap->path, R_OK)) ||
@@ -700,12 +3339,20 @@ static cl_error_t cli_scanrar(cli_ctx *ctx)
         if (status != CL_SUCCESS)
             goto done;
         temporary_reserved = true;
-        status             = fmap_dump_to_file(ctx->fmap, ctx->fmap->path, ctx->this_layer_tmpdir, &tmpname, &tmpfd, 0, SIZE_MAX);
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "RAR temporary input admission reached the configured time limit");
+            goto done;
+        }
+        status             = cli_rar_stage_fmap(ctx, &tmpname, &tmpfd);
         if (status != CL_SUCCESS) {
             cli_dbgmsg("cli_magic_scan: failed to generate temporary file.\n");
             cli_mark_scan_incomplete(ctx, "RAR input could not be staged completely");
             goto done;
         }
+        status = cli_rar_checktimelimit(ctx, "RAR temporary input handoff reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
         filepath = tmpname;
         fd       = tmpfd;
     } else {
@@ -727,12 +3374,20 @@ static cl_error_t cli_scanrar(cli_ctx *ctx)
         if (status != CL_SUCCESS)
             goto done;
         temporary_reserved = true;
-        status             = fmap_dump_to_file(ctx->fmap, ctx->fmap->path, ctx->this_layer_tmpdir, &tmpname, &tmpfd, 0, SIZE_MAX);
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "RAR fallback input admission reached the configured time limit");
+            goto done;
+        }
+        status             = cli_rar_stage_fmap(ctx, &tmpname, &tmpfd);
         if (status != CL_SUCCESS) {
             cli_dbgmsg("cli_magic_scan: failed to generate temporary file.\n");
             cli_mark_scan_incomplete(ctx, "RAR fallback input could not be staged completely");
             goto done;
         }
+        status = cli_rar_checktimelimit(ctx, "RAR fallback input handoff reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
         filepath = tmpname;
         fd       = tmpfd;
 
@@ -750,7 +3405,7 @@ done:
     if (tmpname != NULL) {
         free(tmpname);
     }
-    return status;
+    return cli_rar_reconcile_status(ctx, status);
 }
 
 /**
@@ -791,19 +3446,14 @@ typedef struct {
 static cl_error_t cli_egg_write_temp(void *opaque, const void *data, size_t length)
 {
     cli_egg_temp_output *output = (cli_egg_temp_output *)opaque;
-    cl_error_t status;
 
     if (output == NULL || output->ctx == NULL || output->fd < 0 || (data == NULL && length != 0))
         return CL_EARG;
 
-    status = cli_checktimelimit(output->ctx);
-    if (status != CL_SUCCESS)
-        return status;
-
-    if (length != 0 && cli_writen(output->fd, data, length) != length) {
-        cli_mark_scan_incomplete(output->ctx, "EGG member temporary spool write was incomplete");
-        return CL_EWRITE;
-    }
+    if (length != 0)
+        return cli_write_temp_output(output->ctx, output->fd, data, length,
+                                     "EGG member temporary output reached the configured time limit",
+                                     "EGG member temporary spool write was incomplete");
 
     return CL_SUCCESS;
 }
@@ -827,6 +3477,11 @@ static cl_error_t cli_egg_scan_member(void *hArchive, const cl_egg_metadata *met
         return status;
     temporary_reserved = true;
 
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "EGG member temporary admission reached the configured time limit");
+        goto done;
+    }
     status = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "egg", &tempfile, &fd);
     if (status != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "EGG member temporary spool could not be created");
@@ -848,23 +3503,28 @@ static cl_error_t cli_egg_scan_member(void *hArchive, const cl_egg_metadata *met
         goto done;
     }
 
-    status = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, CL_TYPE_ANY, filename,
-                                               LAYER_ATTRIBUTES_NONE);
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "EGG nested member handoff reached the configured time limit");
+    } else {
+        status = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, CL_TYPE_ANY, filename,
+                                                   LAYER_ATTRIBUTES_NONE);
+    }
     if (status != CL_SUCCESS && status != CL_VIRUS)
         cli_mark_scan_incomplete(ctx, "EGG nested member scan did not complete");
 
 done:
     if (fd >= 0) {
-        if (close(fd) != 0 && status == CL_SUCCESS) {
+        if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "EGG member temporary spool could not be closed");
-            status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
         fd = -1;
     }
     if (tempfile != NULL) {
-        if (!ctx->engine->keeptmp && cli_unlink(tempfile) != 0 && status == CL_SUCCESS) {
+        if (!ctx->engine->keeptmp && cli_unlink(tempfile) != 0) {
             cli_mark_scan_incomplete(ctx, "EGG member temporary spool could not be removed");
-            status = CL_EUNLINK;
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
         free(tempfile);
     }
@@ -874,7 +3534,178 @@ done:
     return status;
 }
 
-static cl_error_t cli_scanegg(cli_ctx *ctx)
+#define EGG_METADATA_INPUT_WINDOW (64U * 1024U)
+
+typedef struct {
+    cli_ctx *ctx;
+    int fd;
+    uint64_t reserved;
+} cli_egg_metadata_output;
+
+static cl_error_t cli_egg_write_metadata(const unsigned char *data, size_t length, void *opaque)
+{
+    cli_egg_metadata_output *output = opaque;
+    uint64_t projected;
+    cl_error_t status;
+
+    if (output == NULL || output->ctx == NULL || output->fd < 0 ||
+        (data == NULL && length != 0))
+        return CL_EARG;
+    if (length == 0)
+        return CL_SUCCESS;
+    if ((uint64_t)length > UINT64_MAX - output->reserved) {
+        cli_mark_scan_incomplete(output->ctx, "EGG converted metadata size accounting overflowed");
+        return CL_EFORMAT;
+    }
+
+    projected = output->reserved + (uint64_t)length;
+    status    = cli_checklimits("EGG string metadata", output->ctx, projected, 0, 0);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(output->ctx, "EGG converted metadata exceeds configured scan limits");
+        return status;
+    }
+    status = cli_scan_reserve_temporary(output->ctx, (uint64_t)length);
+    if (status != CL_SUCCESS)
+        return status;
+    status = cli_write_temp_output(output->ctx, output->fd, data, length,
+                                   "EGG metadata conversion reached the configured time limit",
+                                   "EGG metadata conversion spool write was incomplete");
+    if (status != CL_SUCCESS) {
+        cli_scan_release_temporary(output->ctx, (uint64_t)length);
+        return status;
+    }
+
+    output->reserved = projected;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_egg_scan_converted_metadata(cli_ctx *ctx, size_t offset, size_t length,
+                                                  uint16_t codepage)
+{
+    unsigned char input[EGG_METADATA_INPUT_WINDOW];
+    cli_codepage_utf8_stream_t *converter = NULL;
+    cli_egg_metadata_output output;
+    uint64_t converted_size = 0;
+    char *tempfile           = NULL;
+    size_t consumed          = 0;
+    int fd                   = -1;
+    cl_error_t status;
+
+    memset(&output, 0, sizeof(output));
+    output.ctx = ctx;
+    output.fd  = -1;
+
+    status = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "egg-metadata", &tempfile, &fd);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "EGG metadata conversion spool could not be created");
+        goto done;
+    }
+    output.fd = fd;
+
+    status = cli_codepage_utf8_stream_open(codepage, cli_egg_write_metadata, &output, &converter);
+    if (status == CL_BREAK) {
+        cli_mark_scan_incomplete(ctx, "EGG filename uses an unsupported codepage converter");
+        status = CL_EUNPACK;
+        goto done;
+    }
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "EGG filename codepage conversion could not be initialized");
+        goto done;
+    }
+
+    while (consumed < length) {
+        size_t chunk = MIN(sizeof(input), length - consumed);
+
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "EGG metadata conversion reached the configured time limit");
+            goto done;
+        }
+        if (fmap_readn(ctx->fmap, input, offset + consumed, chunk) != chunk) {
+            cli_mark_scan_incomplete(ctx, "EGG metadata could not be read completely during conversion");
+            status = CL_EREAD;
+            goto done;
+        }
+        status = cli_codepage_utf8_stream_process(converter, input, chunk);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "EGG filename codepage conversion rejected the complete metadata");
+            goto done;
+        }
+        consumed += chunk;
+    }
+
+    status = cli_codepage_utf8_stream_finish(converter, &converted_size);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "EGG filename codepage conversion ended with incomplete state");
+        goto done;
+    }
+    if (converted_size != output.reserved) {
+        cli_mark_scan_incomplete(ctx, "EGG converted metadata length disagreed with staged output");
+        status = CL_EFORMAT;
+        goto done;
+    }
+    if (lseek(fd, 0, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(ctx, "EGG converted metadata spool could not be rewound");
+        status = CL_ESEEK;
+        goto done;
+    }
+
+    status = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, CL_TYPE_ANY,
+                                               "egg-metadata", LAYER_ATTRIBUTES_NORMALIZED);
+    if (status != CL_SUCCESS && status != CL_VIRUS)
+        cli_mark_scan_incomplete(ctx, "EGG converted metadata scan did not complete");
+
+done:
+    cli_codepage_utf8_stream_free(converter);
+    status = cli_cleanup_compressed_temp(ctx, &fd, tempfile, status, output.reserved,
+                                         "EGG converted metadata spool could not be closed",
+                                         "EGG converted metadata spool could not be removed");
+    free(tempfile);
+    return status;
+}
+
+static cl_error_t cli_egg_scan_metadata_ranges(void *hArchive, cli_ctx *ctx)
+{
+    uint64_t index = 0;
+
+    for (;;) {
+        uint16_t codepage;
+        size_t offset;
+        size_t length;
+        cl_error_t status;
+
+        status = cli_egg_metadata_range(hArchive, index, &offset, &length, &codepage);
+        if (status == CL_BREAK)
+            return CL_SUCCESS;
+        if (status != CL_SUCCESS)
+            return status;
+
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "EGG metadata traversal reached the configured time limit");
+            return status;
+        }
+        if (codepage == CODEPAGE_UTF8)
+            status = cli_magic_scan_nested_fmap_type(ctx->fmap, offset, length, ctx,
+                                                     CL_TYPE_ANY, "egg-metadata",
+                                                     LAYER_ATTRIBUTES_NONE);
+        else
+            status = cli_egg_scan_converted_metadata(ctx, offset, length, codepage);
+        if (status != CL_SUCCESS)
+            return status;
+        index++;
+    }
+}
+
+static cl_error_t egg_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+cl_error_t cli_scanegg(cli_ctx *ctx)
 {
     cl_error_t status = CL_SUCCESS;
     cl_error_t egg_ret;
@@ -896,7 +3727,17 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
 
     if (ctx == NULL) {
         cli_dbgmsg("EGG: Invalid arguments!\n");
-        return CL_EARG;
+        return CL_ENULLARG;
+    }
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "EGG input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL) {
+        return CL_ENULLARG;
+    }
+    if (ctx->options == NULL) {
+        return CL_ENULLARG;
     }
 
     cli_dbgmsg("in scanegg()\n");
@@ -907,7 +3748,7 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
     /*
      * Open the archive.
      */
-    if (CL_SUCCESS != (egg_ret = cli_egg_open(ctx->fmap, &hArchive, &comments, &nComments))) {
+    if (CL_SUCCESS != (egg_ret = cli_egg_open_ex(ctx->fmap, &hArchive, &comments, &nComments, ctx))) {
         if (egg_ret == CL_EUNPACK) {
             cli_dbgmsg("EGG: Encrypted main header\n");
             nEncryptedFilesFound += 1;
@@ -919,6 +3760,10 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
         status = egg_ret;
         goto done;
     }
+
+    status = cli_egg_scan_metadata_ranges(hArchive, ctx);
+    if (status != CL_SUCCESS)
+        goto done;
 
     /* If the archive header had a comment, write it to the comment dir. */
     if (comments != NULL) {
@@ -934,6 +3779,7 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                 snprintf(prefix, sizeof(prefix), "comments_%u", i);
 
                 if (!(comment_fullpath = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, prefix))) {
+                    cli_mark_scan_incomplete(ctx, "EGG archive comment output could not be allocated");
                     status = CL_EMEM;
                     goto done;
                 }
@@ -941,6 +3787,7 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                 comment_fd = open(comment_fullpath, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
                 if (comment_fd < 0) {
                     cli_dbgmsg("EGG: ERROR: Failed to open output file\n");
+                    cli_mark_scan_incomplete(ctx, "EGG archive comment output could not be opened");
                     status = CL_ECREAT;
                     goto done;
                 } else {
@@ -948,23 +3795,27 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                     size_t comment_length = strlen(comments[i]);
                     if (cli_writen(comment_fd, comments[i], comment_length) != comment_length) {
                         cli_dbgmsg("EGG: ERROR: Failed to write to output file\n");
-                        close(comment_fd);
+                        cli_mark_scan_incomplete(ctx, "EGG archive comment output could not be written completely");
                         status = CL_EWRITE;
+                        if (close(comment_fd) != 0) {
+                            cli_mark_scan_incomplete(ctx, "EGG archive comment output could not be closed");
+                            status = cli_merge_cleanup_status(status, CL_EWRITE);
+                        }
                         goto done;
                     }
-                    close(comment_fd);
+                    if (close(comment_fd) != 0) {
+                        cli_mark_scan_incomplete(ctx, "EGG archive comment output could not be closed");
+                        status = cli_merge_cleanup_status(CL_SUCCESS, CL_EWRITE);
+                        goto done;
+                    }
                 }
                 free(comment_fullpath);
                 comment_fullpath = NULL;
             }
 
-            /*
-             * Scan the comment.
-             */
-            status = cli_magic_scan_buff(comments[i], strlen(comments[i]), ctx, NULL, LAYER_ATTRIBUTES_NONE);
-            if (status != CL_SUCCESS) {
-                goto done;
-            }
+            /* The complete source range was scanned above through the bounded
+             * EGG metadata-range interface.  The retained compatibility
+             * string is used only for KeepTemporary output here. */
         }
     }
 
@@ -997,6 +3848,8 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                 incomplete_status = CL_EUNPACK;
 
                 status = cli_egg_skip_file(hArchive);
+                if (status == CL_BREAK)
+                    break;
                 if (CL_SUCCESS != status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("EGG: Failed to skip file. EGG archive extraction has failed.\n");
@@ -1040,6 +3893,8 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                 cli_dbgmsg("EGG: Found directory. Skipping to next file.\n");
 
                 status = cli_egg_skip_file(hArchive);
+                if (status == CL_BREAK)
+                    break;
                 if (CL_SUCCESS != status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("EGG: Failed to skip directory. EGG archive extraction has failed.\n");
@@ -1061,6 +3916,8 @@ static cl_error_t cli_scanegg(cli_ctx *ctx)
                 incomplete_status = CL_EUNPACK;
 
                 status = cli_egg_skip_file(hArchive);
+                if (status == CL_BREAK)
+                    break;
                 if (CL_SUCCESS != status) {
                     /* Failed to skip!  Break extraction loop. */
                     cli_dbgmsg("EGG: Failed to skip file. EGG archive extraction has failed.\n");
@@ -1157,7 +4014,7 @@ done:
 
     cli_dbgmsg("EGG: Exit code: %d\n", status);
 
-    return status;
+    return egg_reconcile_status(ctx, status);
 }
 
 static void cli_arj_close_output(cli_ctx *ctx, int *fd, cl_error_t *status)
@@ -1167,8 +4024,7 @@ static void cli_arj_close_output(cli_ctx *ctx, int *fd, cl_error_t *status)
 
     if (close(*fd) != 0) {
         cli_mark_scan_incomplete(ctx, "ARJ temporary output could not be closed");
-        if (*status == CL_SUCCESS || *status == CL_VERIFIED || *status == CL_BREAK)
-            *status = CL_EWRITE;
+        *status = cli_merge_cleanup_status(*status, CL_EWRITE);
     }
     *fd = -1;
 }
@@ -1180,8 +4036,7 @@ static cl_error_t cli_arj_cleanup_dir(cli_ctx *ctx, char **dir, cl_error_t statu
 
     if (!ctx->engine->keeptmp && cli_rmdirs(*dir) != 0) {
         cli_mark_scan_incomplete(ctx, "ARJ temporary directory could not be removed");
-        if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
 
     free(*dir);
@@ -1189,7 +4044,15 @@ static cl_error_t cli_arj_cleanup_dir(cli_ctx *ctx, char **dir, cl_error_t statu
     return status;
 }
 
-static cl_error_t cli_scanarj(cli_ctx *ctx)
+static cl_error_t cli_arj_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+cl_error_t cli_scanarj(cli_ctx *ctx)
 {
     cl_error_t ret            = CL_SUCCESS;
     cl_error_t deferred_limit = CL_SUCCESS;
@@ -1200,7 +4063,19 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
 
     cli_dbgmsg("in cli_scanarj()\n");
 
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "ARJ input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
     memset(&metadata, 0, sizeof(arj_metadata_t));
+    metadata.ctx = ctx;
 
     /* generate the temporary directory */
     if (!(dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "arj-tmp"))) {
@@ -1217,6 +4092,12 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
 
     ret = cli_unarj_open(ctx->fmap, dir, &metadata);
     if (ret != CL_SUCCESS) {
+        if (!ctx->scan_incomplete && ret != CL_BREAK) {
+            cli_mark_scan_incomplete(ctx,
+                                     ret == CL_EREAD
+                                         ? "ARJ main header could not be read completely"
+                                         : "ARJ main header could not be inspected completely");
+        }
         ret = cli_arj_cleanup_dir(ctx, &dir, ret);
         cli_dbgmsg("ARJ: Error: %s\n", cl_strerror(ret));
         return ret;
@@ -1228,6 +4109,12 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
         ret = cli_unarj_prepare_file(&metadata);
         if (ret != CL_SUCCESS) {
             cli_dbgmsg("ARJ: cli_unarj_prepare_file Error: %s\n", cl_strerror(ret));
+            if (ret != CL_BREAK && !ctx->scan_incomplete) {
+                cli_mark_scan_incomplete(ctx,
+                                         ret == CL_EREAD
+                                             ? "ARJ member header could not be read completely"
+                                             : "ARJ member header could not be inspected completely");
+            }
             break;
         }
 
@@ -1274,6 +4161,14 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
         }
         temporary_reserved = metadata.orig_size;
 
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "ARJ member temporary admission reached the configured time limit");
+            cli_scan_release_temporary(ctx, temporary_reserved);
+            temporary_reserved = 0;
+            break;
+        }
+
         ret = cli_unarj_extract_file(dir, &metadata);
         if (ret != CL_SUCCESS) {
             cli_dbgmsg("ARJ: cli_unarj_extract_file Error: %s; refusing to scan partial output\n", cl_strerror(ret));
@@ -1290,6 +4185,34 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
         }
 
         if (metadata.ofd >= 0) {
+            STATBUF extracted_stat;
+
+            if (FSTAT(metadata.ofd, &extracted_stat) != 0 || extracted_stat.st_size < 0 ||
+                !S_ISREG(extracted_stat.st_mode) || (uint64_t)extracted_stat.st_size != metadata.orig_size) {
+                cli_dbgmsg("ARJ: extracted member size or type did not match its declaration; refusing to scan\n");
+                cli_mark_scan_incomplete(ctx, "ARJ extracted member size or type did not match its declaration");
+                ret = CL_EUNPACK;
+                cli_arj_close_output(ctx, &metadata.ofd, &ret);
+                if (temporary_reserved) {
+                    cli_scan_release_temporary(ctx, temporary_reserved);
+                    temporary_reserved = 0;
+                }
+                break;
+            }
+
+            if (metadata.crc != metadata.orig_crc) {
+                cli_dbgmsg("ARJ: extracted CRC32 %08x does not match declared CRC32 %08x; refusing to scan\n",
+                           metadata.crc, metadata.orig_crc);
+                cli_mark_scan_incomplete(ctx, "ARJ extracted member checksum did not match its declaration");
+                ret = CL_EUNPACK;
+                cli_arj_close_output(ctx, &metadata.ofd, &ret);
+                if (temporary_reserved) {
+                    cli_scan_release_temporary(ctx, temporary_reserved);
+                    temporary_reserved = 0;
+                }
+                break;
+            }
+
             if (lseek(metadata.ofd, 0, SEEK_SET) == -1) {
                 cli_dbgmsg("ARJ: call to lseek() failed; refusing to scan extracted output\n");
                 cli_mark_scan_incomplete(ctx, "ARJ extracted member could not be rewound for scanning");
@@ -1302,8 +4225,12 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
                 break;
             }
 
-            ret = cli_magic_scan_desc_type_reserved(metadata.ofd, NULL, ctx, CL_TYPE_ANY, metadata.filename,
-                                                     LAYER_ATTRIBUTES_NONE);
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS)
+                cli_mark_scan_incomplete(ctx, "ARJ nested-scan handoff reached the configured time limit");
+            else
+                ret = cli_magic_scan_desc_type_reserved(metadata.ofd, NULL, ctx, CL_TYPE_ANY, metadata.filename,
+                                                         LAYER_ATTRIBUTES_NONE);
             cli_arj_close_output(ctx, &metadata.ofd, &ret);
             if (temporary_reserved) {
                 cli_scan_release_temporary(ctx, temporary_reserved);
@@ -1343,7 +4270,7 @@ static cl_error_t cli_scanarj(cli_ctx *ctx)
     if (ret == CL_SUCCESS && deferred_limit != CL_SUCCESS)
         ret = deferred_limit;
 
-    return ret;
+    return cli_arj_reconcile_status(ctx, ret);
 }
 
 static cl_error_t cli_cleanup_compressed_temp(cli_ctx *ctx, int *fd, char *tempfile, cl_error_t status,
@@ -1353,16 +4280,14 @@ static cl_error_t cli_cleanup_compressed_temp(cli_ctx *ctx, int *fd, char *tempf
     if (fd && *fd >= 0) {
         if (close(*fd) != 0) {
             cli_mark_scan_incomplete(ctx, close_reason);
-            if (status == CL_SUCCESS || status == CL_VERIFIED)
-                status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
         *fd = -1;
     }
 
     if (tempfile && !ctx->engine->keeptmp && cli_unlink(tempfile) != 0) {
         cli_mark_scan_incomplete(ctx, remove_reason);
-        if (status == CL_SUCCESS || status == CL_VERIFIED)
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
 
     if (temporary_reserved)
@@ -1383,9 +4308,22 @@ static cl_error_t cli_reserve_temp_output(cli_ctx *ctx, uint64_t *reserved, uint
         return CL_ERESOURCE;
     }
 
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "compressed decoder output reached the configured time limit");
+        return status;
+    }
+
     status = cli_scan_reserve_temporary(ctx, bytes);
     if (status != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, reason);
+        return status;
+    }
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_scan_release_temporary(ctx, bytes);
+        cli_mark_scan_incomplete(ctx, "compressed decoder output reached the configured time limit");
         return status;
     }
 
@@ -1393,48 +4331,173 @@ static cl_error_t cli_reserve_temp_output(cli_ctx *ctx, uint64_t *reserved, uint
     return CL_SUCCESS;
 }
 
+static cl_error_t cli_write_temp_output(cli_ctx *ctx, int fd, const void *data, size_t bytes,
+                                        const char *time_reason, const char *write_reason)
+{
+    cl_error_t status;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, time_reason);
+        return status;
+    }
+
+    if (cli_writen(fd, data, bytes) != bytes) {
+        cli_mark_scan_incomplete(ctx, write_reason);
+        return CL_EWRITE;
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_stage_gzip_legacy_input(cli_ctx *ctx, unsigned char *buff,
+                                              int *fd, char **tmpname,
+                                              uint64_t *temporary_reserved)
+{
+    cl_error_t ret;
+    size_t at = 0;
+
+    if (NULL == ctx || NULL == ctx->fmap || NULL == buff || NULL == fd ||
+        NULL == tmpname || NULL == temporary_reserved)
+        return CL_ENULLARG;
+
+    *fd                 = -1;
+    *tmpname            = NULL;
+    *temporary_reserved = 0;
+
+    /* The legacy zlib API accepts only a descriptor and has no bounded fmap
+     * interface. Stage exactly the visible fmap range so fallback decoding
+     * cannot start at a parent-file offset or consume bytes past a nested
+     * map's end. Charge the input staging file separately from decoded output.
+     */
+    ret = cli_reserve_temp_output(ctx, temporary_reserved, (uint64_t)ctx->fmap->len,
+                                  "GZip legacy input exceeds temporary storage limits");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_gentempfd(ctx->this_layer_tmpdir, tmpname, fd);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "GZip legacy input temporary file could not be created");
+        ret = cli_cleanup_compressed_temp(ctx, fd, *tmpname, ret, *temporary_reserved,
+                                          "GZip legacy input temporary file could not be closed",
+                                          "GZip legacy input temporary file could not be removed");
+        free(*tmpname);
+        *tmpname            = NULL;
+        *temporary_reserved = 0;
+        return ret;
+    }
+
+    while (at < ctx->fmap->len) {
+        size_t bytes = MIN(ctx->fmap->len - at, (size_t)FILEBUFF);
+        size_t nread = fmap_readn_full(ctx->fmap, buff, at, bytes);
+
+        if (nread != bytes) {
+            ret = (nread == (size_t)-1) ? CL_EREAD : CL_EPARSE;
+            cli_mark_scan_incomplete(ctx, (ret == CL_EREAD)
+                                          ? "GZip legacy input could not be read completely"
+                                          : "GZip legacy input range was truncated");
+            ret = cli_cleanup_compressed_temp(ctx, fd, *tmpname, ret, *temporary_reserved,
+                                              "GZip legacy input temporary file could not be closed",
+                                              "GZip legacy input temporary file could not be removed");
+            free(*tmpname);
+            *tmpname            = NULL;
+            *temporary_reserved = 0;
+            return ret;
+        }
+
+        ret = cli_write_temp_output(ctx, *fd, buff, bytes,
+                                    "GZip legacy input staging reached the configured time limit",
+                                    "GZip legacy input could not be written completely");
+        if (ret != CL_SUCCESS) {
+            ret = cli_cleanup_compressed_temp(ctx, fd, *tmpname, ret, *temporary_reserved,
+                                              "GZip legacy input temporary file could not be closed",
+                                              "GZip legacy input temporary file could not be removed");
+            free(*tmpname);
+            *tmpname            = NULL;
+            *temporary_reserved = 0;
+            return ret;
+        }
+        at += bytes;
+    }
+
+    if (lseek(*fd, 0, SEEK_SET) == (off_t)-1) {
+        cli_mark_scan_incomplete(ctx, "GZip legacy input temporary file could not be rewound");
+        ret = cli_cleanup_compressed_temp(ctx, fd, *tmpname, CL_ESEEK, *temporary_reserved,
+                                          "GZip legacy input temporary file could not be closed",
+                                          "GZip legacy input temporary file could not be removed");
+        free(*tmpname);
+        *tmpname            = NULL;
+        *temporary_reserved = 0;
+        return ret;
+    }
+
+    return CL_SUCCESS;
+}
+
 static cl_error_t cli_scangzip_with_zib_from_the_80s(cli_ctx *ctx, unsigned char *buff)
 {
     int fd = -1;
-    int sourcefd;
+    int sourcefd = -1;
     int gzclose_ret;
     int gzerr = Z_OK;
     cl_error_t ret;
     cl_error_t decode_status    = CL_SUCCESS;
     uint64_t outsize            = 0;
     uint64_t temporary_reserved = 0;
-    int bytes;
+    uint64_t input_reserved     = 0;
+    int bytes = 0;
     bool stream_complete = false;
-    fmap_t *map          = ctx->fmap;
-    char *tmpname;
+    char *tmpname        = NULL;
+    char *source_tmpname = NULL;
     gzFile gz;
 
-    ret = fmap_fd(map);
-    if (ret < 0) {
-        cli_mark_scan_incomplete(ctx, "GZip legacy source descriptor could not be duplicated");
-        return CL_EDUP;
-    }
-    sourcefd = dup(ret);
-    if (sourcefd < 0) {
-        cli_mark_scan_incomplete(ctx, "GZip legacy source descriptor could not be duplicated");
-        return CL_EDUP;
-    }
+    ret = cli_stage_gzip_legacy_input(ctx, buff, &sourcefd, &source_tmpname, &input_reserved);
+    if (ret != CL_SUCCESS)
+        return ret;
 
     if (!(gz = gzdopen(sourcefd, "rb"))) {
-        close(sourcefd);
         cli_mark_scan_incomplete(ctx, "GZip legacy decoder could not be opened");
-        return CL_EOPEN;
+        ret = CL_EOPEN;
+        if (close(sourcefd) != 0) {
+            cli_mark_scan_incomplete(ctx, "GZip legacy source descriptor could not be closed");
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
+        }
+        sourcefd = -1;
+        ret      = cli_cleanup_compressed_temp(ctx, &sourcefd, source_tmpname, ret,
+                                               input_reserved,
+                                               "GZip legacy input temporary file could not be closed",
+                                               "GZip legacy input temporary file could not be removed");
+        free(source_tmpname);
+        return ret;
     }
+    sourcefd = -1; /* gzdopen owns and closes the staged source descriptor. */
 
     fd = -1;
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
         cli_dbgmsg("GZip: Can't generate temporary file.\n");
         cli_mark_scan_incomplete(ctx, "GZip legacy temporary output could not be created");
-        gzclose(gz);
+        gzclose_ret = gzclose(gz);
+        if (gzclose_ret != Z_OK) {
+            cli_mark_scan_incomplete(ctx, "GZip legacy decoder did not close cleanly");
+            ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+        }
+        ret = cli_cleanup_compressed_temp(ctx, &sourcefd, source_tmpname, ret,
+                                          input_reserved,
+                                          "GZip legacy input temporary file could not be closed",
+                                          "GZip legacy input temporary file could not be removed");
+        free(source_tmpname);
         return ret;
     }
 
-    while ((bytes = gzread(gz, buff, FILEBUFF)) > 0) {
+    for (;;) {
+        decode_status = cli_checktimelimit(ctx);
+        if (decode_status != CL_SUCCESS)
+            break;
+
+        bytes = gzread(gz, buff, FILEBUFF);
+        if (bytes <= 0)
+            break;
+
         if (outsize > UINT64_MAX - (uint64_t)bytes) {
             cli_mark_scan_incomplete(ctx, "GZip legacy output size overflowed");
             decode_status = CL_EPARSE;
@@ -1447,9 +4510,9 @@ static cl_error_t cli_scangzip_with_zib_from_the_80s(cli_ctx *ctx, unsigned char
                  ctx, &temporary_reserved, (uint64_t)bytes,
                  "GZip legacy output exceeds temporary storage limits")) != CL_SUCCESS)
             break;
-        if (cli_writen(fd, buff, (size_t)bytes) != (size_t)bytes) {
-            cli_mark_scan_incomplete(ctx, "GZip legacy output could not be written completely");
-            decode_status = CL_EWRITE;
+        if ((decode_status = cli_write_temp_output(ctx, fd, buff, (size_t)bytes,
+                                                   "GZip legacy output reached the configured time limit",
+                                                   "GZip legacy output could not be written completely")) != CL_SUCCESS) {
             break;
         }
     }
@@ -1472,6 +4535,15 @@ static cl_error_t cli_scangzip_with_zib_from_the_80s(cli_ctx *ctx, unsigned char
             decode_status = CL_EUNPACK;
         stream_complete = false;
     }
+
+    ret = cli_cleanup_compressed_temp(ctx, &sourcefd, source_tmpname, decode_status,
+                                      input_reserved,
+                                      "GZip legacy input temporary file could not be closed",
+                                      "GZip legacy input temporary file could not be removed");
+    free(source_tmpname);
+    source_tmpname = NULL;
+    input_reserved = 0;
+    decode_status  = ret;
 
     if (decode_status != CL_SUCCESS || !stream_complete) {
         if (decode_status == CL_SUCCESS) {
@@ -1520,11 +4592,18 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
         cli_dbgmsg("GZip: Can't generate temporary file.\n");
         cli_mark_scan_incomplete(ctx, "GZip temporary output could not be created");
-        inflateEnd(&z);
+        if (inflateEnd(&z) != Z_OK) {
+            cli_mark_scan_incomplete(ctx, "GZip decompressor could not be finalized");
+            ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+        }
         return ret;
     }
 
     while (at < map->len) {
+        decode_status = cli_checktimelimit(ctx);
+        if (decode_status != CL_SUCCESS)
+            break;
+
         stream_complete    = false;
         unsigned int bytes = MIN(map->len - at, map->pgsz);
         if (!(z.next_in = (void *)fmap_need_off_once(map, at, bytes))) {
@@ -1533,7 +4612,10 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
             cli_mark_scan_incomplete(ctx, (input_status == CL_EREAD)
                                           ? "GZip compressed input could not be read completely"
                                           : "GZip stream ended before compressed input was complete");
-            inflateEnd(&z);
+            if (inflateEnd(&z) != Z_OK) {
+                cli_mark_scan_incomplete(ctx, "GZip decompressor could not be finalized");
+                input_status = cli_merge_cleanup_status(input_status, CL_EUNPACK);
+            }
             ret = cli_cleanup_compressed_temp(ctx, &fd, tmpname, input_status,
                                               temporary_reserved,
                                               "GZip temporary output could not be closed",
@@ -1547,6 +4629,13 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
             int inf;
             size_t produced;
             uint64_t next_outsize;
+
+            decode_status = cli_checktimelimit(ctx);
+            if (decode_status != CL_SUCCESS) {
+                at = map->len;
+                break;
+            }
+
             z.avail_out = sizeof(buff);
             z.next_out  = buff;
             inf         = inflate(&z, Z_NO_FLUSH);
@@ -1575,10 +4664,14 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
                 at = map->len;
                 break;
             }
-            if (cli_writen(fd, buff, produced) != produced) {
-                cli_mark_scan_incomplete(ctx, "GZip output could not be written completely");
-                inflateEnd(&z);
-                ret = cli_cleanup_compressed_temp(ctx, &fd, tmpname, CL_EWRITE,
+            if ((decode_status = cli_write_temp_output(ctx, fd, buff, produced,
+                                                       "GZip output reached the configured time limit",
+                                                       "GZip output could not be written completely")) != CL_SUCCESS) {
+                if (inflateEnd(&z) != Z_OK) {
+                    cli_mark_scan_incomplete(ctx, "GZip decompressor could not be finalized");
+                    decode_status = cli_merge_cleanup_status(decode_status, CL_EUNPACK);
+                }
+                ret = cli_cleanup_compressed_temp(ctx, &fd, tmpname, decode_status,
                                                   temporary_reserved,
                                                   "GZip temporary output could not be closed",
                                                   "GZip temporary output could not be removed");
@@ -1587,9 +4680,15 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
             }
             outsize = next_outsize;
             if (inf == Z_STREAM_END) {
+                if (inflateReset(&z) != Z_OK) {
+                    cli_dbgmsg("GZip: decoder reset failed; refusing to scan partial output.\n");
+                    cli_mark_scan_incomplete(ctx, "GZip decoder could not be reset between members");
+                    decode_status = CL_EUNPACK;
+                    at            = map->len;
+                    break;
+                }
                 stream_complete = true;
                 at -= z.avail_in;
-                inflateReset(&z);
                 break;
             } else if (inf != Z_OK && inf != Z_BUF_ERROR) {
                 cli_dbgmsg("GZip: decoder stopped before stream completion; refusing partial output.\n");
@@ -1601,7 +4700,10 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
         } while (z.avail_out == 0);
     }
 
-    inflateEnd(&z);
+    if (inflateEnd(&z) != Z_OK) {
+        cli_mark_scan_incomplete(ctx, "GZip decompressor could not be finalized");
+        decode_status = cli_merge_cleanup_status(decode_status, CL_EUNPACK);
+    }
 
     /* A decoder error, configured limit, or EOF before Z_STREAM_END leaves a
      * partial temporary member. Never pass that member to the nested scanner
@@ -1635,6 +4737,15 @@ static cl_error_t cli_scangzip(cli_ctx *ctx)
 #define BZ2_bzDecompressEnd bzDecompressEnd
 #endif
 
+static cl_error_t cli_scanbzip_finalize(cli_ctx *ctx, bz_stream *strm, cl_error_t status)
+{
+    if (BZ2_bzDecompressEnd(strm) != BZ_OK) {
+        cli_mark_scan_incomplete(ctx, "Bzip decompressor could not be finalized");
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
+    }
+    return status;
+}
+
 static cl_error_t cli_scanbzip(cli_ctx *ctx)
 {
     cl_error_t ret           = CL_SUCCESS;
@@ -1647,6 +4758,7 @@ static cl_error_t cli_scanbzip(cli_ctx *ctx)
     size_t avail;
     char buf[FILEBUFF];
     bool stream_complete        = false;
+    bool stream_initialized     = false;
     uint64_t temporary_reserved = 0;
 
     memset(&strm, 0, sizeof(strm));
@@ -1658,15 +4770,20 @@ static cl_error_t cli_scanbzip(cli_ctx *ctx)
         cli_mark_scan_incomplete(ctx, "Bzip decoder could not be initialized");
         return CL_EOPEN;
     }
+    stream_initialized = true;
 
     if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &fd))) {
         cli_dbgmsg("Bzip: Can't generate temporary file.\n");
         cli_mark_scan_incomplete(ctx, "Bzip temporary output could not be created");
-        BZ2_bzDecompressEnd(&strm);
+        ret = cli_scanbzip_finalize(ctx, &strm, ret);
         return ret;
     }
 
     do {
+        decode_status = cli_checktimelimit(ctx);
+        if (decode_status != CL_SUCCESS)
+            break;
+
         if (!strm.avail_in) {
             avail         = 0;
             strm.next_in  = (void *)fmap_need_off_once_len(ctx->fmap, off, FILEBUFF, &avail);
@@ -1686,7 +4803,19 @@ static cl_error_t cli_scanbzip(cli_ctx *ctx)
             }
         }
 
-        rc = BZ2_bzDecompress(&strm);
+        {
+            unsigned int before_avail_in  = strm.avail_in;
+            unsigned int before_avail_out = strm.avail_out;
+
+            rc = BZ2_bzDecompress(&strm);
+            if (BZ_OK == rc && before_avail_in != 0 && before_avail_in == strm.avail_in &&
+                before_avail_out == strm.avail_out) {
+                cli_dbgmsg("Bzip: decompressor made no progress; refusing partial output\n");
+                cli_mark_scan_incomplete(ctx, "Bzip decompressor made no progress");
+                decode_status = CL_EUNPACK;
+                break;
+            }
+        }
         if (BZ_OK != rc && BZ_STREAM_END != rc) {
             cli_dbgmsg("Bzip: decompress error: %d\n", rc);
             cli_mark_scan_incomplete(ctx, "Bzip stream did not reach a complete decoder state");
@@ -1711,11 +4840,11 @@ static cl_error_t cli_scanbzip(cli_ctx *ctx)
                      "Bzip output exceeds temporary storage limits")) != CL_SUCCESS)
                 break;
 
-            if (cli_writen(fd, buf, produced) != produced) {
+            if ((decode_status = cli_write_temp_output(ctx, fd, buf, produced,
+                                                       "Bzip output reached the configured time limit",
+                                                       "Bzip output could not be written completely")) != CL_SUCCESS) {
                 cli_dbgmsg("Bzip: Can't write to file.\n");
-                cli_mark_scan_incomplete(ctx, "Bzip output could not be written completely");
-                decode_status = CL_EWRITE;
-                BZ2_bzDecompressEnd(&strm);
+                decode_status = cli_scanbzip_finalize(ctx, &strm, decode_status);
                 decode_status = cli_cleanup_compressed_temp(ctx, &fd, tmpname, decode_status,
                                                             temporary_reserved,
                                                             "Bzip temporary output could not be closed",
@@ -1728,11 +4857,46 @@ static cl_error_t cli_scanbzip(cli_ctx *ctx)
             strm.next_out  = buf;
             strm.avail_out = sizeof(buf);
         }
-        if (BZ_STREAM_END == rc)
+        if (BZ_STREAM_END == rc) {
+            if (strm.avail_in != 0 || off < ctx->fmap->len) {
+                char *next_in           = strm.next_in;
+                unsigned int avail_in   = strm.avail_in;
+                int init_status;
+
+                /* bzip2 permits concatenated streams. Reinitialize only
+                 * after the current stream has reached BZ_STREAM_END, while
+                 * preserving any unread bytes in the current fmap window. */
+                decode_status = cli_scanbzip_finalize(ctx, &strm, decode_status);
+                stream_initialized = false;
+                if (decode_status != CL_SUCCESS)
+                    break;
+                memset(&strm, 0, sizeof(strm));
+                init_status = BZ2_bzDecompressInit(&strm, 0, 0);
+                if (BZ_OK != init_status) {
+                    cli_dbgmsg("Bzip: concatenated stream could not be initialized: %d\n", init_status);
+                    if (BZ_MEM_ERROR == init_status) {
+                        cli_mark_scan_incomplete(ctx, "Bzip concatenated stream could not be allocated");
+                        decode_status = CL_EMEM;
+                    } else {
+                        cli_mark_scan_incomplete(ctx, "Bzip concatenated stream could not be initialized");
+                        decode_status = CL_EOPEN;
+                    }
+                    break;
+                }
+                stream_initialized = true;
+                strm.next_in   = next_in;
+                strm.avail_in  = avail_in;
+                strm.next_out  = buf;
+                strm.avail_out = sizeof(buf);
+                rc = BZ_OK;
+                continue;
+            }
             stream_complete = true;
+        }
     } while (BZ_STREAM_END != rc);
 
-    BZ2_bzDecompressEnd(&strm);
+    if (stream_initialized)
+        decode_status = cli_scanbzip_finalize(ctx, &strm, decode_status);
 
     /* Do not scan a temporary member unless the BZip2 decoder reached its
      * terminal state and no configured limit/error stopped extraction. */
@@ -1798,6 +4962,10 @@ static cl_error_t cli_scanxz(cli_ctx *ctx)
     cli_dbgmsg("cli_scanxz: decompressing to file %s\n", tmpname);
 
     do {
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS)
+            goto xz_exit;
+
         /* set up input buffer */
         if (!strm.avail_in) {
             strm.next_in  = (void *)fmap_need_off_once_len(ctx->fmap, off, CLI_XZ_IBUF_SIZE, &avail);
@@ -1855,10 +5023,10 @@ static cl_error_t cli_scanxz(cli_ctx *ctx)
             // cli_dbgmsg("Writing %li bytes to XZ decompress temp file(%li byte total)\n",
             //            towrite, size);
 
-            if (cli_writen(fd, buf, towrite) != towrite) {
+            if ((ret = cli_write_temp_output(ctx, fd, buf, towrite,
+                                             "XZ output reached the configured time limit",
+                                             "XZ decompressed output could not be written completely")) != CL_SUCCESS) {
                 cli_errmsg("cli_scanxz: Can't write to file.\n");
-                cli_mark_scan_incomplete(ctx, "XZ decompressed output could not be written completely");
-                ret = CL_EWRITE;
                 goto xz_exit;
             }
             size           = next_size;
@@ -1866,6 +5034,26 @@ static cl_error_t cli_scanxz(cli_ctx *ctx)
             strm.avail_out = CLI_XZ_OBUF_SIZE;
         }
     } while (XZ_STREAM_END != rc);
+
+    /* The bundled decoder accepts concatenated XZ streams and may consume
+     * them in one call.  This scanner handles one logical compressed member;
+     * reject a second stream instead of silently scanning a merged result. */
+    if (strm.state.numStreams != 1) {
+        cli_mark_scan_incomplete(ctx, "XZ input contained multiple streams");
+        ret = CL_EUNPACK;
+        goto xz_exit;
+    }
+
+    /* A stream end does not prove that the containing XZ input is exhausted:
+     * the decoder may leave a concatenated stream or trailing bytes in its
+     * current input window, or the fmap may contain another window that was
+     * never requested. Do not publish a clean result while that required
+     * content remains uninspected. */
+    if (strm.avail_in != 0 || off < ctx->fmap->len) {
+        cli_mark_scan_incomplete(ctx, "XZ trailing compressed input was not inspected");
+        ret = CL_EUNPACK;
+        goto xz_exit;
+    }
 
     /* scan decompressed file; the output quota is already held by this layer */
     ret = cli_magic_scan_desc_type_reserved(fd, tmpname, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
@@ -1922,82 +5110,32 @@ static cl_error_t cli_scanszdd(cli_ctx *ctx)
 
 static cl_error_t vba_scandata(const unsigned char *data, size_t len, cli_ctx *ctx)
 {
-    cl_error_t ret                      = CL_SUCCESS;
-    struct cli_matcher *generic_ac_root = ctx->engine->root[0];
-    struct cli_matcher *target_ac_root  = ctx->engine->root[2];
-    struct cli_ac_data gmdata, tmdata;
-    bool gmdata_initialized = false;
-    bool tmdata_initialized = false;
-    struct cli_ac_data *mdata[2];
-    bool must_pop_stack = false;
+    cl_error_t ret;
+    fmap_t *new_map;
 
-    cl_fmap_t *new_map = NULL;
-
-    if ((ret = cli_ac_initdata(&tmdata, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs, target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN))) {
-        goto done;
-    }
-    tmdata_initialized = true;
-
-    if ((ret = cli_ac_initdata(&gmdata, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN))) {
-        goto done;
-    }
-    gmdata_initialized = true;
-
-    mdata[0] = &tmdata;
-    mdata[1] = &gmdata;
-
-    if (len > UINT32_MAX) {
-        cli_dbgmsg("vba_scandata: refusing to narrow an in-memory buffer larger than 4 GiB for the legacy matcher API\n");
-        cli_mark_scan_incomplete(ctx, "VBA decompressed content exceeds the legacy matcher ABI");
-        ret = CL_EFORMAT;
-        goto done;
-    }
-    ret = cli_scan_buff(data, (uint32_t)len, 0, ctx, CL_TYPE_MSOLE2, mdata);
-    if (CL_SUCCESS != ret) {
-        goto done;
+    if ((NULL == data) || (NULL == ctx)) {
+        if (NULL != ctx)
+            cli_mark_scan_incomplete(ctx, "VBA decompressed content had no scan context");
+        return CL_ENULLARG;
     }
 
-    /*
-     * Evaluate logical & yara rules given the new matches to see if anything alerts.
-     */
+    /* Use the 64-bit fmap matcher path rather than narrowing the decompressed
+     * project to cli_scan_buff()'s legacy uint32_t length. This also keeps
+     * full-subject PCRE matching and logical/YARA evaluation on the same
+     * child fmap as the raw matcher. */
     new_map = fmap_open_memory(data, len, NULL);
-    if (new_map == NULL) {
-        cli_dbgmsg("Failed to create fmap for evaluating logical/yara rules after call to cli_scan_buff()\n");
-        ret = CL_EMEM;
-        goto done;
+    if (NULL == new_map) {
+        cli_mark_scan_incomplete(ctx, "VBA decompressed content fmap could not be created");
+        return CL_EMEM;
     }
 
-    ret = cli_recursion_stack_push(ctx, new_map, CL_TYPE_MSOLE2, true, LAYER_ATTRIBUTES_NONE); /* Perform exp_eval with child fmap */
-    if (CL_SUCCESS != ret) {
-        cli_dbgmsg("Failed to scan fmap.\n");
-        goto done;
-    }
-
-    must_pop_stack = true;
-
-    ret = cli_exp_eval(ctx, target_ac_root, &tmdata, NULL);
-    if (CL_SUCCESS != ret) {
-        goto done;
-    }
-
-    ret = cli_exp_eval(ctx, generic_ac_root, &gmdata, NULL);
-
-done:
-
-    if (must_pop_stack) {
-        (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
-    }
-
-    if (NULL != new_map) {
+    ret = cli_recursion_stack_push(ctx, new_map, CL_TYPE_MSOLE2, true, LAYER_ATTRIBUTES_NONE);
+    if (CL_SUCCESS == ret) {
+        ret = cli_scan_fmap(ctx, CL_TYPE_MSOLE2, false, NULL, AC_SCAN_VIR, NULL);
+        (void)cli_recursion_stack_pop(ctx);
         fmap_free(new_map);
-    }
-
-    if (tmdata_initialized) {
-        cli_ac_freedata(&tmdata);
-    }
-
-    if (gmdata_initialized) {
-        cli_ac_freedata(&gmdata);
+    } else {
+        fmap_free(new_map);
     }
 
     return ret;
@@ -2076,11 +5214,38 @@ done:
     return ret;
 }
 
-static void cli_ole2_note_vba_cleanup_failure(cli_ctx *ctx, cl_error_t *status, const char *reason)
+static void cli_ole2_note_vba_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
+                                              cl_error_t cleanup_status, const char *reason)
 {
     cli_mark_scan_incomplete(ctx, reason);
-    if ((*status == CL_SUCCESS) || (*status == CL_BREAK))
-        *status = CL_EUNLINK;
+    *status = cli_merge_cleanup_status(*status, cleanup_status);
+}
+
+cl_error_t cli_ole2_record_vba_metadata(cli_ctx *ctx)
+{
+    cl_error_t status;
+    json_object *macro_languages;
+
+    if (!SCAN_COLLECT_METADATA || ctx->this_layer_metadata_json == NULL)
+        return CL_SUCCESS;
+
+    status = cli_jsonbool(ctx->this_layer_metadata_json, "HasMacros", 1);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "OLE2 VBA macro metadata could not be recorded");
+        return status;
+    }
+
+    macro_languages = cli_jsonarray(ctx->this_layer_metadata_json, "MacroLanguages");
+    if (macro_languages == NULL) {
+        cli_mark_scan_incomplete(ctx, "OLE2 VBA language metadata could not be allocated");
+        return CL_EMEM;
+    }
+
+    status = cli_jsonstr(macro_languages, NULL, "VBA");
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "OLE2 VBA language metadata could not be recorded");
+
+    return status;
 }
 
 /**
@@ -2126,9 +5291,10 @@ static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, s
                 cli_dbgmsg("cli_ole2_tempdir_scan_vba_new: Failed to read dir from %s, trying others (error: %s (%d))\n", path, cl_strerror(ret), (int)ret);
 
                 if (tempfile) {
-                    if (!ctx->engine->keeptmp) {
-                        if (remove(tempfile) != 0)
-                            cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be removed");
+                        if (!ctx->engine->keeptmp) {
+                            if (remove(tempfile) != 0)
+                            cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                               "VBA project temporary output could not be removed");
                     }
                     free(tempfile);
                     tempfile = NULL;
@@ -2140,7 +5306,8 @@ static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, s
                 ret = CL_SUCCESS;
                 if (tempfd != -1) {
                     if (close(tempfd) == -1)
-                        cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be closed");
+                        cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                           "VBA project temporary output could not be closed");
                     tempfd = -1;
                 }
                 if (temporary_reserved) {
@@ -2154,13 +5321,9 @@ static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, s
             candidate_succeeded = true;
 
             if (*has_macros && SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
-                cli_jsonbool(ctx->this_layer_metadata_json, "HasMacros", 1);
-                json_object *macro_languages = cli_jsonarray(ctx->this_layer_metadata_json, "MacroLanguages");
-                if (macro_languages) {
-                    cli_jsonstr(macro_languages, NULL, "VBA");
-                } else {
-                    cli_dbgmsg("[cli_ole2_tempdir_scan_vba_new] Failed to add \"VBA\" entry to MacroLanguages JSON array\n");
-                }
+                ret = cli_ole2_record_vba_metadata(ctx);
+                if (ret != CL_SUCCESS)
+                    goto done;
             }
 
             if (SCAN_HEURISTIC_MACROS && *has_macros) {
@@ -2189,13 +5352,15 @@ static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, s
             }
 
             if (close(tempfd) == -1)
-                cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be closed");
+                cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                                   "VBA project temporary output could not be closed");
             tempfd = -1;
 
             if (tempfile) {
                 if (!ctx->engine->keeptmp) {
                     if (remove(tempfile) != 0)
-                        cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be removed");
+                        cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                           "VBA project temporary output could not be removed");
                 }
                 free(tempfile);
                 tempfile = NULL;
@@ -2217,14 +5382,16 @@ static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, s
 done:
     if (tempfd != -1) {
         if (close(tempfd) == -1)
-            cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be closed");
+            cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EWRITE,
+                                               "VBA project temporary output could not be closed");
         tempfd = -1;
     }
 
     if (tempfile) {
         if (!ctx->engine->keeptmp) {
             if (remove(tempfile) != 0)
-                cli_ole2_note_vba_cleanup_failure(ctx, &ret, "VBA project temporary output could not be removed");
+                cli_ole2_note_vba_cleanup_failure(ctx, &ret, CL_EUNLINK,
+                                                   "VBA project temporary output could not be removed");
         }
         free(tempfile);
         tempfile = NULL;
@@ -2292,8 +5459,7 @@ static cl_error_t cli_ole2_tempdir_scan_summary(const char *dir, cli_ctx *ctx, s
             }
             if (close(fd) != 0) {
                 cli_mark_scan_incomplete(ctx, "OLE2 summary information could not be closed");
-                if (status == CL_SUCCESS || status == CL_CLEAN || status == CL_BREAK)
-                    status = CL_EREAD;
+                status = cli_merge_cleanup_status(status, CL_EREAD);
             }
         }
         hashcnt--;
@@ -2329,8 +5495,7 @@ static cl_error_t cli_ole2_tempdir_scan_summary(const char *dir, cli_ctx *ctx, s
             }
             if (close(fd) != 0) {
                 cli_mark_scan_incomplete(ctx, "OLE2 document summary information could not be closed");
-                if (status == CL_SUCCESS || status == CL_CLEAN || status == CL_BREAK)
-                    status = CL_EREAD;
+                status = cli_merge_cleanup_status(status, CL_EREAD);
             }
         }
         hashcnt--;
@@ -2400,7 +5565,7 @@ static cl_error_t cli_ole2_tempdir_scan_embedded_ole10(const char *dir, cli_ctx 
         if (close(fd) != 0) {
             fd = -1;
             cli_mark_scan_incomplete(ctx, "OLE2 embedded OLE10 stream could not be closed");
-            status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
             goto done;
         }
         fd = -1;
@@ -2413,8 +5578,7 @@ done:
     if (fd >= 0) {
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "OLE2 embedded OLE10 stream could not be closed");
-            if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
         }
     }
 
@@ -2488,8 +5652,7 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
 
                 if (close(fd) != 0) {
                     cli_mark_scan_incomplete(ctx, "VBA project module input could not be closed");
-                    if (deferred_failure == CL_SUCCESS)
-                        deferred_failure = CL_EREAD;
+                    deferred_failure = cli_merge_cleanup_status(deferred_failure, CL_EREAD);
                 }
                 fd = -1;
 
@@ -2497,24 +5660,23 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
 
                 if (NULL != data) {
                     /* cli_dbgmsg("Project content:\n%s", data); */
-                    if (ctx->scanned)
-                        *ctx->scanned += data_len;
                     if (ctx->engine->keeptmp) {
                         if (CL_SUCCESS != (status = cli_gentempfd(ctx->this_layer_tmpdir, &proj_contents_fname, &proj_contents_fd))) {
                             cli_warnmsg("WARNING: VBA project '%s_%u' cannot be dumped to file\n", vba_project->name[i], j);
                             goto done;
                         }
 
-                        if (cli_writen(proj_contents_fd, data, data_len) != data_len) {
+                        if ((status = cli_write_temp_output(ctx, proj_contents_fd, data, data_len,
+                                                            "VBA project temporary output reached the configured time limit",
+                                                            "VBA project temporary output could not be written completely")) !=
+                            CL_SUCCESS) {
                             cli_warnmsg("WARNING: VBA project '%s_%u' failed to write to file\n", vba_project->name[i], j);
-                            status = CL_EWRITE;
                             goto done;
                         }
 
                         if (close(proj_contents_fd) != 0) {
                             cli_mark_scan_incomplete(ctx, "VBA project temporary output could not be closed");
-                            if (deferred_failure == CL_SUCCESS)
-                                deferred_failure = CL_EREAD;
+                            deferred_failure = cli_merge_cleanup_status(deferred_failure, CL_EWRITE);
                         }
                         proj_contents_fd = -1;
 
@@ -2584,8 +5746,7 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
             if (!ctx->engine->keeptmp) {
                 if (cli_rmdirs(fullname) != 0) {
                     cli_mark_scan_incomplete(ctx, "PowerPoint temporary directory could not be removed");
-                    if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                        status = CL_EUNLINK;
+                    status = cli_merge_cleanup_status(status, CL_EUNLINK);
                 }
             }
             cli_scan_release_temporary(ctx, ppt_temporary_reserved);
@@ -2600,8 +5761,7 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
 
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "PowerPoint VBA input could not be closed");
-            if (deferred_failure == CL_SUCCESS)
-                deferred_failure = CL_EREAD;
+            deferred_failure = cli_merge_cleanup_status(deferred_failure, CL_EREAD);
         }
         fd = -1;
 
@@ -2637,14 +5797,16 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
             continue;
         }
 
-        if (!(vba_project = (vba_project_t *)cli_wm_readdir_ex(fd, ctx))) {
-            cli_mark_scan_incomplete(ctx, "Word macro directory could not be parsed");
+        vba_project = NULL;
+        status = cli_wm_readdir_status(fd, ctx, &vba_project);
+        if (status != CL_SUCCESS || vba_project == NULL) {
+            if (vba_project == NULL && status == CL_SUCCESS)
+                cli_mark_scan_incomplete(ctx, "Word macro directory could not be parsed");
             if (deferred_failure == CL_SUCCESS)
-                deferred_failure = CL_EPARSE;
+                deferred_failure = status == CL_SUCCESS ? CL_EPARSE : status;
             if (close(fd) != 0) {
                 cli_mark_scan_incomplete(ctx, "Word macro input could not be closed");
-                if (deferred_failure == CL_SUCCESS)
-                    deferred_failure = CL_EREAD;
+                deferred_failure = cli_merge_cleanup_status(deferred_failure, CL_EREAD);
             }
             fd = -1;
             hashcnt--;
@@ -2663,10 +5825,6 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
             } else {
                 cli_dbgmsg("cli_ole2_tempdir_scan_vba: Project content:\n%s", data);
 
-                if (ctx->scanned) {
-                    *ctx->scanned += vba_project->length[i];
-                }
-
                 status = vba_scandata(data, vba_project->length[i], ctx);
                 if (CL_SUCCESS != status) {
                     goto done;
@@ -2679,8 +5837,7 @@ static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struc
 
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "Word macro input could not be closed");
-            if (deferred_failure == CL_SUCCESS)
-                deferred_failure = CL_EREAD;
+            deferred_failure = cli_merge_cleanup_status(deferred_failure, CL_EREAD);
         }
         fd = -1;
 
@@ -2696,15 +5853,7 @@ done:
         status = deferred_failure;
 
     if (*has_macros) {
-        if (SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL)) {
-            cli_jsonbool(ctx->this_layer_metadata_json, "HasMacros", 1);
-            json_object *macro_languages = cli_jsonarray(ctx->this_layer_metadata_json, "MacroLanguages");
-            if (macro_languages) {
-                cli_jsonstr(macro_languages, NULL, "VBA");
-            } else {
-                cli_dbgmsg("cli_ole2_tempdir_scan_vba: Failed to add \"VBA\" entry to MacroLanguages JSON array\n");
-            }
-        }
+        status = cli_merge_scan_status(status, cli_ole2_record_vba_metadata(ctx));
 
         if (SCAN_HEURISTIC_MACROS) {
             ret = cli_append_potentially_unwanted(ctx, "Heuristics.OLE2.ContainsMacros.VBA");
@@ -2720,8 +5869,7 @@ done:
     if (proj_contents_fd >= 0) {
         if (close(proj_contents_fd) != 0) {
             cli_mark_scan_incomplete(ctx, "VBA project temporary output could not be closed");
-            if (deferred_failure == CL_SUCCESS)
-                deferred_failure = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
     }
     if (NULL != proj_contents_fname) {
@@ -2740,8 +5888,7 @@ done:
         if (!ctx->engine->keeptmp) {
             if (cli_rmdirs(fullname) != 0) {
                 cli_mark_scan_incomplete(ctx, "PowerPoint temporary directory could not be removed");
-                if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                    status = CL_EUNLINK;
+                status = cli_merge_cleanup_status(status, CL_EUNLINK);
             }
         }
 
@@ -2754,8 +5901,7 @@ done:
     if (fd >= 0) {
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "VBA input descriptor could not be closed");
-            if (status == CL_SUCCESS)
-                status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
         }
     }
 
@@ -3219,17 +6365,19 @@ done:
     return bRet;
 }
 
-static void save_urls(cli_ctx *ctx, tag_arguments_t *hrefs, form_data_t *form_data)
+static cl_error_t save_urls(cli_ctx *ctx, tag_arguments_t *hrefs, form_data_t *form_data)
 {
-    int i            = 0;
+    cl_error_t status = CL_SUCCESS;
+    cl_error_t ret;
+    int i = 0;
     json_object *ary = NULL;
 
     if (NULL == hrefs) {
-        return;
+        return CL_SUCCESS;
     }
 
     if (!(SCAN_STORE_HTML_URIS && SCAN_COLLECT_METADATA && (ctx->this_layer_metadata_json != NULL))) {
-        return;
+        return CL_SUCCESS;
     }
 
     /*Add hrefs*/
@@ -3239,10 +6387,15 @@ static void save_urls(cli_ctx *ctx, tag_arguments_t *hrefs, form_data_t *form_da
                 ary = cli_jsonarray(ctx->this_layer_metadata_json, HTML_URIS_JSON_KEY);
                 if (!ary) {
                     cli_dbgmsg("[cli_scanhtml] Failed to add \"%s\" entry JSON array\n", HTML_URIS_JSON_KEY);
-                    return;
+                    cli_mark_scan_incomplete(ctx, "HTML URI metadata array could not be allocated");
+                    return CL_EMEM;
                 }
             }
-            cli_jsonstr(ary, NULL, (const char *)hrefs->value[i]);
+            ret = cli_jsonstr(ary, NULL, (const char *)hrefs->value[i]);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "HTML URI metadata could not be recorded");
+                status = cli_merge_scan_status(status, ret);
+            }
         }
     }
 
@@ -3253,12 +6406,19 @@ static void save_urls(cli_ctx *ctx, tag_arguments_t *hrefs, form_data_t *form_da
                 ary = cli_jsonarray(ctx->this_layer_metadata_json, HTML_URIS_JSON_KEY);
                 if (!ary) {
                     cli_dbgmsg("[cli_scanhtml] Failed to add \"%s\" entry JSON array\n", HTML_URIS_JSON_KEY);
-                    return;
+                    cli_mark_scan_incomplete(ctx, "HTML URI metadata array could not be allocated");
+                    return (status == CL_SUCCESS) ? CL_EMEM : status;
                 }
             }
-            cli_jsonstr(ary, NULL, (const char *)form_data->urls[i]);
+            ret = cli_jsonstr(ary, NULL, (const char *)form_data->urls[i]);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "HTML URI metadata could not be recorded");
+                status = cli_merge_scan_status(status, ret);
+            }
         }
     }
+
+    return status;
 }
 
 static void cli_scanhtml_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
@@ -3269,10 +6429,9 @@ static void cli_scanhtml_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status,
 
     cli_mark_scan_incomplete(ctx, reason);
     /* Preserve a detection or an earlier parser failure, but never allow a
-     * clean/verified result after a required normalized view could not be
-     * closed or the temporary directory could not be removed. */
-    if ((*status == CL_SUCCESS) || (*status == CL_VERIFIED))
-        *status = failure;
+     * clean/verified/abort result after a required normalized view could not
+     * be closed or the temporary directory could not be removed. */
+    *status = cli_merge_cleanup_status(*status, failure);
 }
 
 static cl_error_t cli_scanhtml(cli_ctx *ctx)
@@ -3285,8 +6444,16 @@ static cl_error_t cli_scanhtml(cli_ctx *ctx)
     int fd            = -1;
     fmap_t *map       = ctx->fmap;
     uint64_t curr_len = map->len;
+    uint64_t temporary_reserved = 0;
+    bool normalization_read_error = false;
 
     cli_dbgmsg("in cli_scanhtml()\n");
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "HTML inspection reached the configured time limit");
+        goto done;
+    }
 
     /* CL_ENGINE_MAX_HTMLNORMALIZE */
     if (curr_len > ctx->engine->maxhtmlnormalize) {
@@ -3317,29 +6484,50 @@ static cl_error_t cli_scanhtml(cli_ctx *ctx)
         tag_arguments_t hrefs = {0};
         hrefs.scanContents    = 1;
         form_data_t form_data = {0};
-        normalization_ok      = html_normalise_map_form_data(ctx, map, tempname, &hrefs, ctx->dconf, &form_data);
-        save_urls(ctx, &hrefs, &form_data);
+        cl_error_t url_status;
+        normalization_ok = html_normalise_map_form_data_with_quota_status(ctx, map, tempname, &hrefs, ctx->dconf,
+                                                                          &form_data, &temporary_reserved,
+                                                                          &normalization_read_error);
+        url_status = save_urls(ctx, &hrefs, &form_data);
+        status     = cli_merge_scan_status(status, url_status);
         html_tag_arg_free(&hrefs);
         html_form_data_tag_free(&form_data);
     } else {
-        normalization_ok = html_normalise_map(ctx, map, tempname, NULL, ctx->dconf);
+        normalization_ok = html_normalise_map_form_data_with_quota_status(ctx, map, tempname, NULL, ctx->dconf,
+                                                                          NULL, &temporary_reserved,
+                                                                          &normalization_read_error);
     }
 
     if (!normalization_ok) {
-        cli_mark_scan_incomplete(ctx, "HTML normalization did not complete");
-        status = CL_EPARSE;
+        if (!ctx->scan_timed_out)
+            cli_mark_scan_incomplete(ctx, "HTML normalization did not complete");
+        status = normalization_read_error ? CL_EREAD
+                                     : ctx->scan_timed_out ? CL_ETIMEOUT
+                                     : (ctx->limit_exceeded &&
+                                        ctx->limit_exceeded_result != CL_SUCCESS &&
+                                        ctx->limit_exceeded_result != CL_VERIFIED)
+                                            ? ctx->limit_exceeded_result
+                                            : CL_EPARSE;
         goto done;
     }
 
     /* A failed HTML normalization must not be scanned as a complete layer. */
     if (ctx->scan_incomplete) {
-        status = CL_EPARSE;
+        /* Preserve a stronger parser or operational status from normalization. */
+        if (status == CL_SUCCESS || status == CL_CLEAN)
+            status = CL_EPARSE;
+        goto done;
+    }
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "HTML inspection reached the configured time limit");
         goto done;
     }
 
     snprintf(fullname, 1024, "%s" PATHSEP "nocomment.html", tempname);
     fd = open(fullname, O_RDONLY | O_BINARY);
-    if (fd < 0 && errno != ENOENT) {
+    if (fd < 0) {
         int open_errno = errno;
 
         cli_mark_scan_incomplete(ctx, "HTML normalized no-comment output could not be opened");
@@ -3364,42 +6552,50 @@ static cl_error_t cli_scanhtml(cli_ctx *ctx)
     }
 
     /* CL_ENGINE_MAX_HTMLNOTAGS */
-    curr_len = map->len;
-    if (curr_len > ctx->engine->maxhtmlnotags) {
-        /* The no-tags representation is a required normalized view. Do not
-         * silently omit it: doing so would allow signatures that only match
-         * the normalized content to return a false clean result. */
-        cli_dbgmsg("cli_scanhtml: normalized no-tags view exceeds MaxHTMLNoTags\n");
-        cli_mark_scan_incomplete(ctx, "HTML no-tags normalization exceeds MaxHTMLNoTags");
-        status = CL_EPARSE;
+    snprintf(fullname, 1024, "%s" PATHSEP "notags.html", tempname);
+
+    fd = open(fullname, O_RDONLY | O_BINARY);
+    if (fd < 0) {
+        int open_errno = errno;
+
+        cli_mark_scan_incomplete(ctx, "HTML normalized no-tags output could not be opened");
+        status         = (open_errno == EACCES) ? CL_EACCES : CL_EOPEN;
         goto done;
-    } else {
-        snprintf(fullname, 1024, "%s" PATHSEP "notags.html", tempname);
+    }
+    {
+        struct stat no_tags_stat;
 
-        fd = open(fullname, O_RDONLY | O_BINARY);
-        if (fd < 0 && errno != ENOENT) {
-            int open_errno = errno;
-
-            cli_mark_scan_incomplete(ctx, "HTML normalized no-tags output could not be opened");
-            status = (open_errno == EACCES) ? CL_EACCES : CL_EOPEN;
+        if (fstat(fd, &no_tags_stat) != 0 || no_tags_stat.st_size < 0) {
+            cli_mark_scan_incomplete(ctx, "HTML normalized no-tags output could not be sized");
+            status = CL_EREAD;
             goto done;
         }
-        if (fd >= 0) {
-            // notags.html file exists, so lets scan it.
 
-            status = cli_scan_desc(fd, ctx, CL_TYPE_HTML, false, NULL, AC_SCAN_VIR, NULL, "no-tags", fullname, LAYER_ATTRIBUTES_NORMALIZED);
-            if (CL_SUCCESS != status) {
-                goto done;
-            }
-
-            if (close(fd) != 0) {
-                cli_scanhtml_note_cleanup_failure(ctx, &status, CL_EWRITE,
-                                                  "HTML normalized no-tags output could not be closed");
-                fd = -1;
-                goto done;
-            }
-            fd = -1;
+        /* The no-tags representation is a required normalized view. Do not
+         * silently omit it: doing so would allow signatures that only match
+         * the normalized content to return a false clean result. Measure the
+         * generated view itself rather than using the input length as a
+         * conservative proxy. */
+        if ((uint64_t)no_tags_stat.st_size > ctx->engine->maxhtmlnotags) {
+            cli_dbgmsg("cli_scanhtml: normalized no-tags view exceeds MaxHTMLNoTags\n");
+            cli_mark_scan_incomplete(ctx, "HTML no-tags normalization exceeds MaxHTMLNoTags");
+            status = CL_EPARSE;
+            goto done;
         }
+
+        // notags.html file exists, so lets scan it.
+        status = cli_scan_desc(fd, ctx, CL_TYPE_HTML, false, NULL, AC_SCAN_VIR, NULL, "no-tags", fullname, LAYER_ATTRIBUTES_NORMALIZED);
+        if (CL_SUCCESS != status) {
+            goto done;
+        }
+
+        if (close(fd) != 0) {
+            cli_scanhtml_note_cleanup_failure(ctx, &status, CL_EWRITE,
+                                              "HTML normalized no-tags output could not be closed");
+            fd = -1;
+            goto done;
+        }
+        fd = -1;
     }
 
     snprintf(fullname, 1024, "%s" PATHSEP "javascript", tempname);
@@ -3459,45 +6655,633 @@ done:
         free(tempname);
     }
 
+    if (temporary_reserved)
+        cli_scan_release_temporary(ctx, temporary_reserved);
+
     return status;
 }
 
-static cl_error_t cli_scanscript(cli_ctx *ctx)
+#define SCRIPT_UTF16_INPUT_CHUNK  4096U
+#define SCRIPT_UTF16_OUTPUT_CHUNK ((SCRIPT_UTF16_INPUT_CHUNK / 2U) * 3U + 4U)
+
+struct script_utf8_validation_state {
+    uint32_t codepoint;
+    uint32_t minimum;
+    uint8_t remaining;
+};
+
+static cl_error_t script_validate_utf8_chunk(
+    const unsigned char *input,
+    size_t input_len,
+    bool final,
+    struct script_utf8_validation_state *state)
+{
+    size_t i;
+
+    if (NULL == input || NULL == state)
+        return CL_ENULLARG;
+
+    for (i = 0; i < input_len; i++) {
+        uint8_t byte = input[i];
+
+        if (state->remaining == 0) {
+            if (byte <= 0x7fU)
+                continue;
+            if (byte >= 0xc2U && byte <= 0xdfU) {
+                state->codepoint = byte & 0x1fU;
+                state->minimum   = 0x80U;
+                state->remaining = 1;
+            } else if (byte >= 0xe0U && byte <= 0xefU) {
+                state->codepoint = byte & 0x0fU;
+                state->minimum   = 0x800U;
+                state->remaining = 2;
+            } else if (byte >= 0xf0U && byte <= 0xf4U) {
+                state->codepoint = byte & 0x07U;
+                state->minimum   = 0x10000U;
+                state->remaining = 3;
+            } else {
+                return CL_EPARSE;
+            }
+            continue;
+        }
+
+        if ((byte & 0xc0U) != 0x80U)
+            return CL_EPARSE;
+
+        state->codepoint = (state->codepoint << 6) | (byte & 0x3fU);
+        state->remaining--;
+        if (state->remaining == 0 &&
+            (state->codepoint < state->minimum ||
+             state->codepoint > 0x10ffffU ||
+             (state->codepoint >= 0xd800U && state->codepoint <= 0xdfffU))) {
+            return CL_EPARSE;
+        }
+    }
+
+    return (final && state->remaining != 0) ? CL_EPARSE : CL_SUCCESS;
+}
+
+static cl_error_t text_emit_utf8(uint32_t codepoint, unsigned char *output,
+                                 size_t output_size, size_t *written)
+{
+    size_t needed;
+
+    if (codepoint <= 0x7fU)
+        needed = 1;
+    else if (codepoint <= 0x7ffU)
+        needed = 2;
+    else if (codepoint <= 0xffffU)
+        needed = 3;
+    else
+        needed = 4;
+
+    if (*written > output_size || needed > output_size - *written)
+        return CL_ERESOURCE;
+
+    if (needed == 1) {
+        output[(*written)++] = (unsigned char)codepoint;
+    } else if (needed == 2) {
+        output[(*written)++] = (unsigned char)(0xc0U | (codepoint >> 6));
+        output[(*written)++] = (unsigned char)(0x80U | (codepoint & 0x3fU));
+    } else if (needed == 3) {
+        output[(*written)++] = (unsigned char)(0xe0U | (codepoint >> 12));
+        output[(*written)++] = (unsigned char)(0x80U | ((codepoint >> 6) & 0x3fU));
+        output[(*written)++] = (unsigned char)(0x80U | (codepoint & 0x3fU));
+    } else {
+        output[(*written)++] = (unsigned char)(0xf0U | (codepoint >> 18));
+        output[(*written)++] = (unsigned char)(0x80U | ((codepoint >> 12) & 0x3fU));
+        output[(*written)++] = (unsigned char)(0x80U | ((codepoint >> 6) & 0x3fU));
+        output[(*written)++] = (unsigned char)(0x80U | (codepoint & 0x3fU));
+    }
+
+    return CL_SUCCESS;
+}
+
+static cl_error_t text_decode_utf16_chunk(
+    const unsigned char *input,
+    size_t input_len,
+    bool little_endian,
+    bool final,
+    bool *stream_start,
+    uint16_t *pending_high,
+    unsigned char *output,
+    size_t output_size,
+    size_t *written)
+{
+    size_t i;
+
+    if (NULL == input || NULL == stream_start || NULL == pending_high ||
+        NULL == output || NULL == written || (input_len & 1U)) {
+        return CL_ENULLARG;
+    }
+
+    *written = 0;
+    for (i = 0; i < input_len; i += 2) {
+        uint16_t unit = little_endian
+                            ? (uint16_t)((uint16_t)input[i] | ((uint16_t)input[i + 1] << 8))
+                            : (uint16_t)(((uint16_t)input[i] << 8) | (uint16_t)input[i + 1]);
+        uint32_t codepoint;
+        cl_error_t status;
+
+        if (*stream_start) {
+            *stream_start = false;
+            if (unit == 0xfeffU)
+                continue;
+            if (unit == 0xfffeU)
+                return CL_EPARSE;
+        }
+
+        if (*pending_high != 0) {
+            if (unit < 0xdc00U || unit > 0xdfffU)
+                return CL_EPARSE;
+            codepoint = 0x10000U +
+                        (((uint32_t)*pending_high - 0xd800U) << 10) +
+                        ((uint32_t)unit - 0xdc00U);
+            *pending_high = 0;
+        } else if (unit >= 0xd800U && unit <= 0xdbffU) {
+            *pending_high = unit;
+            continue;
+        } else if (unit >= 0xdc00U && unit <= 0xdfffU) {
+            return CL_EPARSE;
+        } else {
+            codepoint = unit;
+        }
+
+        status = text_emit_utf8(codepoint, output, output_size, written);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    return (final && *pending_high != 0) ? CL_EPARSE : CL_SUCCESS;
+}
+
+/* A RAM-resident ZIP member must not coexist with a second full-size tmpfs
+ * copy merely to scan its normalized text. Each entry describes one output
+ * buffer flush from the existing normalizer, including its reset boundary.
+ * Replaying exactly that source interval reproduces the same bytes without
+ * changing the original member (which ZIP verifies again after child scan). */
+struct script_virtual_chunk {
+    size_t output_start;
+    size_t output_len;
+    size_t source_start;
+    size_t source_end;
+    int space_written;
+    bool utf16_start;
+    uint16_t pending_high;
+};
+
+struct script_virtual_view {
+    fmap_t *source;
+    const void *source_identity;
+    size_t source_bytes;
+    struct script_virtual_chunk *chunks;
+    size_t count;
+    size_t capacity;
+    size_t output_len;
+    bool is_utf16;
+    bool little_endian;
+    uint64_t owner_object_id;
+    size_t owner_recursion_level;
+    uint64_t replay_calls;
+    uint64_t replay_requested_bytes;
+    uint64_t replay_source_bytes;
+    uint64_t replay_chunks;
+};
+
+/* These events describe the derived view and its index, not a second resident
+ * output file. Keep the original raw owner identity across normalized-layer
+ * push/pop so measurements cannot be attributed to the wrong object. */
+static void script_virtual_lifetime_event(const char *event, const struct script_virtual_view *view)
+{
+#if defined(C_LINUX)
+    struct timespec stamp;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
+        return;
+    cli_dbgmsg("cli_scanscript: RAM_VIRTUAL_EVENT event=%s monotonic_ns=" STDu64
+               " view=%p source_map=%p owner_object_id=" STDu64
+               " owner_recursion_level=%zu source_bytes=%zu output_bytes=%zu index_bytes=%zu\n",
+               event, (uint64_t)stamp.tv_sec * 1000000000u + (uint64_t)stamp.tv_nsec,
+               (const void *)view, view->source_identity, view->owner_object_id,
+               view->owner_recursion_level, view->source_bytes, view->output_len,
+               view->capacity * sizeof(*view->chunks));
+#else
+    (void)event;
+    (void)view;
+#endif
+}
+
+/* The owned fmap publishes a private raw-source slice before replay. Keep the
+ * original event identity stable; it identifies the indexed raw object, not
+ * the private alias used to keep its backing descriptor alive. */
+#if defined(C_LINUX)
+static void script_virtual_bind_source(void *context, fmap_t *source)
+{
+    struct script_virtual_view *view = context;
+    view->source = source;
+    cli_dbgmsg("cli_scanscript: RAM_VIRTUAL_SOURCE_LEASE view=%p source_map=%p private_map=%p source_bytes=%zu\n",
+               (void *)view, view->source_identity, (void *)source, source->len);
+}
+#endif
+
+static cl_error_t script_virtual_release(void *context)
+{
+    struct script_virtual_view *view = context;
+    cli_dbgmsg("RAM_REPLAY_METRICS final=1 calls=" STDu64 " requested=" STDu64 " source=" STDu64 " chunks=" STDu64 "\n",
+               __atomic_load_n(&view->replay_calls, __ATOMIC_RELAXED),
+               __atomic_load_n(&view->replay_requested_bytes, __ATOMIC_RELAXED),
+               __atomic_load_n(&view->replay_source_bytes, __ATOMIC_RELAXED),
+               __atomic_load_n(&view->replay_chunks, __ATOMIC_RELAXED));
+    script_virtual_lifetime_event("released", view);
+    free(view->chunks);
+    free(view);
+    return CL_SUCCESS;
+}
+
+static cl_error_t script_virtual_append(struct script_virtual_view *view,
+                                        size_t source_start, size_t source_end,
+                                        size_t output_len, int space_written,
+                                        bool utf16_start, uint16_t pending_high)
+{
+    struct script_virtual_chunk *grown;
+    size_t capacity;
+
+    if (!output_len)
+        return CL_SUCCESS;
+    if (source_end < source_start || output_len > SCANBUFF ||
+        output_len > SIZE_MAX - view->output_len)
+        return CL_ERESOURCE;
+    if (view->count == view->capacity) {
+        capacity = view->capacity ? view->capacity * 2 : 64;
+        /* Bound replay metadata independently of the input's logical size.
+         * Refuse rather than silently skipping normalized matching. */
+        if (capacity < view->capacity || capacity > SIZE_MAX / sizeof(*grown) ||
+            capacity > ((size_t)64 * 1024 * 1024) / sizeof(*grown))
+            return CL_ERESOURCE;
+        grown = realloc(view->chunks, capacity * sizeof(*grown));
+        if (!grown)
+            return CL_EMEM;
+        view->chunks = grown;
+        view->capacity = capacity;
+    }
+    view->chunks[view->count].output_start = view->output_len;
+    view->chunks[view->count].output_len = output_len;
+    view->chunks[view->count].source_start = source_start;
+    view->chunks[view->count].source_end = source_end;
+    view->chunks[view->count].space_written = space_written;
+    view->chunks[view->count].utf16_start = utf16_start;
+    view->chunks[view->count].pending_high = pending_high;
+    view->count++;
+    view->output_len += output_len;
+    return CL_SUCCESS;
+}
+
+/* This callback may run on a pager thread. Use per-call scratch, not shared
+ * mutable normalization state. No disk staging or output-sized allocation. */
+static off_t script_virtual_pread(void *handle, void *dest, size_t count, off_t offset)
+{
+    struct script_virtual_view *view = handle;
+    unsigned char *scratch = NULL;
+    unsigned char utf16_decoded[SCRIPT_UTF16_OUTPUT_CHUNK];
+    size_t at, copied = 0;
+    uint64_t call_number, replayed = 0;
+
+    if (!view || !dest || offset < 0 || (uint64_t)offset > SIZE_MAX ||
+        (size_t)offset > view->output_len || count > view->output_len - (size_t)offset) {
+        errno = EINVAL;
+        return -1;
+    }
+    call_number = __atomic_add_fetch(&view->replay_calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&view->replay_requested_bytes, count, __ATOMIC_RELAXED);
+    if (offset == 0)
+        cli_dbgmsg("cli_scanscript: virtual pread first window bytes=%zu\n", count);
+    scratch = malloc(SCANBUFF);
+    if (!scratch) {
+        errno = ENOMEM;
+        return -1;
+    }
+    at = (size_t)offset;
+    while (copied < count) {
+        struct text_norm_state state;
+        const struct script_virtual_chunk *chunk;
+        size_t low = 0, high = view->count, source_at, within, take;
+        bool utf16_start;
+        uint16_t pending_high;
+
+        while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if (view->chunks[mid].output_start <= at)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        if (low == 0) {
+            errno = EIO;
+            goto fail;
+        }
+        chunk = &view->chunks[low - 1];
+        __atomic_add_fetch(&view->replay_chunks, 1, __ATOMIC_RELAXED);
+        if (at - chunk->output_start >= chunk->output_len) {
+            errno = EIO;
+            goto fail;
+        }
+        text_normalize_init(&state, scratch, SCANBUFF);
+        state.space_written = chunk->space_written;
+        utf16_start = chunk->utf16_start;
+        pending_high = chunk->pending_high;
+        for (source_at = chunk->source_start; source_at < chunk->source_end;) {
+            size_t len = MIN(view->is_utf16 ? (size_t)SCRIPT_UTF16_INPUT_CHUNK : view->source->pgsz,
+                             chunk->source_end - source_at);
+            size_t normalized_len = len;
+            const unsigned char *input = fmap_need_off_once(view->source, source_at, len);
+            if (!input) {
+                errno = EIO;
+                goto fail;
+            }
+            if (view->is_utf16) {
+                if (text_decode_utf16_chunk(input, len, view->little_endian,
+                                            source_at + len == view->source->len,
+                                            &utf16_start, &pending_high, utf16_decoded,
+                                            sizeof(utf16_decoded), &normalized_len) != CL_SUCCESS) {
+                    errno = EIO;
+                    goto fail;
+                }
+                input = utf16_decoded;
+            }
+            if (text_normalize_buffer(&state, input, normalized_len) != normalized_len) {
+                errno = EIO;
+                goto fail;
+            }
+            source_at += len;
+            replayed += len;
+        }
+        if (state.out_pos != chunk->output_len) {
+            errno = EIO;
+            goto fail;
+        }
+        within = at - chunk->output_start;
+        take = MIN(count - copied, chunk->output_len - within);
+        memcpy((unsigned char *)dest + copied, scratch + within, take);
+        copied += take;
+        at += take;
+    }
+    free(scratch);
+    __atomic_add_fetch(&view->replay_source_bytes, replayed, __ATOMIC_RELAXED);
+    if ((call_number & 1023U) == 0)
+        cli_dbgmsg("RAM_REPLAY_METRICS final=0 calls=" STDu64 " requested=" STDu64 " source=" STDu64 " chunks=" STDu64 "\n",
+                   __atomic_load_n(&view->replay_calls, __ATOMIC_RELAXED),
+                   __atomic_load_n(&view->replay_requested_bytes, __ATOMIC_RELAXED),
+                   __atomic_load_n(&view->replay_source_bytes, __ATOMIC_RELAXED),
+                   __atomic_load_n(&view->replay_chunks, __ATOMIC_RELAXED));
+    return (off_t)copied;
+
+fail:
+    free(scratch);
+    __atomic_add_fetch(&view->replay_source_bytes, replayed, __ATOMIC_RELAXED);
+    return -1;
+}
+
+
+/* This is a positive certificate for one compiled caller/context. An unknown
+ * application callback is not made safe by returning success or closing an fd. */
+static bool cli_ram_consumed_profile_allows_final_readers(const cli_ctx *ctx)
+{
+    const struct cli_consumed_ram_profile *p = ctx->consumed_ram_profile;
+    const struct cl_engine *e = ctx->engine;
+    if (!p || p->version != CLI_CONSUMED_RAM_PROFILE_VERSION ||
+        p->fixed_engine != e || p->callback_context != ctx->cb_ctx ||
+        !p->no_original_postwork)
+        return false;
+    if (e->cb_scan_pre_hash || e->cb_scan_pre_scan || e->cb_scan_post_scan ||
+        e->cb_scan_alert || e->cb_scan_file_type || e->cb_file_inspection ||
+        e->cb_pre_scan || e->cb_hash || e->cb_vba || e->cb_file_props ||
+        e->cb_stats_add_sample)
+        return false;
+    return (!e->cb_virus_found || e->cb_virus_found == p->cb_virus_found) &&
+           (!e->cb_meta || e->cb_meta == p->cb_meta) &&
+           (!e->cb_pre_cache || e->cb_pre_cache == p->cb_pre_cache) &&
+           (!e->cb_post_scan || e->cb_post_scan == p->cb_post_scan);
+}
+
+bool cli_ram_stored_view_required(const cli_ctx *ctx)
+{
+    return ctx && ctx->consumed_ram_profile &&
+           ctx->consumed_ram_profile->stored_policy == CLI_RAM_STORED_REQUIRE_VIEW;
+}
+
+/* ZIP ownership is deliberately limited to the canonical top-level archive.
+ * A member can be promoted only through its exact tracked custody edge. */
+bool cli_consumed_zip_member_eligible(const cli_ctx *ctx)
+{
+    fmap_t *parent;
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 || ctx->recursion_level != 0 ||
+        ctx->scan_incomplete || ctx->scan_timed_out || ctx->abort_scan ||
+        ctx->engine->keeptmp || !cli_ram_consumed_profile_allows_final_readers(ctx))
+        return false;
+    parent = ctx->fmap;
+    return fmap_has_consumed_ram(parent) && parent->aging_owner == parent &&
+           parent->offset == 0 && parent->nested_offset == 0 &&
+           parent->real_len == parent->len &&
+           ctx->recursion_stack[0].fmap == parent &&
+           ctx->recursion_stack[0].type == CL_TYPE_ZIP &&
+           ctx->recursion_stack[0].attributes == LAYER_ATTRIBUTES_NONE;
+}
+
+static bool cli_ram_is_owned_zip_member(const cli_ctx *ctx)
+{
+    const cli_scan_layer_t *parent;
+    if (ctx->recursion_level != 1 || ctx->recursion_stack_size <= 1)
+        return false;
+    parent = &ctx->recursion_stack[0];
+    return parent->type == CL_TYPE_ZIP && parent->attributes == LAYER_ATTRIBUTES_NONE &&
+           fmap_consumed_ram_is_tracked_child(parent->fmap, ctx->fmap);
+}
+
+static bool cli_ram_ascii_final_reader_certificate(cli_ctx *ctx, cli_file_t type,
+                                                    cli_file_t dettype,
+                                                    bool matching_complete,
+                                                    cl_error_t status,
+                                                    cl_error_t raw_status)
+{
+    const char *virtual_mode = getenv("CLAMAV_RAM_VIRTUAL_SCRIPT");
+    fmap_t *m = ctx->fmap;
+    /* Required terminal observations retain the original root; entering
+     * final use would release its pin and is therefore forbidden. Keep the
+     * original in custody and use the checked normalized-child route. */
+    if (cli_ram_stored_view_required(ctx) ||
+        (ctx->consumed_ram_profile && ctx->consumed_ram_profile->terminal_residency_required) ||
+        type != CL_TYPE_TEXT_ASCII || !matching_complete ||
+        status != CL_SUCCESS || raw_status != CL_SUCCESS ||
+        ctx->scan_incomplete || ctx->scan_timed_out || ctx->abort_scan ||
+        !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size ||
+        ctx->recursion_stack[ctx->recursion_level].fmap != m ||
+        ctx->recursion_stack[ctx->recursion_level].attributes != LAYER_ATTRIBUTES_NONE ||
+        (ctx->recursion_level != 0 && !cli_ram_is_owned_zip_member(ctx)) ||
+        !fmap_has_consumed_ram(m) || m->aging_owner != m || m->offset != 0 ||
+        m->nested_offset != 0 || m->real_len != m->len ||
+        !(ctx->engine->dboptions & CL_DB_COMPILED) || ctx->engine->keeptmp ||
+        (virtual_mode && strcmp(virtual_mode, "1") == 0) ||
+        !cli_ram_consumed_profile_allows_final_readers(ctx))
+        return false;
+    /* This exact reachable later reader must remain enabled and unreachable;
+     * a future normalizer verdict must never be part of the exclusion proof. */
+    if ((dettype == CL_TYPE_MAIL || cli_recursion_stack_get_type(ctx, -1) == CL_TYPE_MAIL) &&
+        (ctx->options->parse & CL_SCAN_PARSE_MAIL) && (ctx->dconf->mail & MAIL_CONF_MBOX))
+        return false;
+    if ((ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA) &&
+        ctx->metadata_json && ctx->engine->hooks_cnt[BC_PRECLASS - _BC_START_HOOKS] != 0)
+        return false;
+    /* Seal/transition perform the definitive canonical-root, sole-reference,
+     * no-pager and no-locked-page checks before relinquishing the whole pin. */
+    return true;
+}
+
+static cl_error_t cli_ram_normalized_commit(cli_ctx *ctx, fmap_t *source,
+                                             size_t consumed, size_t *retired)
+{
+    size_t end;
+    cl_error_t result;
+    if (!source->pgsz)
+        return CL_EARG;
+    end = consumed - consumed % source->pgsz;
+    if (end <= *retired)
+        return CL_SUCCESS;
+    result = fmap_consumed_ram_retire_prefix(source, *retired, end - *retired, true);
+    if (result != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "RAM normalizer final-use prefix could not be retired safely");
+        return result;
+    }
+    *retired = end;
+    cli_dbgmsg("RAM_RECLAIM_EVENT event=retired source_bytes=%zu retired_prefix=%zu\n",
+               source->len, *retired);
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_scanscript(cli_ctx *ctx, cli_file_t input_type, bool consume_source)
 {
     cl_error_t ret = CL_SUCCESS;
     const unsigned char *buff;
+    const unsigned char *normalize_input;
     unsigned char *normalized = NULL;
+    unsigned char utf16_decoded[SCRIPT_UTF16_OUTPUT_CHUNK];
     struct text_norm_state state;
+    struct script_utf8_validation_state utf8_state;
     char *tmpname = NULL;
     int ofd       = -1;
-    struct cli_matcher *target_ac_root;
-    uint32_t maxpatlen;
-    uint64_t offset = 0;
-    struct cli_matcher *generic_ac_root;
-    struct cli_ac_data gmdata, tmdata;
-    int gmdata_initialized = 0;
-    int tmdata_initialized = 0;
-    struct cli_ac_data *mdata[2];
     cl_fmap_t *new_map = NULL;
     fmap_t *map;
     size_t at = 0;
+    size_t normalize_len;
+    uint16_t pending_high = 0;
+    bool utf16_start      = true;
+    bool is_utf16;
+    bool little_endian;
     uint64_t curr_len;
     uint64_t temporary_reserved = 0;
-    struct cli_target_info info;
+    struct script_virtual_view *virtual_view = NULL;
+    size_t virtual_source_start = 0;
+    int virtual_source_space_written = 0;
+    bool virtual_source_utf16_start = true;
+    uint16_t virtual_source_pending_high = 0;
+    bool virtual_script = false;
+    bool virtual_view_retained = false;
+    bool resident_output = false, temporary_unlinked = false, child_tracked = false;
+    bool normalized_cleanup_pending = false;
+    fmap_t *cleanup_root = NULL;
+    EVP_MD_CTX *normalized_hash = NULL;
+    unsigned char normalized_digest[32];
+    size_t retired_prefix = 0;
+    struct fmap_history_derivation history_ticket;
+    bool history_expected = false, history_ticket_valid = false, history_bound = false;
 
-    if (!ctx || !ctx->engine->root)
+    if (!ctx || !ctx->engine || !ctx->engine->root)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "Script normalization input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    is_utf16     = input_type == CL_TYPE_TEXT_UTF16LE || input_type == CL_TYPE_TEXT_UTF16BE;
+    little_endian = input_type == CL_TYPE_TEXT_UTF16LE;
+    /* Explicit experimental opt-in. Checkpoint UTF-16 decoder state at each
+     * virtual chunk so replay does not create a second resident copy. */
+    virtual_script = getenv("CLAMAV_RAM_VIRTUAL_SCRIPT") != NULL &&
+                     strcmp(getenv("CLAMAV_RAM_VIRTUAL_SCRIPT"), "1") == 0;
+    memset(&utf8_state, 0, sizeof(utf8_state));
 
     map             = ctx->fmap;
     curr_len        = map->len;
-    generic_ac_root = ctx->engine->root[0];
-    target_ac_root  = ctx->engine->root[7];
-    maxpatlen       = target_ac_root ? target_ac_root->maxpatlen : 0;
-
-    // Initialize info so it's safe to pass to destroy later
-    cli_targetinfo_init(&info);
+    if (fmap_has_consumed_ram(map) && map->aging_owner == map)
+        cleanup_root = map; /* A tracked owning member owns its normalization. */
+    else if (ctx->recursion_stack && ctx->recursion_level < ctx->recursion_stack_size) {
+        size_t level = (size_t)ctx->recursion_level + 1;
+        /* An ordinary extracted stream can sit below an owned archive member.
+         * Attach its normalized output to the nearest owning ancestor, whose
+         * lifetime contains this scan. The root may already own that member;
+         * attaching there would collide with its live child. Exact chain and
+         * checked-close validation still apply; no source pages are retired
+         * merely because this ancestor provides cleanup ownership. */
+        while (level > 0) {
+            fmap_t *ancestor = ctx->recursion_stack[--level].fmap;
+            if (fmap_has_consumed_ram(ancestor)) {
+                cleanup_root = ancestor->aging_owner;
+                break;
+            }
+        }
+    }
+    if (cleanup_root && (!fmap_has_consumed_ram(cleanup_root) || cleanup_root->aging_owner != cleanup_root)) {
+        cli_mark_scan_incomplete(ctx, "RAM normalized cleanup root ownership is invalid");
+        return CL_EREAD;
+    }
+    resident_output = cleanup_root != NULL && cli_ram_consumed_profile_allows_final_readers(ctx);
+    history_expected = fmap_consumed_history_requested(map) ||
+                       fmap_consumed_history_requested(cleanup_root);
+    if (cleanup_root && ctx->consumed_ram_profile && !resident_output) {
+        cli_mark_scan_incomplete(ctx, "RAM normalization has an uncertified caller or original-byte callback");
+        return CL_ERESOURCE;
+    }
+    if (resident_output && ctx->engine->keeptmp) {
+        cli_mark_scan_incomplete(ctx, "RAM normalized ownership cannot preserve a named keep-temp alias");
+        return CL_ERESOURCE;
+    }
+#if !defined(C_LINUX)
+    if (resident_output && virtual_script) {
+        cli_mark_scan_incomplete(ctx, "RAM replay normalization is unsupported on this platform");
+        return CL_ERESOURCE;
+    }
+#endif
+    if (resident_output && virtual_script &&
+        (consume_source || !fmap_has_consumed_ram(map) || history_expected)) {
+        cli_mark_scan_incomplete(ctx, "RAM replay normalization requires a retained consumed source without history derivation");
+        return CL_ERESOURCE;
+    }
+    if (virtual_script) {
+        virtual_view = calloc(1, sizeof(*virtual_view));
+        if (!virtual_view) {
+            cli_mark_scan_incomplete(ctx, "Script virtual normalization index could not be allocated");
+            return CL_EMEM;
+        }
+        virtual_view->source = map;
+        virtual_view->source_identity = map;
+        virtual_view->source_bytes = map->len;
+        virtual_view->is_utf16 = is_utf16;
+        virtual_view->little_endian = little_endian;
+        virtual_view->owner_object_id = UINT64_MAX;
+        if (ctx->recursion_stack && ctx->recursion_level < ctx->recursion_stack_size)
+            virtual_view->owner_object_id = ctx->recursion_stack[ctx->recursion_level].object_id;
+        virtual_view->owner_recursion_level = ctx->recursion_level;
+        script_virtual_lifetime_event("created", virtual_view);
+    }
 
     cli_dbgmsg("in cli_scanscript()\n");
+
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "Script normalization reached the configured time limit");
+        goto done;
+    }
 
     /* CL_ENGINE_MAX_SCRIPTNORMALIZE */
     if (curr_len > ctx->engine->maxscriptnormalize) {
@@ -3507,221 +7291,436 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
         goto done;
     }
 
-    if (!(normalized = malloc(SCANBUFF + maxpatlen))) {
+    if (is_utf16 && (curr_len & 1U)) {
+        cli_mark_scan_incomplete(ctx, "UTF-16 script input has an incomplete code unit");
+        ret = CL_EPARSE;
+        goto done;
+    }
+
+    if (!(normalized = malloc(SCANBUFF))) {
         cli_dbgmsg("cli_scanscript: Unable to malloc %u bytes\n", SCANBUFF);
         cli_mark_scan_incomplete(ctx, "Script normalization buffer could not be allocated");
         ret = CL_EMEM;
         goto done;
     }
-    text_normalize_init(&state, normalized, SCANBUFF + maxpatlen);
+    text_normalize_init(&state, normalized, SCANBUFF);
 
-    if ((ret = cli_ac_initdata(&tmdata, target_ac_root ? target_ac_root->ac_partsigs : 0, target_ac_root ? target_ac_root->ac_lsigs : 0, target_ac_root ? target_ac_root->ac_reloff_num : 0, CLI_DEFAULT_AC_TRACKLEN))) {
+    /* The default remains file-backed. The explicit virtual-view opt-in uses
+     * a callback-backed fmap with native-width offsets for the same full-map
+     * matcher, PCRE, and logical evaluation. */
+    if (!virtual_script && (ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &ofd))) {
+        cli_dbgmsg("cli_scanscript: Can't generate temporary file/descriptor\n");
+        cli_mark_scan_incomplete(ctx, "Script normalized output could not be created");
         goto done;
     }
-    tmdata_initialized = 1;
+    if (ctx->engine->keeptmp)
+        cli_dbgmsg("cli_scanscript: saving normalized file to %s\n", tmpname);
 
-    if ((ret = cli_ac_initdata(&gmdata, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN))) {
-        goto done;
-    }
-    gmdata_initialized = 1;
 
-    /* dump to disk only if explicitly asked to
-     * or if necessary to check relative offsets,
-     * otherwise we can process just in-memory */
-    if (ctx->engine->keeptmp || (target_ac_root && (target_ac_root->ac_reloff_num > 0 || target_ac_root->linked_bcs))) {
-        if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &ofd))) {
-            cli_dbgmsg("cli_scanscript: Can't generate temporary file/descriptor\n");
-            cli_mark_scan_incomplete(ctx, "Script normalized output could not be created");
+    if (resident_output && !virtual_script) {
+#ifdef C_LINUX
+        struct statfs fs;
+        /* Sink is private tmpfs BEFORE any irreversible source transition. */
+        if (fstatfs(ofd, &fs) != 0 || fs.f_type != 0x01021994 || fchmod(ofd, 0600) != 0) {
+            cli_mark_scan_incomplete(ctx, "RAM normalized output requires private tmpfs backing");
+            ret = CL_ERESOURCE;
             goto done;
         }
-        if (ctx->engine->keeptmp)
-            cli_dbgmsg("cli_scanscript: saving normalized file to %s\n", tmpname);
+        normalized_hash = EVP_MD_CTX_new();
+        if (!normalized_hash || EVP_DigestInit_ex(normalized_hash, EVP_sha256(), NULL) != 1) {
+            cli_mark_scan_incomplete(ctx, "RAM normalized identity hash could not be initialized");
+            ret = CL_ERESOURCE;
+            goto done;
+        }
+#else
+        cli_mark_scan_incomplete(ctx, "RAM normalized output is unsupported on this platform");
+        ret = CL_ERESOURCE;
+        goto done;
+#endif
+    }
+    if (resident_output && virtual_script) {
+        normalized_hash = EVP_MD_CTX_new();
+        if (!normalized_hash || EVP_DigestInit_ex(normalized_hash, EVP_sha256(), NULL) != 1) {
+            cli_mark_scan_incomplete(ctx, "RAM virtual normalized hash could not be initialized");
+            ret = CL_ERESOURCE;
+            goto done;
+        }
+    }
+    if (history_expected) {
+        history_ticket_valid = resident_output &&
+            fmap_consumed_history_prepare(map, cleanup_root, &history_ticket);
+        if (!history_ticket_valid)
+            fmap_consumed_history_invalidate();
+    }
+    /* History is NOT the authority for this existing final-reader transition. */
+    if (consume_source) {
+        ret = fmap_seal_consumed_ram_original_hashes(map);
+        if (ret == CL_SUCCESS)
+            ret = fmap_consumed_ram_enter_final_use(map, true);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "RAM original-source final-reader transition was refused");
+            goto done;
+        }
+        cli_dbgmsg("RAM_RECLAIM_EVENT event=begin source_bytes=%zu\n", map->len);
     }
 
-    mdata[0] = &tmdata;
-    mdata[1] = &gmdata;
+    while (1) {
+        size_t len;
+        bool final;
+        bool utf16_start_before = utf16_start;
+        uint16_t pending_high_before = pending_high;
 
-    /* If there's a relative offset in target_ac_root or triggered bytecodes, normalize to file.*/
-    if (target_ac_root && (target_ac_root->ac_reloff_num > 0 || target_ac_root->linked_bcs)) {
-        size_t map_off = 0;
-        while (map_off < map->len) {
-            size_t written;
-            if (!(written = text_normalize_map(&state, map, map_off)))
-                break;
-            map_off += written;
-
-            if (cli_reserve_temp_output(ctx, &temporary_reserved, (uint64_t)state.out_pos,
-                                        "Script normalized output exceeds temporary storage limits") != CL_SUCCESS) {
-                ret = CL_ERESOURCE;
-                goto done;
-            }
-            if (write(ofd, state.out, state.out_pos) != (ssize_t)state.out_pos) {
-                cli_errmsg("cli_scanscript: can't write to file %s\n", tmpname);
-                cli_mark_scan_incomplete(ctx, "Script normalized output could not be written completely");
-                ret = CL_EWRITE;
-                goto done;
-            }
-            text_normalize_reset(&state);
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "Script normalization reached the configured time limit");
+            goto done;
         }
 
-        if (state.read_error) {
+        if (is_utf16)
+            len = MIN(map->len - at, (size_t)SCRIPT_UTF16_INPUT_CHUNK);
+        else
+            len = MIN(map->pgsz, map->len - at);
+        buff = fmap_need_off_once(map, at, len);
+        if (len && !buff) {
             cli_mark_scan_incomplete(ctx, "Script normalization could not read the complete input map");
-            ret = (state.read_status == CL_SUCCESS) ? CL_EPARSE : state.read_status;
+            ret = (at < map->len) ? CL_EREAD : CL_EPARSE;
             goto done;
         }
 
-        /* Temporarily store the normalized file map in the context. */
-        new_map = fmap_new(ofd, 0, 0, NULL, tmpname);
-        if (new_map == NULL) {
-            cli_dbgmsg("cli_scanscript: could not map file %s\n", tmpname);
-            cli_mark_scan_incomplete(ctx, "Script normalized output could not be mapped for scanning");
-            ret = CL_EREAD;
-            goto done;
-        }
+        final           = len == map->len - at;
+        normalize_input = buff;
+        normalize_len   = len;
 
-        /* Perform cli_scan_fmap with child fmap */
-        ret = cli_recursion_stack_push(ctx, new_map, CL_TYPE_TEXT_ASCII, true, LAYER_ATTRIBUTES_NORMALIZED);
-        if (CL_SUCCESS != ret) {
-            cli_dbgmsg("Failed to scan fmap.\n");
-            goto done;
-        }
-
-        /* scan map */
-        ret = cli_scan_fmap(ctx, CL_TYPE_TEXT_ASCII, false, NULL, AC_SCAN_VIR, NULL);
-
-        (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
-
-        if (CL_SUCCESS != ret) {
-            goto done;
-        }
-
-    } else {
-        /* Since the above is moderately costly all in all,
-         * do the old stuff if there's no relative offsets. */
-
-        if (target_ac_root) {
-            cli_targetinfo(&info, 7, ctx);
-            ret = cli_ac_caloff(target_ac_root, &tmdata, &info);
-            if (ret)
-                goto done;
-        }
-
-        while (1) {
-            size_t len = MIN(map->pgsz, map->len - at);
-            buff       = fmap_need_off_once(map, at, len);
-            if (len && !buff) {
-                cli_mark_scan_incomplete(ctx, "Script normalization could not read the complete input map");
-                ret = (at < map->len) ? CL_EREAD : CL_EPARSE;
+        if (len && is_utf16) {
+            ret = text_decode_utf16_chunk(
+                buff, len, little_endian, final, &utf16_start, &pending_high,
+                utf16_decoded, sizeof(utf16_decoded), &normalize_len);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(
+                    ctx,
+                    ret == CL_ERESOURCE
+                        ? "UTF-16 script expansion exceeded its bounded conversion window"
+                        : "UTF-16 script input contains an invalid surrogate or byte-order sequence");
                 goto done;
             }
-            at += len;
-            if (!buff || !len || state.out_pos + len > state.out_len) {
-                /* flush if error/EOF, or too little buffer space left */
-                if (ofd != -1) {
+            normalize_input = utf16_decoded;
+        } else if (len && input_type == CL_TYPE_TEXT_UTF8) {
+            ret = script_validate_utf8_chunk(buff, len, final, &utf8_state);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "UTF-8 script input contains an invalid byte sequence");
+                goto done;
+            }
+        }
+
+        if (!buff || !len || normalize_len > state.out_len - state.out_pos) {
+            size_t written = state.out_pos;
+
+            if (written) {
+                if (virtual_script) {
+                    ret = script_virtual_append(virtual_view, virtual_source_start, at,
+                                                written, virtual_source_space_written,
+                                                virtual_source_utf16_start,
+                                                virtual_source_pending_high);
+                    if (ret != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "Script virtual normalization index could not be completed");
+                        goto done;
+                    }
+                    virtual_source_start = at;
+                    virtual_source_space_written = 0;
+                    virtual_source_utf16_start = utf16_start_before;
+                    virtual_source_pending_high = pending_high_before;
+                } else {
                     if (cli_reserve_temp_output(
-                            ctx, &temporary_reserved, (uint64_t)state.out_pos,
+                            ctx, &temporary_reserved, (uint64_t)written,
                             "Script normalized output exceeds temporary storage limits") != CL_SUCCESS) {
                         ret = CL_ERESOURCE;
                         goto done;
                     }
-                    if (write(ofd, state.out, state.out_pos) != (ssize_t)state.out_pos) {
+                    if ((ret = cli_write_temp_output(ctx, ofd, state.out, written,
+                                                     "Script normalized output reached the configured time limit",
+                                                     "Script normalized output could not be written completely")) != CL_SUCCESS) {
                         cli_errmsg("cli_scanscript: can't write to file %s\n", tmpname);
-                        cli_mark_scan_incomplete(ctx, "Script normalized output could not be written completely");
-                        if (close(ofd) != 0)
-                            cli_mark_scan_incomplete(ctx, "Script normalized output could not be closed");
-                        ofd = -1;
-                        ret = CL_EWRITE;
                         goto done;
                     }
                 }
-                /* when we flush the buffer also scan */
-                if (state.out_pos > UINT32_MAX) {
-                    cli_dbgmsg("cli_scanscript: refusing to narrow normalized output larger than 4 GiB for the legacy matcher API\n");
-                    cli_mark_scan_incomplete(ctx, "Script normalization exceeded the legacy matcher subject width");
-                    ret = CL_EFORMAT;
+                if (resident_output &&
+                    EVP_DigestUpdate(normalized_hash, state.out, written) != 1) {
+                    cli_mark_scan_incomplete(ctx, "RAM normalized identity hash update failed");
+                    ret = CL_ERESOURCE;
                     goto done;
                 }
-                ret = cli_scan_buff(state.out, (uint32_t)state.out_pos, offset, ctx, CL_TYPE_TEXT_ASCII, mdata);
-                if (CL_SUCCESS != ret) {
-                    goto done;
+                if (consume_source) {
+                    ret = cli_ram_normalized_commit(ctx, map, at, &retired_prefix);
+                    if (ret != CL_SUCCESS)
+                        goto done;
                 }
-
-                if (ctx->scanned)
-                    *ctx->scanned += state.out_pos;
-                if (offset > UINT64_MAX - state.out_pos) {
-                    cli_mark_scan_incomplete(ctx, "script normalized offset overflowed");
-                    ret = CL_EPARSE;
-                    goto done;
-                }
-                offset += (uint64_t)state.out_pos;
-
-                /* carry over maxpatlen from previous buffer */
-                if (state.out_pos > maxpatlen)
-                    memmove(state.out, state.out + state.out_pos - maxpatlen, maxpatlen);
                 text_normalize_reset(&state);
-                state.out_pos = maxpatlen;
             }
-            if (!len)
-                break;
-            if (!buff || text_normalize_buffer(&state, buff, len) != len) {
-                cli_dbgmsg("cli_scanscript: short read during normalizing\n");
-                cli_mark_scan_incomplete(ctx, "Script normalization did not consume the complete input map");
-                ret = CL_EPARSE;
+        }
+
+        if (!len)
+            break;
+        if (text_normalize_buffer(&state, normalize_input, normalize_len) != normalize_len) {
+            cli_dbgmsg("cli_scanscript: short read during normalizing\n");
+            cli_mark_scan_incomplete(ctx, "Script normalization did not consume the complete input map");
+            ret = CL_EPARSE;
+            goto done;
+        }
+        at += len;
+        if (consume_source && state.out_pos == 0) {
+            buff = NULL;
+            normalize_input = NULL;
+            ret = cli_ram_normalized_commit(ctx, map, at, &retired_prefix);
+            if (ret != CL_SUCCESS)
+                goto done;
+        }
+        /* A long ignored/whitespace run can generate almost no output.
+         * Bound replay work by source span as well as output span without
+         * changing the normalizer's whitespace state at this index boundary. */
+        if (virtual_script && at - virtual_source_start >= SCANBUFF) {
+            ret = script_virtual_append(virtual_view, virtual_source_start, at,
+                                        state.out_pos, virtual_source_space_written,
+                                        virtual_source_utf16_start,
+                                        virtual_source_pending_high);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "Script virtual normalization index could not be completed");
                 goto done;
             }
+            if (resident_output && state.out_pos &&
+                EVP_DigestUpdate(normalized_hash, state.out, state.out_pos) != 1) {
+                cli_mark_scan_incomplete(ctx, "RAM virtual normalized hash update failed");
+                ret = CL_ERESOURCE;
+                goto done;
+            }
+            virtual_source_start = at;
+            /* A full output buffer is a native flush, which resets the
+             * whitespace flag before the next input window. */
+            virtual_source_space_written = state.out_pos == SCANBUFF ? 0 : state.space_written;
+            virtual_source_utf16_start = utf16_start;
+            virtual_source_pending_high = pending_high;
+            state.out_pos = 0;
+            state.space_written = virtual_source_space_written;
         }
     }
 
-    ret = cli_exp_eval(ctx, target_ac_root, &tmdata, NULL);
-    if (CL_SUCCESS != ret) {
-        goto done;
+    {
+        int empty = 0;
+
+        if (virtual_script) {
+            script_virtual_lifetime_event("indexed", virtual_view);
+            cli_dbgmsg("cli_scanscript: virtual normalized view bytes=%zu chunks=%zu index_bytes=%zu\n",
+                       virtual_view->output_len, virtual_view->count,
+                       virtual_view->capacity * sizeof(*virtual_view->chunks));
+            if (virtual_view->output_len) {
+#if defined(C_LINUX)
+                if (resident_output && fmap_has_consumed_ram(map)) {
+                    if (fmap_verify_consumed_replay_source(map) != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "RAM source witnesses failed before replay child scan");
+                        ret = CL_EREAD;
+                        goto done;
+                    }
+                    new_map = fmap_open_owned_consumed_replay(virtual_view, virtual_view->output_len,
+                                                              script_virtual_pread,
+                                                              script_virtual_bind_source,
+                                                              script_virtual_release, map);
+                } else if (map->handle_is_fd)
+                    new_map = fmap_open_owned_handle(virtual_view, virtual_view->output_len,
+                                                     script_virtual_pread,
+                                                     script_virtual_bind_source,
+                                                     script_virtual_release, map);
+                else
+#endif
+                    new_map = cl_fmap_open_handle(virtual_view, 0, virtual_view->output_len,
+                                                  script_virtual_pread, 1);
+                /* A failed fd-source lease must not silently fall back to an
+                 * unowned callback and conceal stale-source/ownership errors. */
+            } else
+                empty = 1;
+        } else if (resident_output) {
+            STATBUF sb;
+            unsigned int digest_length = 0;
+            if (FSTAT(ofd, &sb) != 0 || sb.st_size < 0 || (uint64_t)sb.st_size > SIZE_MAX ||
+                EVP_DigestFinal_ex(normalized_hash, normalized_digest, &digest_length) != 1 || digest_length != 32) {
+                cli_mark_scan_incomplete(ctx, "RAM normalized identity could not be finalized");
+                ret = CL_ERESOURCE;
+                goto done;
+            }
+            if (consume_source && fmap_verify_consumed_ram_remaining(map) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "RAM source remaining witnesses failed before normalized child scan");
+                ret = CL_EREAD;
+                goto done;
+            }
+            if (sb.st_size == 0) {
+                empty = 1;
+            } else {
+                if (cli_unlink(tmpname) != 0) {
+                    cli_mark_scan_incomplete(ctx, "RAM normalized source could not be made private");
+                    ret = CL_EUNLINK;
+                    goto done;
+                }
+                temporary_unlinked = true;
+                /* Constructor transfers into parent-owned custody before any
+                 * child consumer can start. A failed fmap allocation leaves
+                 * any admitted raw owner reachable through that parent. */
+                new_map = fmap_consumed_ram_create_child(cleanup_root, &ofd,
+                    (uint64_t)sb.st_size, normalized_digest,
+                    (size_t)1024 * 1024 * 1024, &ret);
+                if (!new_map) {
+                    cli_mark_scan_incomplete(ctx, "RAM normalized child failed complete residency/identity or custody admission");
+                    ctx->abort_scan = true;
+                    normalized_cleanup_pending = ofd < 0; /* Parent owns any admitted raw owner. */
+                    goto done;
+                }
+                child_tracked = true; /* Always borrowed from cleanup_root. */
+                /* Preserve the old normalized fmap path as metadata only. */
+                new_map->path = strdup(tmpname);
+                if (!new_map->path) {
+                    cli_mark_scan_incomplete(ctx, "RAM normalized path metadata could not be preserved");
+                    ret = CL_EMEM;
+                    goto done;
+                }
+                {
+                    char digest_hex[65];
+                    size_t index;
+                    for (index = 0; index < 32; ++index)
+                        snprintf(digest_hex + 2 * index, 3, "%02x", normalized_digest[index]);
+                    cli_dbgmsg("RAM_RECLAIM_EVENT event=normalized-resident bytes=" STDu64 " source_retired=%zu sha256=%s\n",
+                               (uint64_t)sb.st_size, retired_prefix, digest_hex);
+                }
+            }
+        } else {
+            new_map = fmap_check_empty(ofd, 0, 0, &empty, NULL, tmpname);
+        }
+        if ((NULL == new_map) && empty) {
+            static const unsigned char empty_data = 0;
+            new_map = fmap_open_memory(&empty_data, 0, NULL);
+        }
+        if (NULL == new_map) {
+            cli_dbgmsg("cli_scanscript: could not map file %s\n", tmpname);
+            cli_mark_scan_incomplete(ctx, "Script normalized output could not be mapped for scanning");
+            ret = CL_EPARSE;
+            goto done;
+        }
+        if (resident_output && virtual_script && virtual_view->output_len) {
+            unsigned int digest_length = 0;
+            if (EVP_DigestFinal_ex(normalized_hash, normalized_digest, &digest_length) != 1 ||
+                digest_length != sizeof(normalized_digest) ||
+                fmap_set_hash(new_map, normalized_digest, CLI_HASH_SHA2_256) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "RAM virtual normalized hash could not be finalized");
+                ret = CL_ERESOURCE;
+                goto done;
+            }
+        }
+        if (virtual_script)
+            cli_dbgmsg("cli_scanscript: virtual fmap opened bytes=%zu\n", new_map->len);
     }
 
-    ret = cli_exp_eval(ctx, generic_ac_root, &gmdata, NULL);
+    if (history_expected) {
+        history_bound = history_ticket_valid &&
+            fmap_consumed_history_bind(new_map, FMAP_HISTORY_NORMALIZED,
+                                        &history_ticket, normalized_digest);
+        if (!history_bound)
+            fmap_consumed_history_invalidate();
+    }
+    ret = cli_recursion_stack_push(ctx, new_map, CL_TYPE_TEXT_ASCII, true, LAYER_ATTRIBUTES_NORMALIZED);
+    if (CL_SUCCESS != ret) {
+        cli_dbgmsg("Failed to scan normalized fmap.\n");
+        goto done;
+    }
+    if (virtual_script)
+        cli_dbgmsg("cli_scanscript: virtual layer pushed\n");
+
+    if (virtual_script)
+        script_virtual_lifetime_event("scan-begin", virtual_view);
+    r24_source_history_context(ctx); /* actual successful normalized push */
+    ret = cli_scan_fmap(ctx, CL_TYPE_TEXT_ASCII, false, NULL, AC_SCAN_VIR, NULL);
+    if (virtual_script)
+        script_virtual_lifetime_event("scan-end", virtual_view);
+    (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
     if (CL_SUCCESS != ret) {
         goto done;
     }
 
 done:
-    if (NULL != new_map) {
+    if (history_expected && !history_bound)
+        fmap_consumed_history_invalidate();
+    if (new_map && fmap_has_consumed_ram(new_map)) {
+        cl_error_t closed;
+        if (child_tracked)
+            closed = fmap_consumed_ram_close_tracked_child(cleanup_root, &new_map);
+        else
+            closed = fmap_close_consumed_ram(&new_map);
+        if (closed != CL_SUCCESS || new_map != NULL) {
+            cli_mark_scan_incomplete(ctx, "RAM normalized child required teardown failed or remains pending");
+            ctx->abort_scan = true; /* Never start another child while cleanup is pending. */
+            normalized_cleanup_pending = new_map != NULL;
+            ret = cli_merge_cleanup_status(ret, closed != CL_SUCCESS ? closed : CL_ERESOURCE);
+        }
+        /* Any retained borrowed child remains owned by cleanup_root. */
+    } else if (NULL != new_map && fmap_has_owned_source(new_map)) {
+        cl_error_t close_status = fmap_close_owned_handle(&new_map);
+        if (new_map != NULL) {
+            virtual_view_retained = true;
+            if (resident_output && virtual_script && fmap_has_consumed_ram(map)) {
+                cl_error_t adopted = fmap_consumed_ram_retain_pending_replay(map->aging_owner, &new_map);
+                ctx->abort_scan = true;
+                if (adopted != CL_SUCCESS || new_map != NULL) {
+                    /* An unowned live callback may not be allowed to escape.
+                     * Quarantine rather than claim successful cleanup. */
+                    close_status = fmap_consumed_worker_quarantine(FMAP_Q_RETAINED_CUSTODY);
+                }
+            }
+        } else {
+            /* Successful destruction invoked script_virtual_release. */
+            virtual_view = NULL;
+        }
+        if (close_status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "Script virtual source lease cleanup failed");
+            ret = cli_merge_cleanup_status(ret, close_status);
+        }
+    } else if (NULL != new_map) {
+        if (virtual_script && new_map->pcre_pager != NULL &&
+            fmap_pcre_subject_pager_end(new_map) != CL_SUCCESS &&
+            new_map->pcre_pager != NULL) {
+            /* fmap_free retains a map whose pager thread cannot be joined.
+             * Its callback owner must outlive that retained map. */
+            virtual_view_retained = true;
+            cli_mark_scan_incomplete(ctx, "Script virtual normalization pager could not be joined");
+            ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+        }
         fmap_free(new_map);
     }
+    if (virtual_view && !virtual_view_retained) {
+        (void)script_virtual_release(virtual_view);
+    } else if (virtual_view_retained) {
+        script_virtual_lifetime_event("retained", virtual_view);
+    }
 
-    cli_targetinfo_destroy(&info);
+    EVP_MD_CTX_free(normalized_hash);
 
     if (NULL != normalized) {
         free(normalized);
     }
 
-    if (tmdata_initialized) {
-        cli_ac_freedata(&tmdata);
-    }
-
-    if (gmdata_initialized) {
-        cli_ac_freedata(&gmdata);
-    }
-
     if (ofd != -1) {
         if (close(ofd) != 0) {
             cli_mark_scan_incomplete(ctx, "Script normalized output could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EWRITE;
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
         }
         ofd = -1;
     }
 
     if (tmpname != NULL) {
-        if (!ctx->engine->keeptmp) {
+        if (!ctx->engine->keeptmp && !temporary_unlinked) {
             if (cli_unlink(tmpname) != 0) {
                 cli_mark_scan_incomplete(ctx, "Script normalized output could not be removed");
-                if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                    ret = CL_EUNLINK;
+                ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
             }
         }
         free(tmpname);
     }
 
-    if (temporary_reserved)
+    if (temporary_reserved && !normalized_cleanup_pending)
         cli_scan_release_temporary(ctx, temporary_reserved);
 
     return ret;
@@ -3731,16 +7730,26 @@ static cl_error_t cli_scanhtml_utf16(cli_ctx *ctx)
 {
     cl_error_t status = CL_ERROR;
     char *tempname    = NULL;
-    char *decoded     = NULL;
-    const char *buff;
+    unsigned char decoded[SCRIPT_UTF16_OUTPUT_CHUNK];
+    const unsigned char *buff;
     int fd = -1;
-    int bytes;
+    size_t bytes;
+    size_t decoded_len;
     size_t at       = 0;
     fmap_t *new_map = NULL;
-    uint64_t temporary_size;
-    bool temporary_reserved = false;
+    uint64_t temporary_reserved = 0;
+    uint16_t pending_high       = 0;
+    bool stream_start           = true;
+    bool little_endian;
+    bool final;
 
     cli_dbgmsg("in cli_scanhtml_utf16()\n");
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "UTF-16 HTML inspection reached the configured time limit");
+        goto done;
+    }
 
     if (ctx->fmap->len & 1U) {
         cli_mark_scan_incomplete(ctx, "UTF-16 HTML input has an incomplete code unit");
@@ -3748,12 +7757,37 @@ static cl_error_t cli_scanhtml_utf16(cli_ctx *ctx)
         goto done;
     }
 
-    temporary_size = (uint64_t)(ctx->fmap->len / 2);
-    status         = cli_scan_reserve_temporary(ctx, temporary_size);
-    if (status != CL_SUCCESS)
+    if (ctx->fmap->len < 2U) {
+        cli_mark_scan_incomplete(ctx, "UTF-16 HTML input has no complete code unit");
+        status = CL_EPARSE;
         goto done;
-    temporary_reserved = true;
+    }
 
+    buff = fmap_need_off_once(ctx->fmap, 0, 2U);
+    if (NULL == buff) {
+        cli_mark_scan_incomplete(ctx, "UTF-16 HTML byte order could not be read completely");
+        status = CL_EREAD;
+        goto done;
+    }
+    if (buff[0] == 0xffU && buff[1] == 0xfeU) {
+        little_endian = true;
+    } else if (buff[0] == 0xfeU && buff[1] == 0xffU) {
+        little_endian = false;
+    } else if (buff[0] != 0 && buff[1] == 0) {
+        little_endian = true;
+    } else if (buff[0] == 0 && buff[1] != 0) {
+        little_endian = false;
+    } else {
+        cli_mark_scan_incomplete(ctx, "UTF-16 HTML byte order could not be determined");
+        status = CL_EPARSE;
+        goto done;
+    }
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "UTF-16 HTML temporary admission reached the configured time limit");
+        goto done;
+    }
     if (!(tempname = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "html-utf16-tmp"))) {
         cli_mark_scan_incomplete(ctx, "UTF-16 HTML temporary file could not be created");
         status = CL_EMEM;
@@ -3770,7 +7804,13 @@ static cl_error_t cli_scanhtml_utf16(cli_ctx *ctx)
     cli_dbgmsg("cli_scanhtml_utf16: using tempfile %s\n", tempname);
 
     while (at < ctx->fmap->len) {
-        bytes = MIN(ctx->fmap->len - at, ctx->fmap->pgsz * 16);
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "UTF-16 HTML inspection reached the configured time limit");
+            goto done;
+        }
+
+        bytes = MIN(ctx->fmap->len - at, (size_t)SCRIPT_UTF16_INPUT_CHUNK);
         if (bytes == 0) {
             cli_mark_scan_incomplete(ctx, "UTF-16 HTML reader made no progress");
             status = CL_EPARSE;
@@ -3781,21 +7821,33 @@ static cl_error_t cli_scanhtml_utf16(cli_ctx *ctx)
             status = CL_EREAD;
             goto done;
         }
-        at += bytes;
-        decoded = cli_utf16toascii(buff, bytes);
-        if (decoded == NULL) {
-            cli_mark_scan_incomplete(ctx, "UTF-16 HTML input could not be converted completely");
-            status = CL_EMEM;
+
+        final  = bytes == ctx->fmap->len - at;
+        status = text_decode_utf16_chunk(
+            buff, bytes, little_endian, final, &stream_start, &pending_high,
+            decoded, sizeof(decoded), &decoded_len);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(
+                ctx,
+                status == CL_ERESOURCE
+                    ? "UTF-16 HTML expansion exceeded its bounded conversion window"
+                    : "UTF-16 HTML input contains an invalid surrogate or byte-order sequence");
             goto done;
         }
-        if (write(fd, decoded, bytes / 2) != (ssize_t)(bytes / 2)) {
+
+        status = cli_reserve_temp_output(
+            ctx, &temporary_reserved, (uint64_t)decoded_len,
+            "UTF-16 HTML decoded output exceeds temporary storage limits");
+        if (status != CL_SUCCESS)
+            goto done;
+
+        if ((status = cli_write_temp_output(ctx, fd, decoded, decoded_len,
+                                            "UTF-16 HTML normalized output reached the configured time limit",
+                                            "UTF-16 HTML normalized output could not be written completely")) != CL_SUCCESS) {
             cli_errmsg("cli_scanhtml_utf16: Can't write file %s completely\n", tempname);
-            cli_mark_scan_incomplete(ctx, "UTF-16 HTML normalized output could not be written completely");
-            status = CL_EWRITE;
             goto done;
         }
-        free(decoded);
-        decoded = NULL;
+        at += bytes;
     }
 
     new_map = fmap_new(fd, 0, 0, NULL, tempname);
@@ -3830,21 +7882,15 @@ done:
     if (-1 != fd) {
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "UTF-16 HTML temporary file could not be closed");
-            if (status == CL_SUCCESS)
-                status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
-    }
-
-    if (NULL != decoded) {
-        free(decoded);
     }
 
     if (NULL != tempname) {
         if (!ctx->engine->keeptmp) {
             if (cli_unlink(tempname) != 0) {
                 cli_mark_scan_incomplete(ctx, "UTF-16 HTML temporary file could not be removed");
-                if (status == CL_SUCCESS)
-                    status = CL_EUNLINK;
+                status = cli_merge_cleanup_status(status, CL_EUNLINK);
             }
         } else {
             cli_dbgmsg("cli_scanhtml_utf16: Decoded HTML data saved in %s\n", tempname);
@@ -3854,7 +7900,7 @@ done:
     }
 
     if (temporary_reserved)
-        cli_scan_release_temporary(ctx, temporary_size);
+        cli_scan_release_temporary(ctx, temporary_reserved);
 
     return status;
 }
@@ -3991,8 +8037,7 @@ done:
     if (NULL != dd) {
         if (closedir(dd) != 0) {
             cli_mark_scan_incomplete(ctx, "OLE2 temporary directory could not be closed");
-            if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
         }
     }
     if (NULL != subdirectory) {
@@ -4009,8 +8054,7 @@ static cl_error_t cli_cleanup_scan_tempdir(cli_ctx *ctx, char *dir, cl_error_t s
 
     if (cli_rmdirs(dir) != 0) {
         cli_mark_scan_incomplete(ctx, reason);
-        if (status == CL_SUCCESS || status == CL_CLEAN || status == CL_VERIFIED || status == CL_BREAK)
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
 
     return status;
@@ -4029,12 +8073,14 @@ static cl_error_t cli_scanole2(cli_ctx *ctx)
 
     /* generate the temporary directory */
     if (NULL == (dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "ole2-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "OLE2 temporary directory could not be allocated");
         ret = CL_EMEM;
         goto done;
     }
 
     if (mkdir(dir, 0700)) {
         cli_dbgmsg("OLE2: Can't create temporary directory %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "OLE2 temporary directory could not be created");
         free(dir);
         dir = NULL;
         ret = CL_ETMPDIR;
@@ -4087,11 +8133,14 @@ static cl_error_t cli_scantar(cli_ctx *ctx, unsigned int posix)
     cli_dbgmsg("in cli_scantar()\n");
 
     /* generate temporary directory */
-    if (!(dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "tar-tmp")))
+    if (!(dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "tar-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "TAR temporary directory could not be allocated");
         return CL_EMEM;
+    }
 
     if (mkdir(dir, 0700)) {
         cli_errmsg("Tar: Can't create temporary directory %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "TAR temporary directory could not be created");
         free(dir);
         return CL_ETMPDIR;
     }
@@ -4109,21 +8158,35 @@ static cl_error_t cli_scanscrenc(cli_ctx *ctx)
     char *tempname;
     cl_error_t ret = CL_SUCCESS;
     uint64_t temporary_reserved = 0;
+    bool read_error = false;
 
     cli_dbgmsg("in cli_scanscrenc()\n");
 
-    if (!(tempname = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "screnc-tmp")))
+    if (!(tempname = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "screnc-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "HTML script-encoded temporary directory could not be allocated");
         return CL_EMEM;
+    }
 
     if (mkdir(tempname, 0700)) {
         cli_dbgmsg("CHM: Can't create temporary directory %s\n", tempname);
+        cli_mark_scan_incomplete(ctx, "HTML script-encoded temporary directory could not be created");
         free(tempname);
         return CL_ETMPDIR;
     }
 
-    if (!html_screnc_decode_ctx(ctx, ctx->fmap, tempname, &temporary_reserved)) {
-        cli_mark_scan_incomplete(ctx, "HTML script-encoded content could not be decoded completely");
-        ret = CL_EPARSE;
+    if (!html_screnc_decode_ctx_status(ctx, ctx->fmap, tempname, &temporary_reserved, &read_error)) {
+        if (!ctx->scan_timed_out)
+            cli_mark_scan_incomplete(ctx, "HTML script-encoded content could not be decoded completely");
+        if (read_error)
+            ret = CL_EREAD;
+        else if (ctx->scan_timed_out)
+            ret = CL_ETIMEOUT;
+        else if (ctx->limit_exceeded &&
+                 ctx->limit_exceeded_result != CL_SUCCESS &&
+                 ctx->limit_exceeded_result != CL_VERIFIED)
+            ret = ctx->limit_exceeded_result;
+        else
+            ret = CL_EPARSE;
     } else {
         cli_scan_release_temporary(ctx, temporary_reserved);
         temporary_reserved = 0;
@@ -4145,7 +8208,7 @@ static cl_error_t cli_scanriff(cli_ctx *ctx)
     int check;
 
     check = cli_check_riff_exploit(ctx);
-    if (check == CL_EPARSE || check == CL_EREAD)
+    if (check == CL_EPARSE || check == CL_EREAD || check == CL_ETIMEOUT)
         return check;
 
     if (check == 2)
@@ -4169,6 +8232,12 @@ static cl_error_t cli_scancryptff(cli_ctx *ctx)
 
     /* Skip the CryptFF file header */
     pos = 0x10;
+
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "CryptFF inspection reached the configured time limit");
+        return ret;
+    }
 
     if (ctx->fmap->len < pos) {
         cli_mark_scan_incomplete(ctx, "CryptFF file header is truncated");
@@ -4196,6 +8265,12 @@ static cl_error_t cli_scancryptff(cli_ctx *ctx)
     }
 
     while (pos < ctx->fmap->len) {
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "CryptFF inspection reached the configured time limit");
+            break;
+        }
+
         src = fmap_need_off_once_len(ctx->fmap, pos, FILEBUFF, &bread);
         if (!src || !bread) {
             cli_dbgmsg("CryptFF: Can't read source at offset %zu\n", pos);
@@ -4216,10 +8291,10 @@ static cl_error_t cli_scancryptff(cli_ctx *ctx)
         if ((ret = cli_reserve_temp_output(ctx, &temporary_reserved, (uint64_t)bread,
                                            "CryptFF temporary output exceeds temporary storage limits")) != CL_SUCCESS)
             break;
-        if (cli_writen(ndesc, dest, bread) != bread) {
+        if ((ret = cli_write_temp_output(ctx, ndesc, dest, bread,
+                                         "CryptFF temporary output reached the configured time limit",
+                                         "CryptFF temporary output could not be written completely")) != CL_SUCCESS) {
             cli_dbgmsg("CryptFF: Can't write to descriptor %d\n", ndesc);
-            cli_mark_scan_incomplete(ctx, "CryptFF temporary output could not be written completely");
-            ret = CL_EWRITE;
             break;
         }
 
@@ -4256,11 +8331,14 @@ static cl_error_t cli_scanpdf(cli_ctx *ctx, off_t offset)
     cl_error_t ret;
     char *dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "pdf-tmp");
 
-    if (!dir)
+    if (!dir) {
+        cli_mark_scan_incomplete(ctx, "PDF temporary directory could not be allocated");
         return CL_EMEM;
+    }
 
     if (mkdir(dir, 0700)) {
         cli_dbgmsg("Can't create temporary directory for PDF file %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "PDF temporary directory could not be created");
         free(dir);
         return CL_ETMPDIR;
     }
@@ -4278,11 +8356,14 @@ static cl_error_t cli_scantnef(cli_ctx *ctx)
     cl_error_t ret;
     char *dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "tnef-tmp");
 
-    if (!dir)
+    if (!dir) {
+        cli_mark_scan_incomplete(ctx, "TNEF temporary directory could not be allocated");
         return CL_EMEM;
+    }
 
     if (mkdir(dir, 0700)) {
         cli_dbgmsg("Can't create temporary directory for tnef file %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "TNEF temporary directory could not be created");
         free(dir);
         return CL_ETMPDIR;
     }
@@ -4303,11 +8384,14 @@ static cl_error_t cli_scanuuencoded(cli_ctx *ctx)
     cl_error_t ret;
     char *dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "uuencoded-tmp");
 
-    if (!dir)
+    if (!dir) {
+        cli_mark_scan_incomplete(ctx, "UUEncode temporary directory could not be allocated");
         return CL_EMEM;
+    }
 
     if (mkdir(dir, 0700)) {
         cli_dbgmsg("Can't create temporary directory for uuencoded file %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "UUEncode temporary directory could not be created");
         free(dir);
         return CL_ETMPDIR;
     }
@@ -4328,19 +8412,27 @@ static cl_error_t cli_scanuuencoded(cli_ctx *ctx)
 
 static cl_error_t cli_scanmail(cli_ctx *ctx)
 {
-    char *dir = NULL;
+    char *dir               = NULL;
+    char *spool_dir         = NULL;
+    char *parent_tmpdir     = ctx->this_layer_tmpdir;
+    char *layer_tmpdir      = NULL;
+    uint32_t mail_layer     = ctx->recursion_level;
+    bool spool_dir_created  = false;
+    bool layer_tmpdir_rebound = false;
     cl_error_t ret;
 
     cli_dbgmsg("Starting cli_scanmail()\n");
 
     /* generate the temporary directory */
     if (NULL == (dir = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "mail-tmp"))) {
+        cli_mark_scan_incomplete(ctx, "mail temporary directory could not be allocated");
         ret = CL_EMEM;
         goto done;
     }
 
     if (mkdir(dir, 0700)) {
         cli_dbgmsg("Mail: Can't create temporary directory %s\n", dir);
+        cli_mark_scan_incomplete(ctx, "mail temporary directory could not be created");
         ret = CL_ETMPDIR;
         goto done;
     }
@@ -4348,7 +8440,46 @@ static cl_error_t cli_scanmail(cli_ctx *ctx)
     /*
      * Extract the attachments into the temporary directory
      */
+    /* MIME body spools use this_layer_tmpdir. Give them their own sibling
+     * directory: the parser scans them before returning, while the mail
+     * attachment directory still needs its separate scan below. */
+    spool_dir = cli_gentemp_with_prefix(parent_tmpdir, "mail-spool");
+    if (spool_dir == NULL) {
+        cli_mark_scan_incomplete(ctx, "mail body spool directory could not be allocated");
+        ret = CL_EMEM;
+        goto done;
+    }
+    if (mkdir(spool_dir, 0700)) {
+        cli_mark_scan_incomplete(ctx, "mail body spool directory could not be created");
+        ret = CL_ETMPDIR;
+        goto done;
+    }
+    spool_dir_created      = true;
+    /* A nested MIME part scan restores this_layer_tmpdir from its parent
+     * recursion-stack entry. Rebind that entry for the whole mail parse so
+     * later body parts cannot spill back into the original layer directory. */
+    if (ctx->engine->engine_options & ENGINE_OPTIONS_TMPDIR_RECURSION) {
+        if (ctx->recursion_stack == NULL || mail_layer >= ctx->recursion_stack_size) {
+            cli_mark_scan_incomplete(ctx, "mail body spool layer is unavailable");
+            ret = CL_ERESOURCE;
+            goto done;
+        }
+        layer_tmpdir = ctx->recursion_stack[mail_layer].tmpdir;
+        ctx->recursion_stack[mail_layer].tmpdir = spool_dir;
+        layer_tmpdir_rebound = true;
+    }
+    ctx->this_layer_tmpdir = spool_dir;
     ret = cli_mbox(dir, ctx);
+    if (layer_tmpdir_rebound) {
+        ctx->recursion_stack[mail_layer].tmpdir = layer_tmpdir;
+        layer_tmpdir_rebound = false;
+    }
+    ctx->this_layer_tmpdir = parent_tmpdir;
+    ret = cli_cleanup_scan_tempdir(ctx, spool_dir, ret,
+                                   "mail body spool directory could not be removed");
+    spool_dir_created = false;
+    free(spool_dir);
+    spool_dir = NULL;
     if (CL_SUCCESS != ret) {
         goto done;
     }
@@ -4359,6 +8490,15 @@ static cl_error_t cli_scanmail(cli_ctx *ctx)
     }
 
 done:
+    if (layer_tmpdir_rebound)
+        ctx->recursion_stack[mail_layer].tmpdir = layer_tmpdir;
+    ctx->this_layer_tmpdir = parent_tmpdir;
+    if (spool_dir != NULL) {
+        if (spool_dir_created)
+            ret = cli_cleanup_scan_tempdir(ctx, spool_dir, ret,
+                                           "mail body spool directory could not be removed");
+        free(spool_dir);
+    }
     if (NULL != dir) {
         ret = cli_cleanup_scan_tempdir(ctx, dir, ret, "mail temporary directory could not be removed");
 
@@ -4368,12 +8508,24 @@ done:
     return ret;
 }
 
+static cl_error_t structured_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete) {
+        /* A pre-existing incomplete result still makes the current layer non-cacheable. */
+        emax_reached(ctx);
+        return CL_EPARSE;
+    }
+
+    return status;
+}
+
 cl_error_t cli_scan_structured(cli_ctx *ctx)
 {
+    cl_error_t status;
     char buf[8192];
     size_t result          = 0;
-    unsigned int cc_count  = 0;
-    unsigned int ssn_count = 0;
+    uint64_t cc_count  = 0;
+    uint64_t ssn_count = 0;
     bool done              = false;
     fmap_t *map;
     size_t pos = 0;
@@ -4382,6 +8534,20 @@ cl_error_t cli_scan_structured(cli_ctx *ctx)
 
     if (ctx == NULL)
         return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "Structured data detector input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+    if (ctx->options == NULL)
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "Structured data detector reached the configured time limit");
+        return status;
+    }
 
     map = ctx->fmap;
 
@@ -4416,15 +8582,46 @@ cl_error_t cli_scan_structured(cli_ctx *ctx)
             ssnfunc = NULL;
     }
 
-    while (!done && ((result = fmap_readn(map, buf, pos, 8191)) > 0) && (result != (size_t)-1)) {
+    while (!done) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "Structured data detector reached the configured time limit");
+            return status;
+        }
+
+        result = fmap_readn(map, buf, pos, sizeof(buf) - 1);
+        if (result == (size_t)-1) {
+            bool request_in_range = pos <= map->len &&
+                                    sizeof(buf) - 1 <= map->len - pos;
+
+            cli_mark_scan_incomplete(ctx, "Structured data detector input could not be read completely");
+            return request_in_range ? CL_EREAD : CL_EPARSE;
+        }
+        if (result == 0)
+            break;
+
         pos += result;
-        if ((cc_count += ccfunc((const unsigned char *)buf, result,
-                                (ctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_CC) ? 1 : 0)) >= ctx->engine->min_cc_count) {
+        {
+            int cc_found = ccfunc((const unsigned char *)buf, result,
+                                   (ctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_CC) ? 1 : 0);
+            if (cc_found > 0) {
+                uint64_t add = (uint64_t)cc_found;
+                cc_count    = add > UINT64_MAX - cc_count ? UINT64_MAX : cc_count + add;
+            }
+        }
+        if (cc_count >= ctx->engine->min_cc_count) {
             done = true;
         }
 
-        if (ssnfunc && ((ssn_count += ssnfunc((const unsigned char *)buf, result)) >= ctx->engine->min_ssn_count)) {
-            done = true;
+        if (ssnfunc) {
+            int ssn_found = ssnfunc((const unsigned char *)buf, result);
+            if (ssn_found > 0) {
+                uint64_t add = (uint64_t)ssn_found;
+                ssn_count    = add > UINT64_MAX - ssn_count ? UINT64_MAX : ssn_count + add;
+            }
+            if (ssn_count >= ctx->engine->min_ssn_count) {
+                done = true;
+            }
         }
     }
 
@@ -4436,7 +8633,7 @@ cl_error_t cli_scan_structured(cli_ctx *ctx)
     if (cc_count != 0 && cc_count >= ctx->engine->min_cc_count) {
         cl_error_t append_ret;
 
-        cli_dbgmsg("cli_scan_structured: %u credit card numbers detected\n", cc_count);
+        cli_dbgmsg("cli_scan_structured: %llu credit card numbers detected\n", (unsigned long long)cc_count);
         append_ret = cli_append_potentially_unwanted(ctx, "Heuristics.Structured.CreditCardNumber");
         if (append_ret != CL_SUCCESS) {
             if (append_ret != CL_VIRUS && append_ret != CL_VERIFIED && append_ret != CL_BREAK) {
@@ -4449,7 +8646,7 @@ cl_error_t cli_scan_structured(cli_ctx *ctx)
     if (ssn_count != 0 && ssn_count >= ctx->engine->min_ssn_count) {
         cl_error_t append_ret;
 
-        cli_dbgmsg("cli_scan_structured: %u social security numbers detected\n", ssn_count);
+        cli_dbgmsg("cli_scan_structured: %llu social security numbers detected\n", (unsigned long long)ssn_count);
         append_ret = cli_append_potentially_unwanted(ctx, "Heuristics.Structured.SSN");
         if (append_ret != CL_SUCCESS) {
             if (append_ret != CL_VIRUS && append_ret != CL_VERIFIED && append_ret != CL_BREAK) {
@@ -4459,7 +8656,7 @@ cl_error_t cli_scan_structured(cli_ctx *ctx)
         }
     }
 
-    return CL_SUCCESS;
+    return structured_reconcile_status(ctx, CL_SUCCESS);
 }
 
 #if defined(_WIN32) || defined(C_LINUX) || defined(C_DARWIN)
@@ -4631,7 +8828,7 @@ static inline void perf_done(cli_ctx *ctx)
  * the fixed main-header prefix before admitting an embedded RAR layer so that
  * a coincidental signature in an executable payload cannot become a parser
  * failure for the containing file. */
-static cl_error_t cli_rar_sfx_header_check(cli_ctx *ctx, size_t offset)
+cl_error_t cli_rar_sfx_header_check(cli_ctx *ctx, size_t offset)
 {
     static const unsigned char rar_signature[] = {0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00};
     unsigned char header[14];
@@ -4639,14 +8836,20 @@ static cl_error_t cli_rar_sfx_header_check(cli_ctx *ctx, size_t offset)
     uint16_t header_size;
     uint64_t remaining;
 
-    if (ctx == NULL || ctx->fmap == NULL)
+    if (ctx == NULL)
         return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "RAR SFX header input map is unavailable");
+        return CL_EPARSE;
+    }
 
     remaining = (offset <= ctx->fmap->len) ? (uint64_t)(ctx->fmap->len - offset) : 0;
     if (remaining < sizeof(header))
         return CL_EFORMAT;
-    if (fmap_readn(ctx->fmap, header, offset, sizeof(header)) != sizeof(header))
+    if (fmap_readn(ctx->fmap, header, offset, sizeof(header)) != sizeof(header)) {
+        cli_mark_scan_incomplete(ctx, "RAR SFX header could not be read completely");
         return CL_EREAD;
+    }
 
     if (memcmp(header, rar_signature, sizeof(rar_signature)) != 0)
         return CL_EFORMAT;
@@ -4662,7 +8865,7 @@ static cl_error_t cli_rar_sfx_header_check(cli_ctx *ctx, size_t offset)
     if (header_size < 7 || (uint64_t)header_size > remaining - 7)
         return CL_EPARSE;
 
-    return CL_SUCCESS;
+    return cli_rar_reconcile_status(ctx, CL_SUCCESS);
 }
 
 /* scanraw() mode that performs file-type recognition without repeating the
@@ -4683,8 +8886,9 @@ static cl_error_t cli_rar_sfx_header_check(cli_ctx *ctx, size_t offset)
 static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_file_t *dettype)
 {
     cl_error_t ret = CL_SUCCESS, nret = CL_SUCCESS;
+    bool invalid_embedded_match = false;
     struct cli_matched_type *ftoffset = NULL, *fpt;
-    unsigned int acmode               = (typercg == SCANRAW_TYPE_RECOGNITION_ONLY) ? AC_SCAN_FT : AC_SCAN_VIR;
+    unsigned int acmode               = AC_SCAN_VIR;
 
     cli_file_t found_type;
 
@@ -4712,8 +8916,14 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
         (type != CL_TYPE_TNEF)) {
         /*
          * Enable file type recognition scan mode if requested, except for some problematic types (above).
+         * Recognition-only passes are used for non-embedded layers after an
+         * SDB scan. Embedded layers must stay virus-only: allowing their
+         * recognition results to dispatch children would recurse through
+         * every false-positive embedded signature in the child buffer.
          */
-        acmode |= AC_SCAN_FT;
+        acmode = (typercg == SCANRAW_TYPE_RECOGNITION_ONLY)
+                     ? AC_SCAN_FT
+                     : AC_SCAN_VIR | AC_SCAN_FT;
     } else {
         cli_dbgmsg("scanraw: embedded type recognition disabled or not applicable for type %s %s\n",
                    cli_ftname(type),
@@ -4721,7 +8931,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
     }
 
     perf_start(ctx, PERFT_RAW);
-    ret = cli_scan_fmap(ctx, type == CL_TYPE_TEXT_ASCII ? CL_TYPE_ANY : type, false, &ftoffset, acmode, NULL);
+    ret = cli_scan_fmap(ctx, (type == CL_TYPE_TEXT_ASCII || type == CL_TYPE_IGNORED) ? CL_TYPE_ANY : type, false, &ftoffset, acmode, NULL); /* Keep raw matching available for classifier-only ignored types. */
     perf_stop(ctx, PERFT_RAW);
 
     // In allmatch-mode, ret will never be CL_VIRUS, so ret may be used exclusively for file type detection and for terminal errors.
@@ -4734,16 +8944,35 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
 
         perf_nested_start(ctx, PERFT_RAWTYPENO, PERFT_SCAN);
 
+        /* More than one recognized embedded layer can be dispatched during a
+         * single raw pass. Keep the aggregate status monotonic so a later
+         * clean child cannot hide an earlier detection or parser failure. */
         fpt = ftoffset;
 
         while (fpt) {
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "raw embedded-type dispatch reached the configured time limit");
+                nret = cli_merge_scan_status(nret, ret);
+                break;
+            }
+
+            /* Matcher offsets are internal coordinates, but every embedded
+             * handoff below subtracts them from the current fmap length. Do
+             * not let a malformed or unrepresentable match become a wrapped
+             * child range or a confirmed parser layer. */
+            if (fpt->offset < 0 || (uint64_t)fpt->offset >= (uint64_t)ctx->fmap->len) {
+                cli_mark_scan_incomplete(ctx, "raw embedded-type match offset is outside the input map");
+                nret = cli_merge_scan_status(nret, CL_EPARSE);
+                invalid_embedded_match = true;
+                break;
+            }
+
             if ((fpt->offset > 0) &&
                 // Only handle each offset once to prevent duplicate processing like if two signatures are found at the same offset.
                 ((size_t)fpt->offset > last_offset)) {
 
                 bool type_has_been_handled = true;
-                bool ancestor_was_embedded = false;
-                size_t i;
 
                 last_offset = (size_t)fpt->offset;
 
@@ -4765,10 +8994,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "MHTML type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("MHTML signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = ret = cli_scanmail(ctx);
+                                    ret  = cli_scanmail(ctx);
+                                    nret = cli_merge_scan_status(nret, ret);
                                 }
                             }
                         }
@@ -4784,10 +9016,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "XDP type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("XDP signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = ret = cli_scanxdp(ctx);
+                                    ret  = cli_scanxdp(ctx);
+                                    nret = cli_merge_scan_status(nret, ret);
                                 }
                             }
                         }
@@ -4803,10 +9038,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "XML-WORD type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("XML-WORD signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = ret = cli_scanmsxml(ctx);
+                                    ret  = cli_scanmsxml(ctx);
+                                    nret = cli_merge_scan_status(nret, ret);
                                 }
                             }
                         }
@@ -4821,10 +9059,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "XML-XL type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("XML-XL signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = ret = cli_scanmsxml(ctx);
+                                    ret  = cli_scanmsxml(ctx);
+                                    nret = cli_merge_scan_status(nret, ret);
                                 }
                             }
                         }
@@ -4839,10 +9080,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "XML-HWP type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("XML-HWP signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = ret = cli_scanhwpml(ctx);
+                                    ret  = cli_scanhwpml(ctx);
+                                    nret = cli_merge_scan_status(nret, ret);
                                 }
                             }
                         }
@@ -4856,10 +9100,12 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "DMG type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("DMG signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = cli_scandmg(ctx);
+                                    nret = cli_merge_scan_status(nret, cli_scandmg(ctx));
                                 }
                             }
                         }
@@ -4873,10 +9119,12 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "ISO type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("ISO signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = cli_scaniso(ctx, fpt->offset);
+                                    nret = cli_merge_scan_status(nret, cli_scaniso(ctx, fpt->offset));
                                 }
                             }
                         }
@@ -4888,10 +9136,12 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Reassign type of current layer based on what we discovered
                                 if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, fpt->type, true))) {
                                     cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                    cli_mark_scan_incomplete(ctx, "UDF type correction could not be recorded");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     type_has_been_handled = false;
                                 } else {
                                     cli_dbgmsg("UDF signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    nret = cli_scanudf(ctx, fpt->offset);
+                                    nret = cli_merge_scan_status(nret, cli_scanudf(ctx, fpt->offset));
                                 }
                             }
                         }
@@ -4905,25 +9155,41 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // First check if actually a GPT, not MBR.
                                 cl_error_t iret = cli_mbr_check2(ctx, 0);
 
-                                if ((iret == CL_TYPE_GPT) && (DCONF_ARCH & ARCH_CONF_GPT)) {
+                                if ((iret == (cl_error_t)CL_TYPE_GPT) && (DCONF_ARCH & ARCH_CONF_GPT)) {
                                     // Reassign type of current layer based on what we discovered
                                     if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, CL_TYPE_GPT, true))) {
                                         cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                        cli_mark_scan_incomplete(ctx, "GPT type correction could not be recorded");
+                                        nret = cli_merge_scan_status(nret, ret);
                                         type_has_been_handled = false;
                                     } else {
                                         cli_dbgmsg("Recognized GUID Partition Table file\n");
                                         cli_dbgmsg("GPT signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                        nret = cli_scangpt(ctx, 0);
+                                        nret = cli_merge_scan_status(nret, cli_scangpt(ctx, 0));
                                     }
                                 } else if ((iret == CL_SUCCESS) && (DCONF_ARCH & ARCH_CONF_MBR)) {
                                     // Reassign type of current layer based on what we discovered
                                     if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, CL_TYPE_MBR, true))) {
                                         cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                                        cli_mark_scan_incomplete(ctx, "MBR type correction could not be recorded");
+                                        nret = cli_merge_scan_status(nret, ret);
                                         type_has_been_handled = false;
                                     } else {
                                         cli_dbgmsg("MBR signature found at " STDu64 "\n", (uint64_t)fpt->offset);
-                                        nret = cli_scanmbr(ctx, 0);
+                                        nret = cli_merge_scan_status(nret, cli_scanmbr(ctx, 0));
                                     }
+                                } else if (iret != CL_EFORMAT && iret != CL_SUCCESS &&
+                                           iret != (cl_error_t)CL_TYPE_GPT) {
+                                    /* A malformed MBR candidate is only a
+                                     * rejected weak match.  Operational
+                                     * failures, however, mean that the
+                                     * candidate could not be confirmed and
+                                     * must remain visible to the containing
+                                     * scan instead of falling through as a
+                                     * clean raw-only result. */
+                                    cli_mark_scan_incomplete(ctx,
+                                                             "MBR/GPT type confirmation could not complete");
+                                    nret = cli_merge_scan_status(nret, iret);
                                 }
                             }
                         }
@@ -4955,50 +9221,53 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                     break;
                                 }
                                 if (ret != CL_SUCCESS) {
-                                    cli_mark_scan_incomplete(ctx, "RAR SFX main header is malformed or truncated");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    cli_mark_scan_incomplete(ctx,
+                                                             ret == CL_EREAD
+                                                                 ? "RAR SFX main header could not be read completely"
+                                                                 : "RAR SFX main header is malformed or truncated");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
                                 if (!have_rar) {
                                     cli_mark_scan_incomplete(ctx, "RAR parser backend is unavailable for embedded SFX");
-                                    if (nret == CL_SUCCESS)
-                                        nret = CL_EPARSE;
+                                    nret = cli_merge_scan_status(nret, CL_EPARSE);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_RAR,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
                         case CL_TYPE_EGGSFX:
                             if ((SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_EGG)) &&
                                 (type != CL_TYPE_EGG)) {
-                                ret = cli_egg_header_check(ctx->fmap, fpt->offset);
+                                ret = cli_egg_sfx_header_check(ctx, fpt->offset);
                                 if (ret == CL_EFORMAT) {
                                     cli_dbgmsg("EGG SFX candidate rejected before layer admission\n");
                                     break;
                                 }
                                 if (ret != CL_SUCCESS) {
-                                    cli_mark_scan_incomplete(ctx, "EGG SFX header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    if (ret == CL_EREAD)
+                                        cli_mark_scan_incomplete(ctx, "EGG SFX header could not be read completely");
+                                    else
+                                        cli_mark_scan_incomplete(ctx, "EGG SFX header is malformed or unsupported");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_EGG,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5012,31 +9281,36 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 (type != CL_TYPE_OOXML_HWP)) {
                                 // Header validity check to prevent false positives from being scanned.
                                 size_t zip_size = 0;
+                                bool zip_has_central_directory = false;
+                                uint32_t zip_attributes        = LAYER_ATTRIBUTES_EMBEDDED;
 
-                                ret = cli_unzip_single_header_check(ctx, fpt->offset, &zip_size);
+                                ret = cli_unzip_single_header_check(ctx, fpt->offset, &zip_size,
+                                                                    &zip_has_central_directory);
                                 if (ret == CL_EFORMAT) {
                                     cli_dbgmsg("ZIP SFX candidate rejected before layer admission\n");
                                     break;
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "ZIP SFX header is malformed or could not be read completely");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     cli_dbgmsg("ZIP single header check failed: %s (%d)\n", cl_strerror(ret), ret);
                                     break;
                                 }
 
+                                if (zip_has_central_directory)
+                                    zip_attributes |= LAYER_ATTRIBUTES_ZIP_CENTRAL;
+
                                 // Increment last_offset to ignore any file type matches that occured within this legitimate archive.
                                 last_offset += zip_size - 1; // Note: size is definitely > 0 because header_check succeeded.
 
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     zip_size,
                                     ctx,
                                     CL_TYPE_ZIP,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    zip_attributes));
                             }
                             break;
 
@@ -5052,8 +9326,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "CAB SFX header is malformed or could not be read completely");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     cli_dbgmsg("CAB header check failed: %s (%d)\n", cl_strerror(ret), ret);
                                     break;
                                 }
@@ -5061,14 +9334,14 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Increment last_offset to ignore any file type matches that occured within this legitimate archive.
                                 last_offset += cab_size - 1; // Note: size is definitely > 0 because header_check succeeded.
 
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     cab_size,
                                     ctx,
                                     CL_TYPE_MSCAB,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5078,6 +9351,18 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Header validity check to prevent false positives from being scanned.
                                 size_t arj_size = 0;
 
+                                ret = cli_unarj_sfx_header_check(ctx, fpt->offset);
+                                if (ret == CL_EFORMAT) {
+                                    cli_dbgmsg("ARJ SFX candidate rejected before confirmation\n");
+                                    break;
+                                }
+                                if (ret != CL_SUCCESS) {
+                                    cli_mark_scan_incomplete(ctx, "ARJ SFX header is malformed or could not be read completely");
+                                    nret = cli_merge_scan_status(nret, ret);
+                                    cli_dbgmsg("ARJ SFX pre-admission check failed: %s (%d)\n", cl_strerror(ret), ret);
+                                    break;
+                                }
+
                                 ret = cli_unarj_header_check(ctx, fpt->offset, &arj_size);
                                 if (ret == CL_EFORMAT) {
                                     cli_dbgmsg("ARJ SFX candidate rejected before layer admission\n");
@@ -5085,8 +9370,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "ARJ SFX header is malformed or could not be read completely");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     cli_dbgmsg("ARJ header check failed: %s (%d)\n", cl_strerror(ret), ret);
                                     break;
                                 }
@@ -5094,14 +9378,14 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // Increment last_offset to ignore any file type matches that occured within this legitimate archive.
                                 last_offset += arj_size - 1; // Note: size is definitely > 0 because header_check succeeded.
 
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     arj_size,
                                     ctx,
                                     CL_TYPE_ARJ,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5114,19 +9398,21 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                     break;
                                 }
                                 if (ret != CL_SUCCESS) {
-                                    cli_mark_scan_incomplete(ctx, "7-Zip SFX start header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    cli_mark_scan_incomplete(ctx,
+                                                             ret == CL_EREAD
+                                                                 ? "7-Zip SFX start header could not be read completely"
+                                                                 : "7-Zip SFX start header is malformed or unsupported");
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_7Z,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5142,18 +9428,17 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "NSIS SFX header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     (size_t)archive_offset,
                                     ctx->fmap->len - (size_t)archive_offset,
                                     ctx,
                                     CL_TYPE_NULSFT,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5167,18 +9452,17 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "AutoIt SFX header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_AUTOIT,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5192,43 +9476,41 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "InstallShield MSI SFX header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_ISHIELD_MSI,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
                         case CL_TYPE_PDF:
                             if ((SCAN_PARSE_PDF && (DCONF_DOC & DOC_CONF_PDF)) &&
                                 (type != CL_TYPE_PDF)) {
-                                ret = cli_pdf_header_check(ctx->fmap, fpt->offset);
+                                ret = cli_pdf_embedded_header_check(ctx, fpt->offset);
                                 if (ret == CL_EFORMAT) {
                                     cli_dbgmsg("embedded PDF candidate rejected before layer admission\n");
                                     break;
                                 }
                                 if (ret != CL_SUCCESS) {
                                     cli_mark_scan_incomplete(ctx, "embedded PDF header is malformed or unsupported");
-                                    if (nret == CL_SUCCESS)
-                                        nret = ret;
+                                    nret = cli_merge_scan_status(nret, ret);
                                     break;
                                 }
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     ctx->fmap->len - fpt->offset,
                                     ctx,
                                     CL_TYPE_PDF,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
                             }
                             break;
 
@@ -5236,23 +9518,43 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                             if (SCAN_PARSE_PE && ctx->dconf->pe &&
                                 (type == CL_TYPE_MSEXE || type == CL_TYPE_ZIP || type == CL_TYPE_MSOLE2)) {
                                 struct cli_exe_info peinfo;
+                                fmap_t *parent_map     = ctx->fmap;
+                                fmap_t *pe_header_map  = NULL;
+                                uint32_t header_offset = 0;
 
                                 if ((uint64_t)(ctx->fmap->len - fpt->offset) > ctx->engine->maxembeddedpe) {
                                     cli_dbgmsg("scanraw: MaxEmbeddedPE exceeded\n");
                                     cli_mark_scan_incomplete(ctx, "embedded PE exceeds MaxEmbeddedPE and was not inspected");
-                                    if (nret == CL_SUCCESS)
-                                        nret = CL_ERESOURCE;
+                                    nret = cli_merge_scan_status(nret, CL_ERESOURCE);
                                     break;
                                 }
 
                                 if ((uint64_t)fpt->offset > UINT32_MAX) {
-                                    cli_dbgmsg("scanraw: embedded PE offset exceeds the 32-bit executable metadata ABI; skipping at " STDu64 "\n", (uint64_t)fpt->offset);
-                                    cli_mark_scan_incomplete(ctx, "embedded PE metadata requires a 32-bit containing-file offset");
-                                    if (nret == CL_SUCCESS)
-                                        nret = CL_ERESOURCE;
-                                    break;
+                                    /*
+                                     * The PE metadata bridge still carries a 32-bit
+                                     * embedded offset. Root the header-only check in a
+                                     * bounded child fmap so that the bridge sees offset
+                                     * zero while the containing scan retains native-width
+                                     * coordinates.
+                                     */
+                                    pe_header_map = fmap_duplicate(parent_map,
+                                                                   fpt->offset,
+                                                                   parent_map->len - fpt->offset,
+                                                                   "embedded-pe-header");
+                                    if (NULL == pe_header_map) {
+                                        cli_dbgmsg("scanraw: embedded PE header fmap could not be duplicated at " STDu64 "\n",
+                                                    (uint64_t)fpt->offset);
+                                        cli_mark_scan_incomplete(ctx, "embedded PE header fmap could not be duplicated");
+                                        nret = cli_merge_scan_status(nret, CL_EMAP);
+                                        break;
+                                    }
+
+                                    ctx->fmap = pe_header_map;
+                                    header_offset = 0;
+                                } else {
+                                    header_offset = (uint32_t)fpt->offset;
                                 }
-                                cli_exe_info_init(&peinfo, (uint32_t)fpt->offset);
+                                cli_exe_info_init(&peinfo, header_offset);
 
                                 // Header validity check to prevent false positives from being scanned.
                                 ret = cli_peheader(ctx, &peinfo, CLI_PEHEADER_OPT_NONE);
@@ -5260,11 +9562,17 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                 // peinfo memory may have been allocated and must be freed even if it failed.
                                 cli_exe_info_destroy(&peinfo);
 
+                                if (NULL != pe_header_map) {
+                                    if (pe_header_map->dont_cache_flag)
+                                        parent_map->dont_cache_flag = true;
+                                    ctx->fmap = parent_map;
+                                    free_duplicate_fmap(pe_header_map);
+                                }
+
                                 if (CL_SUCCESS != ret) {
                                     if (ret != CL_ERROR) {
                                         cli_mark_scan_incomplete(ctx, "embedded PE header could not be inspected completely");
-                                        if (nret == CL_SUCCESS)
-                                            nret = ret;
+                                        nret = cli_merge_scan_status(nret, ret);
                                     }
                                     cli_dbgmsg("Header check for MSEXE detection failed, probably not actually an embedded PE file.\n");
                                     break;
@@ -5278,7 +9586,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
 
                                 ctx->corrupted_input = 1;
 
-                                nret = cli_magic_scan_nested_fmap_type(
+                                nret = cli_merge_scan_status(nret, cli_magic_scan_nested_fmap_type(
                                     ctx->fmap,
                                     fpt->offset,
                                     // Sadly, there is no way from the PE header to determine the length of the PE file.
@@ -5287,7 +9595,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                                     ctx,
                                     CL_TYPE_MSEXE,
                                     NULL,
-                                    LAYER_ATTRIBUTES_EMBEDDED);
+                                    LAYER_ATTRIBUTES_EMBEDDED));
 
                                 ctx->corrupted_input = corrupted_input;
                             }
@@ -5310,7 +9618,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
             fpt = fpt->next;
         } // end while (fpt) loop
 
-        if (!((nret == CL_EMEM) || (ctx->abort_scan))) {
+        if (!((nret == CL_EMEM) || (ctx->abort_scan) || invalid_embedded_match)) {
             /*
              * Now run the other file type parsers that may rely on file type
              * recognition to determine the actual file type.
@@ -5319,7 +9627,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                 case CL_TYPE_HTML:
                     if (cli_recursion_stack_get_type(ctx, -2) == CL_TYPE_AUTOIT) {
                         /* bb#11196 - autoit script file misclassified as HTML */
-                        ret = CL_TYPE_TEXT_ASCII;
+                        ret = (cl_error_t)CL_TYPE_TEXT_ASCII;
                     } else if (SCAN_PARSE_HTML &&
                                (type == CL_TYPE_TEXT_ASCII ||
                                 type == CL_TYPE_GIF) && /* Scan GIFs for embedded HTML/Javascript */
@@ -5327,8 +9635,10 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                         *dettype = CL_TYPE_HTML;
                         if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, CL_TYPE_HTML, true))) {
                             cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                            cli_mark_scan_incomplete(ctx, "HTML type correction could not be recorded");
+                            nret = cli_merge_scan_status(nret, ret);
                         } else {
-                            nret = cli_scanhtml(ctx);
+                            nret = cli_merge_scan_status(nret, cli_scanhtml(ctx));
                         }
                     }
                     break;
@@ -5338,8 +9648,10 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                         *dettype = CL_TYPE_MAIL;
                         if (CL_SUCCESS != (ret = cli_recursion_stack_change_type(ctx, CL_TYPE_MAIL, true))) {
                             cli_dbgmsg("Call to cli_recursion_stack_change_type() returned %s \n", cl_strerror(ret));
+                            cli_mark_scan_incomplete(ctx, "mail type correction could not be recorded");
+                            nret = cli_merge_scan_status(nret, ret);
                         } else {
-                            nret = cli_scanmail(ctx);
+                            nret = cli_merge_scan_status(nret, cli_scanmail(ctx));
                         }
                     }
                     break;
@@ -5364,7 +9676,7 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
 
 void emax_reached(cli_ctx *ctx)
 {
-    int32_t stack_index;
+    uint32_t stack_index;
 
     if (NULL == ctx) {
         return;
@@ -5376,19 +9688,25 @@ void emax_reached(cli_ctx *ctx)
     if (NULL != ctx->fmap)
         ctx->fmap->dont_cache_flag = true;
 
-    if (NULL == ctx->recursion_stack)
+    if (NULL == ctx->recursion_stack || ctx->recursion_stack_size == 0)
         return;
 
-    stack_index = (int32_t)ctx->recursion_level;
+    /* Failure reporting may be entered specifically because recursion_level
+     * is invalid. Mark every real parent without indexing that invalid level. */
+    stack_index = ctx->recursion_level;
+    if (stack_index >= ctx->recursion_stack_size)
+        stack_index = ctx->recursion_stack_size - 1;
 
-    while (stack_index >= 0) {
+    for (;;) {
         fmap_t *map = ctx->recursion_stack[stack_index].fmap;
 
         if (NULL != map) {
             map->dont_cache_flag = true;
         }
 
-        stack_index -= 1;
+        if (stack_index == 0)
+            break;
+        stack_index--;
     }
 
     cli_dbgmsg("emax_reached: marked parents as non cacheable\n");
@@ -5416,6 +9734,19 @@ void cli_mark_scan_incomplete(cli_ctx *ctx, const char *reason)
     ctx->scan_incomplete        = true;
     ctx->scan_incomplete_reason = reason;
     cli_warnmsg("Scan incomplete: %s\n", reason ? reason : "required inspection path was unavailable");
+}
+
+void cli_mark_scan_incomplete_specific(cli_ctx *ctx, const char *reason)
+{
+    if (ctx == NULL)
+        return;
+
+    if (ctx->scan_incomplete && ctx->scan_incomplete_reason != NULL &&
+        reason != NULL &&
+        strcmp(ctx->scan_incomplete_reason, "Heuristics.Limits.Exceeded.MaxScanTime") == 0)
+        ctx->scan_incomplete_reason = reason;
+
+    cli_mark_scan_incomplete(ctx, reason);
 }
 
 #define LINESTR(x) #x
@@ -5470,14 +9801,20 @@ static cl_error_t dispatch_file_inspection_callback(clcb_file_inspection cb, cli
      * ranges, so fail visibly here and direct applications to that API. */
     if (file_size > CLI_MAX_ALLOCATION) {
         cli_mark_scan_incomplete(ctx, "legacy file-inspection callback requires an oversized contiguous buffer");
-        status = CL_EPARSE;
+        /* The deprecated callback cannot inspect this layer, but its
+         * materialization failure is not a reason to suppress the mandatory
+         * outer raw matcher. Keep the sticky incomplete state as the final
+         * non-detecting result while allowing raw signatures to detect. */
+        status = CL_SUCCESS;
         goto done;
     }
 
     file_buffer = fmap_need_off_once_len(fmap, 0, file_size, &file_size);
     if (NULL == file_buffer || file_size != fmap->len) {
         cli_mark_scan_incomplete(ctx, "legacy file-inspection callback could not materialize the complete layer");
-        status = CL_EPARSE;
+        /* As above, raw matching remains authoritative for detections even
+         * though the legacy contiguous callback path was incomplete. */
+        status = CL_SUCCESS;
         goto done;
     }
 
@@ -5528,8 +9865,8 @@ static cl_error_t dispatch_file_inspection_callback(clcb_file_inspection cb, cli
             // No action requested by callback. Keep scanning.
             break;
         default:
-            status = CL_SUCCESS;
-            cli_warnmsg("dispatch_file_inspection_callback: ignoring bad return code from callback\n");
+            cli_mark_scan_incomplete(ctx, "file-inspection callback returned an unexpected status");
+            cli_warnmsg("dispatch_file_inspection_callback: preserving callback return code %d\n", status);
     }
 
 done:
@@ -5585,8 +9922,8 @@ static cl_error_t dispatch_prescan_callback(clcb_pre_scan cb, cli_ctx *ctx, cons
                 // No action requested by callback. Keep scanning.
                 break;
             default:
-                status = CL_SUCCESS;
-                cli_warnmsg("dispatch_prescan_callback: ignoring bad return code from callback\n");
+                cli_mark_scan_incomplete(ctx, "pre-scan callback returned an unexpected status");
+                cli_warnmsg("dispatch_prescan_callback: preserving callback return code %d\n", status);
         }
     }
 
@@ -5595,29 +9932,12 @@ static cl_error_t dispatch_prescan_callback(clcb_pre_scan cb, cli_ctx *ctx, cons
 
 static cl_error_t calculate_fuzzy_image_hash(cli_ctx *ctx, cli_file_t type)
 {
-    cl_error_t status       = CL_EPARSE;
-    const uint8_t *offset   = NULL;
-    size_t image_size       = ctx->fmap->len;
-    bool image_locked       = false;
-    image_fuzzy_hash_t hash = {0};
-    json_object *header     = NULL;
+    cl_error_t status          = CL_EPARSE;
+    cl_error_t metadata_status = CL_SUCCESS;
+    image_fuzzy_hash_t hash    = {0};
+    json_object *header        = NULL;
 
     FFIError *fuzzy_hash_calc_error = NULL;
-
-    /* The fuzzy-image FFI consumes one contiguous image. Keep this optional
-     * matcher inside libclamav's bounded single-allocation policy. Skipping a
-     * configured detector must remain observable rather than yielding clean. */
-    if (image_size > CLI_MAX_ALLOCATION) {
-        cli_mark_scan_incomplete(ctx, "image fuzzy hash requires an oversized contiguous buffer");
-        goto done;
-    }
-
-    offset = fmap_need_off(ctx->fmap, 0, image_size);
-    if (NULL == offset) {
-        cli_mark_scan_incomplete(ctx, "image fuzzy hash could not map the complete image");
-        goto done;
-    }
-    image_locked = true;
 
     if (SCAN_COLLECT_METADATA && (NULL != ctx->this_layer_metadata_json)) {
         if (NULL == (header = cli_jsonobj(ctx->this_layer_metadata_json, "ImageFuzzyHash"))) {
@@ -5628,14 +9948,19 @@ static cl_error_t calculate_fuzzy_image_hash(cli_ctx *ctx, cli_file_t type)
         }
     }
 
-    if (!fuzzy_hash_calculate_image(offset, image_size, hash.hash, 8, &fuzzy_hash_calc_error)) {
+    status = fuzzy_hash_calculate_image_fmap(ctx->fmap, ctx, hash.hash, 8, &fuzzy_hash_calc_error);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("Failed to calculate image fuzzy hash for %s: %s\n",
                    cli_ftname(type),
                    ffierror_fmt(fuzzy_hash_calc_error));
         cli_mark_scan_incomplete(ctx, "image fuzzy hash calculation did not complete");
 
         if (SCAN_COLLECT_METADATA && (NULL != header)) {
-            (void)cli_jsonstr(header, "Error", ffierror_fmt(fuzzy_hash_calc_error));
+            cl_error_t json_status = cli_jsonstr(header, "Error", ffierror_fmt(fuzzy_hash_calc_error));
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "image fuzzy hash metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
         }
 
         goto done;
@@ -5646,22 +9971,27 @@ static cl_error_t calculate_fuzzy_image_hash(cli_ctx *ctx, cli_file_t type)
         snprintf(hashstr, 17, "%02x%02x%02x%02x%02x%02x%02x%02x",
                  hash.hash[0], hash.hash[1], hash.hash[2], hash.hash[3],
                  hash.hash[4], hash.hash[5], hash.hash[6], hash.hash[7]);
-        (void)cli_jsonstr(header, "Hash", hashstr);
+        {
+            cl_error_t json_status = cli_jsonstr(header, "Hash", hashstr);
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "image fuzzy hash metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
+        }
     }
 
-    ctx->recursion_stack[ctx->recursion_level].image_fuzzy_hash            = hash;
-    ctx->recursion_stack[ctx->recursion_level].calculated_image_fuzzy_hash = true;
+    if (metadata_status == CL_SUCCESS) {
+        ctx->recursion_stack[ctx->recursion_level].image_fuzzy_hash            = hash;
+        ctx->recursion_stack[ctx->recursion_level].calculated_image_fuzzy_hash = true;
 
-    status = CL_SUCCESS;
+        status = CL_SUCCESS;
+    }
 
 done:
-    if (image_locked) {
-        fmap_unneed_off(ctx->fmap, 0, image_size);
-    }
     if (NULL != fuzzy_hash_calc_error) {
         ffierror_free(fuzzy_hash_calc_error);
     }
-    return status;
+    return cli_merge_scan_status(status, metadata_status);
 }
 
 /**
@@ -5750,7 +10080,7 @@ static bool cli_parser_result_allows_raw_fallback(cl_error_t result)
     }
 }
 
-static bool cli_scan_status_is_critical(cl_error_t status)
+bool cli_scan_status_is_critical(cl_error_t status)
 {
     switch (status) {
         case CL_VIRUS:
@@ -5799,6 +10129,27 @@ bool cli_scan_result_should_halt(cli_ctx *ctx, cl_error_t result_in, cl_error_t 
     if (NULL == ctx || NULL == result_out) {
         cli_dbgmsg("Invalid arguments for file scan result check.\n");
         halt_scan = true;
+        goto done;
+    }
+
+    if (cli_scan_residency_guard(ctx) != CL_SUCCESS) {
+        *result_out = result_in == CL_VIRUS ? CL_VIRUS : CL_ERESOURCE;
+        if (ctx->recursion_stack && ctx->recursion_level < ctx->recursion_stack_size &&
+            ctx->recursion_stack[ctx->recursion_level].verdict == CL_VERDICT_STRONG_INDICATOR)
+            *result_out = CL_VIRUS;
+        return true;
+    }
+
+    /* A strong detection remains the public result when only its required
+     * metadata/report bookkeeping ran out of memory. The scan is still
+     * incomplete and non-cacheable; CL_EMEM remains visible in the report's
+     * incomplete reason. PUA-only outcomes retain the critical resource
+     * status because they are not equivalent to a confirmed detection. */
+    if (result_in == CL_EMEM && ctx->recursion_stack != NULL &&
+        ctx->recursion_level < ctx->recursion_stack_size &&
+        ctx->recursion_stack[ctx->recursion_level].verdict == CL_VERDICT_STRONG_INDICATOR) {
+        halt_scan   = true;
+        *result_out = CL_VIRUS;
         goto done;
     }
 
@@ -5889,6 +10240,7 @@ bool cli_scan_result_should_halt(cli_ctx *ctx, cl_error_t result_in, cl_error_t 
             case CL_EPARSE:
             case CL_EREAD:
             case CL_EUNPACK:
+            case CL_EARG:
             case CL_EOPEN:
             case CL_ECREAT:
             case CL_EACCES:
@@ -6104,6 +10456,7 @@ static cl_error_t set_root_file_type_metadata(cli_ctx *ctx)
             jstr = json_object_get_string(jobj);
             ret  = cli_jsonstr(ctx->metadata_json, "RootFileType", jstr);
             if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "root file type metadata could not be recorded");
                 status = ret;
                 goto done;
             }
@@ -6132,6 +10485,7 @@ static cl_error_t run_root_metadata_preclass_hook(cli_ctx *ctx)
     bc_ctx = cli_bytecode_context_alloc();
     if (NULL == bc_ctx) {
         cli_errmsg("cli_magic_scan: can't allocate memory for bc_ctx\n");
+        cli_mark_scan_incomplete(ctx, "root metadata bytecode hook context could not be allocated");
         status = CL_EMEM;
         goto done;
     }
@@ -6180,6 +10534,7 @@ static cl_error_t scan_root_metadata_json_preclass(cli_ctx *ctx)
 #endif
     if (NULL == jstring) {
         cli_errmsg("cli_magic_scan: no memory for json serialization.\n");
+        cli_mark_scan_incomplete(ctx, "root metadata JSON could not be serialized");
         status = CL_EMEM;
         goto done;
     }
@@ -6194,20 +10549,179 @@ done:
     return status;
 }
 
+static bool scanners_hash_to_hex(const uint8_t *hash, size_t hash_len,
+                                 char *output, size_t output_size)
+{
+    static const char hex_digits[] = "0123456789abcdef";
+    size_t i;
+
+    if (NULL == hash || NULL == output || 0 == output_size ||
+        hash_len > (output_size - 1) / 2) {
+        return false;
+    }
+
+    for (i = 0; i < hash_len; i++) {
+        output[i * 2]     = hex_digits[(hash[i] >> 4) & 0x0f];
+        output[i * 2 + 1] = hex_digits[hash[i] & 0x0f];
+    }
+    output[hash_len * 2] = '\0';
+    return true;
+}
+
+/* A child's clean publication must not outrun required verification of its
+ * consumed ancestors. Borrowed slices resolve only to their canonical owner;
+ * the verifier deliberately refuses while any such headers remain retained.
+ * Scan recursion is serialized; no reader/pointer certificate is inferred. */
+static cl_error_t cli_verify_consumed_cache_roots_ordinary(cli_ctx *ctx)
+{
+    uint32_t level, prior;
+    fmap_t *map, *root, *previous;
+    fmap_t *current_root = NULL;
+    cl_error_t result;
+    /* Check the active map independently: external internal-API callers may
+     * not have mirrored ctx->fmap into the current stack slot. */
+    if (fmap_has_consumed_ram(ctx->fmap)) {
+        current_root = ctx->fmap->aging_owner;
+        if (!fmap_has_consumed_ram(current_root))
+            return CL_EREAD;
+        result = fmap_verify_consumed_ram_remaining(current_root);
+        if (result != CL_SUCCESS)
+            return result;
+    }
+    for (level = 0; level <= ctx->recursion_level; ++level) {
+        map = ctx->recursion_stack[level].fmap;
+        if (!fmap_has_consumed_ram(map))
+            continue;
+        root = map->aging_owner;
+        if (!fmap_has_consumed_ram(root))
+            return CL_EREAD;
+        if (root == current_root)
+            continue;
+        /* Verify each shared root once at this publication boundary. */
+        for (prior = 0; prior < level; ++prior) {
+            previous = ctx->recursion_stack[prior].fmap;
+            if (fmap_has_consumed_ram(previous) && previous->aging_owner == root)
+                break;
+        }
+        if (prior != level)
+            continue;
+        result = fmap_verify_consumed_ram_remaining(root);
+        if (result != CL_SUCCESS)
+            return result;
+    }
+    return CL_SUCCESS;
+}
+
+/* Stack supplies the exact active outer-to-inner custody chain. Never treat
+ * BUSY as success; the fmap API checks both directions of every actual edge. */
+static cl_error_t cli_verify_consumed_cache_roots(cli_ctx *ctx)
+{
+    fmap_t **owners;
+    fmap_t *map, *root;
+    size_t count = 0, level, capacity;
+    cl_error_t status;
+    if (!ctx || !ctx->recursion_stack || ctx->recursion_level >= ctx->recursion_stack_size)
+        return CL_EARG;
+    capacity = (size_t)ctx->recursion_level + 2;
+    if (capacity < ctx->recursion_level || capacity > SIZE_MAX / sizeof(*owners))
+        return CL_ERESOURCE;
+    /* Ordinary and single-owner calls retain their conservative verifier
+     * without introducing a new allocation/failure into that path. */
+    root = NULL;
+    for (level = 0; level <= ctx->recursion_level; ++level) {
+        map = ctx->recursion_stack[level].fmap;
+        if (fmap_has_consumed_ram(map) && map->aging_owner != root) {
+            root = map->aging_owner;
+            ++count;
+        }
+    }
+    if (fmap_has_consumed_ram(ctx->fmap) && ctx->fmap->aging_owner != root)
+        ++count;
+    if (count <= 1)
+        return cli_verify_consumed_cache_roots_ordinary(ctx);
+    count = 0;
+    owners = cli_max_calloc(capacity, sizeof(*owners));
+    if (!owners)
+        return CL_EMEM;
+    for (level = 0; level <= ctx->recursion_level; ++level) {
+        map = ctx->recursion_stack[level].fmap;
+        if (!fmap_has_consumed_ram(map))
+            continue;
+        root = map->aging_owner;
+        if (!fmap_has_consumed_ram(root)) {
+            free(owners);
+            return CL_EREAD;
+        }
+        if (!count || owners[count - 1] != root)
+            owners[count++] = root;
+    }
+    if (fmap_has_consumed_ram(ctx->fmap)) {
+        root = ctx->fmap->aging_owner;
+        if (!count || owners[count - 1] != root)
+            owners[count++] = root;
+    }
+    status = count > 1 ? fmap_verify_consumed_ram_active_chain(owners, count) :
+                        cli_verify_consumed_cache_roots_ordinary(ctx);
+    free(owners);
+    return status;
+}
+
+/* R20: postwork health, NOT raw byte availability or matcher completion.
+ * Original metadata can reach this only after the R17 transaction; unknown
+ * callback/configuration scope must not run post-mutation application code. */
+static bool cli_consumed_postwork_guard_failed(cli_ctx *ctx)
+{
+    struct fmap_original_transition original;
+    cl_error_t status;
+    if (fmap_original_ancestor_state(ctx->fmap) != FMAP_ORIGINAL_METADATA)
+        return fmap_owned_read_guard_failed(ctx->fmap);
+    if (!ctx->engine || !ctx->options || !ctx->report || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 || ctx->recursion_level != 0 ||
+        ctx->recursion_stack[0].fmap != ctx->fmap ||
+        ctx->recursion_stack[0].type != CL_TYPE_ZIP ||
+        ctx->recursion_stack[0].attributes != LAYER_ATTRIBUTES_NONE ||
+        ctx->options->parse != 8191U ||
+        (ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA) ||
+        ctx->engine->keeptmp || !cli_ram_consumed_profile_allows_final_readers(ctx) ||
+        !cli_deferred_root_engine_programs_absent(ctx->engine)) {
+        /* Existing dedicated worker containment only, never a generic host
+         * abort or permission to invoke newly installed arbitrary callbacks. */
+        (void)fmap_consumed_worker_quarantine(FMAP_Q_SCOPE_BREACH);
+        return true;
+    }
+    status = fmap_original_transition_snapshot(ctx->fmap,
+        &ctx->report->deferred_root_binding, &original);
+    return status != CL_SUCCESS ||
+        original.member_state != FMAP_TRANSITION_MEMBER_CLOSED_VERIFIED;
+}
+
 cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 {
     cl_error_t status = CL_SUCCESS;
-    cl_error_t ret;
+    cl_error_t ret    = CL_SUCCESS;
     cl_error_t normalized_status = CL_SUCCESS;
 
     cl_error_t cache_check_result      = CL_VIRUS;
     cl_verdict_t verdict_at_this_level = CL_VERDICT_NOTHING_FOUND;
 
     bool cache_enabled              = true;
+    bool defer_consumed_view_cache  = false;
+    bool raw_scan_completed         = false;
+    bool experimental_deferred_ram_zip = false;
+    bool r6_selected = false;
+    struct cli_deferred_zip_plan r6_plan;
+    struct cli_deferred_root *r6_stage = NULL;
+    cl_scan_report_t *r6_report = NULL;
+    struct cli_deferred_flow r6_flow;
+    cl_error_t r6_operation = CL_SUCCESS;
+    cl_error_t r6_matcher = CL_SUCCESS;
     cli_file_t dettype              = CL_TYPE_ANY;
     uint8_t typercg                 = 1;
     bitset_t *old_hook_lsig_matches = NULL;
     const char *filetype;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
 
     if (!ctx->engine) {
         cli_errmsg("CRITICAL: engine == NULL\n");
@@ -6215,9 +10729,43 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         goto early_ret;
     }
 
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "Scan input map is unavailable");
+        status = CL_EPARSE;
+        goto early_ret;
+    }
+
+    /* cli_magic_scan() is exported for library integrations, and its parser
+     * dispatch reads the current layer before any parser-specific admission.
+     * Do not let a caller with a valid engine/map but no usable recursion
+     * state turn malformed scan state into an out-of-bounds dereference. */
+    status = cli_magic_scan_validate_recursion_state(ctx, "cli_magic_scan");
+    if (status != CL_SUCCESS) {
+        goto early_ret;
+    }
+
+    /* This marker belongs to the current logical object. Do not let a
+     * completed parent's full-subject PCRE release label a nested object's
+     * later parser-dispatch sample. */
+    ctx->largefile_pcre_subject_released = false;
+    largefile_pcre_phase_dbg(ctx, "scan-start", ctx->fmap->len, false);
+
+    status = cli_magic_scan_validate_options(ctx, "cli_magic_scan");
+    if (status != CL_SUCCESS) {
+        goto early_ret;
+    }
+
     if (!(ctx->engine->dboptions & CL_DB_COMPILED)) {
         cli_errmsg("CRITICAL: engine not compiled\n");
         status = CL_EMALFDB;
+        goto early_ret;
+    }
+
+    /* R6 capability refusal precedes limits/callbacks/raw work; no option or
+     * rule is disabled to admit an otherwise unsafe engine/profile. */
+    status=cli_deferred_zip_r6_select(ctx,&r6_selected);
+    if (status!=CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx,"R6 unsupported engine/profile/reader capability");
         goto early_ret;
     }
 
@@ -6239,9 +10787,9 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         goto early_ret;
     }
 
-    if (ctx->fmap->len <= 5) {
+    if (ctx->fmap->len == 0) {
         status = CL_SUCCESS;
-        cli_dbgmsg("cli_magic_scan: File is too small (%zu bytes), ignoring.\n", ctx->fmap->len);
+        cli_dbgmsg("cli_magic_scan: Empty file has no bytes to match.\n");
         goto early_ret;
     }
 
@@ -6261,6 +10809,28 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         cache_enabled = false;
     }
 
+    /* A borrowed Stored view cannot publish a clean cache entry while its
+     * alias is live: the root verification barrier deliberately requires no
+     * outstanding aliases. Do not weaken that barrier or interpret BUSY as
+     * success. Scan the child normally without cache lookup/publication; its
+     * caller checks CRC and closes the alias, then the root verifies remaining
+     * witnesses after all descendants unwind and again at checked close. */
+    if (cli_ram_stored_view_required(ctx) && fmap_has_consumed_ram(ctx->fmap) &&
+        ctx->fmap != ctx->fmap->aging_owner) {
+        struct fmap_consumed_view_observation view;
+        if (!fmap_observe_consumed_view(ctx->fmap, 0, ctx->fmap->len, &view)) {
+            cli_mark_scan_incomplete(ctx, "Stored view cache deferral lacks a stable pinned range");
+            status = CL_EREAD;
+            goto early_ret;
+        }
+        cache_enabled = false;
+        defer_consumed_view_cache = true;
+        ctx->fmap->dont_cache_flag = true;
+        cli_dbgmsg("RAM_STORED_MEMBER event=cache_deferred root_offset=" STDu64
+                   " bytes=" STDu64 " references=" STDu64 "\n",
+                   view.root_offset, view.length, view.references);
+    }
+
     /*
      * Perform file typing from the start of the file.
      */
@@ -6276,18 +10846,20 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         cli_dbgmsg("cli_magic_scan: returning %d %s (no post, no cache)\n", status, __AT__);
         goto early_ret;
     }
+
+    /* Known-size budget admission is intentionally earlier than parser
+     * configuration validation, while file typing is allowed to report a
+     * real input-read failure first. Admissible, successfully classified
+     * inputs still require a complete dynamic configuration before dispatch. */
+    status = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan");
+    if (status != CL_SUCCESS) {
+        goto early_ret;
+    }
+
     filetype = cli_ftname(type);
 
-    /* Python bytecode is recognized by the magic table, but this fork has no
-     * bounded parser for its version-dependent code-object format. Keep raw
-     * matching available, while making a non-detecting result explicitly
-     * incomplete instead of presenting raw-only coverage as a clean deep scan. */
-    if (type == CL_TYPE_PYTHON_COMPILED) {
-        cli_mark_scan_incomplete(ctx, "Python compiled bytecode parser is unsupported");
-        status = CL_EPARSE;
-    }
-    if (type == CL_TYPE_AI_MODEL) {
-        cli_mark_scan_incomplete(ctx, "AI model parser is unsupported");
+    if (type == CL_TYPE_IGNORED) {
+        cli_mark_scan_incomplete(ctx, "recognized ignored file type parser is unsupported");
         status = CL_EPARSE;
     }
     if ((type == CL_TYPE_RAR || type == CL_TYPE_RARSFX) && !have_rar) {
@@ -6304,6 +10876,18 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         goto done;
     }
 
+    if (r6_selected) {
+        if (type!=CL_TYPE_ZIP) {
+            cli_mark_scan_incomplete(ctx,"R6 supports only a canonical single Stored ZIP64 root");
+            status=CL_ERESOURCE;goto done;
+        }
+        status=cli_deferred_zip_r6_plan(ctx,&r6_plan);
+        if (status!=CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx,"R6 single Stored ZIP64 metadata admission refused");
+            goto done;
+        }
+    }
+
     /*
      * Run the pre_hash callback.
      */
@@ -6317,7 +10901,7 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
      * Run the deprecated pre_cache callback.
      */
     ret = dispatch_prescan_callback(ctx->engine->cb_pre_cache, ctx, filetype, true /* pre_cache */);
-    if (CL_VERIFIED == ret || CL_VIRUS == ret) {
+    if (CL_SUCCESS != ret) {
         status = ret;
         goto done;
     }
@@ -6361,11 +10945,10 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
         for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
             if (need_hash[hash_type]) {
-                size_t i;
                 size_t hash_len = cli_hash_len(hash_type);
 
                 /* If we need a hash, we will calculate it now */
-                ret = fmap_get_hash(ctx->fmap, &hash, hash_type);
+                ret = fmap_get_hash_ctx(ctx->fmap, &hash, hash_type, ctx);
                 if (CL_SUCCESS != ret || hash == NULL) {
                     cli_dbgmsg("cli_magic_scan: Failed to get a hash for the current fmap.\n");
                     cli_mark_scan_incomplete(ctx, "file metadata hash could not be calculated completely");
@@ -6374,14 +10957,17 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
                 }
 
                 /* Convert hash to string */
-                for (i = 0; i < hash_len; i++) {
-                    sprintf(hash_string + i * 2, "%02x", hash[i]);
+                if (!scanners_hash_to_hex(hash, hash_len, hash_string, sizeof(hash_string))) {
+                    cli_errmsg("cli_magic_scan: invalid hash length for metadata JSON\n");
+                    cli_mark_scan_incomplete(ctx, "file metadata hash could not be encoded");
+                    status = CL_EREAD;
+                    goto done;
                 }
-                hash_string[hash_len * 2] = 0;
 
                 ret = cli_jsonstr(ctx->this_layer_metadata_json, cli_hash_name(hash_type), hash_string);
                 if (ret != CL_SUCCESS) {
                     cli_dbgmsg("cli_magic_scan: Failed to store the %s hash in the metadata JSON.\n", cli_hash_name(hash_type));
+                    cli_mark_scan_incomplete(ctx, "file metadata hash could not be recorded");
                     status = ret;
                     goto done;
                 }
@@ -6392,6 +10978,8 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
     /*
      * Check if we've already scanned this file before.
      */
+    if (fmap_owned_read_guard_failed(ctx->fmap))
+        cli_mark_scan_incomplete(ctx, "owned fmap read guard rejected a required read");
     if (cache_enabled) {
         perf_start(ctx, PERFT_CACHE);
         cache_check_result = clean_cache_check(ctx);
@@ -6428,7 +11016,7 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
      * Run the deprecated pre_scan callback.
      */
     ret = dispatch_prescan_callback(ctx->engine->cb_pre_scan, ctx, filetype, false /* pre_cache */);
-    if (CL_VERIFIED == ret || CL_VIRUS == ret) {
+    if (CL_SUCCESS != ret) {
         status = ret;
         goto done;
     }
@@ -6436,7 +11024,11 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
     // If none of the scan options are enabled, then we can skip parsing and just do a raw pattern match.
     // For this check, we don't care if the CL_SCAN_GENERAL_ALLMATCHES option is enabled, hence the `~`.
     if (!((ctx->options->general & ~CL_SCAN_GENERAL_ALLMATCHES) || (ctx->options->parse) || (ctx->options->heuristic) || (ctx->options->mail) || (ctx->options->dev))) {
-        status = cli_scan_fmap(ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL);
+        /* A recognized type may already have recorded a required parser
+         * failure above. Raw-only mode still supplies malware matching, but
+         * a clean raw pass must not erase that incomplete status. */
+        ret = cli_scan_fmap(ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL);
+        status = cli_merge_scan_status(status, ret);
         // It doesn't matter what was returned, always go to the end after this. Raw mode! No parsing files!
         goto done;
     }
@@ -6449,24 +11041,30 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         goto done;
     }
 
-    if (type != CL_TYPE_IGNORED && ctx->engine->sdb) {
+    if (ctx->engine->sdb) {
         /*
          * If self protection mechanism enabled, do the scanraw() scan first
          * before extracting with a file type parser.
          */
         cli_dbgmsg("cli_magic_scan: Performing raw scan to pattern match\n");
 
+        cli_ram_archive_trace("sdb-raw-begin", ctx->fmap, 0, ctx->fmap->len);
         ret = scanraw(ctx, type, 0, &dettype);
+        cli_ram_archive_trace("sdb-raw-return", ctx->fmap, 0, ctx->fmap->len);
 
         // Evaluate the result from the scan to see if it end the scan of this layer early,
         // and to decid if we should propagate an error or not.
         if (cli_scan_result_should_halt(ctx, ret, &status)) {
             goto done;
         }
+        raw_scan_completed = true;
     }
 
     /*
-     * Run the file type parsers that we normally use before the raw scan.
+     * Run the file type parsers that we normally use before the outer raw
+     * scan. The R13 deep-parse boundary is intentionally emitted later,
+     * immediately before the post-raw parser dispatch, so it cannot be
+     * mistaken for a parser phase that precedes full-subject PCRE.
      */
     perf_nested_start(ctx, PERFT_CONTAINER, PERFT_SCAN);
     switch (type) {
@@ -6567,7 +11165,37 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
         case CL_TYPE_ZIP:
             if (SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_ZIP)) {
-                if (ctx->recursion_stack[ctx->recursion_level].attributes & LAYER_ATTRIBUTES_EMBEDDED) {
+                uint32_t zip_attributes = ctx->recursion_stack[ctx->recursion_level].attributes;
+                const char *parent_first = getenv("CLAMAV_EXPERIMENTAL_RAM_ZIP_PARENT_FIRST");
+                const char *ram_zip = getenv("CLAMAV_RAM_RESIDENT_ZIP");
+
+                /* Design experiment only: establish whether outer matching
+                 * can precede materialization without losing detections.
+                 * This does not establish final use, permit page retirement,
+                 * or certify callback ordering. Keep SDB, nested, embedded
+                 * and OOXML dispatch on their existing paths. */
+                if (r6_selected) {
+                    r6_report=ctx->report;
+                    cli_ram_archive_trace("r6-root-collection-begin",ctx->fmap,0,ctx->fmap->len);
+                    r6_operation=cli_deferred_root_collect(ctx,1024*1024,1024,&r6_matcher,&r6_stage);
+                    cli_ram_archive_trace("r6-root-collection-return",ctx->fmap,0,ctx->fmap->len);
+                    if (r6_operation!=CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx,"R6 root collection failed before child dispatch");
+                        status=r6_operation;goto done;
+                    }
+                    /* Actual matcher TLS has ended BEFORE any child parser or
+                     * callback. This wrapper only carries copied ZIP metadata. */
+                    cli_ram_archive_trace("r6-parser-begin",ctx->fmap,0,ctx->fmap->len);
+                    ret=cli_deferred_zip_r6_parse(ctx,&r6_plan);
+                    cli_ram_archive_trace("r6-parser-return",ctx->fmap,0,ctx->fmap->len);
+                } else if (ctx->recursion_level == 0 && !ctx->engine->sdb &&
+                    !(zip_attributes & LAYER_ATTRIBUTES_EMBEDDED) &&
+                    parent_first && strcmp(parent_first, "1") == 0 &&
+                    ram_zip && strcmp(ram_zip, "1") == 0) {
+                    experimental_deferred_ram_zip = true;
+                    cli_ram_archive_trace("experimental-zip-deferred", ctx->fmap, 0, ctx->fmap->len);
+                } else if ((zip_attributes & LAYER_ATTRIBUTES_EMBEDDED) &&
+                    !(zip_attributes & LAYER_ATTRIBUTES_ZIP_CENTRAL)) {
                     /* If this is an embedded ZIP found by scanraw() with file type detection,
                      * then we only extract a single zip entry. */
                     ret = cli_unzip_single(ctx, 0);
@@ -6639,7 +11267,7 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
         case CL_TYPE_SCRIPT:
             if ((DCONF_DOC & DOC_CONF_SCRIPT) && dettype != CL_TYPE_HTML)
-                ret = cli_scanscript(ctx);
+                ret = cli_scanscript(ctx, CL_TYPE_TEXT_ASCII, false);
             break;
 
         case CL_TYPE_SWF:
@@ -6735,11 +11363,20 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         case CL_TYPE_GRAPHICS: {
             if (SCAN_PARSE_IMAGE) {
                 /*
-                 * This case is for unhandled graphics types such as BMP, JPEG 2000, etc.
+                 * This case remains the fallback for graphics types such as
+                 * JPEG 2000 that do not yet have a structural parser.
                  *
                  * Note: JPEG 2000 is a very different format from JPEG, JPEG/JFIF, JPEG/Exif, JPEG/SPIFF (1994, 1997)
                  * JPEG 2000 is not handled by cli_parsejpeg.
                  */
+
+                ret = cli_scanbmp(ctx);
+                if (ret != CL_EFORMAT)
+                    break;
+
+                ret = cli_scanjp2(ctx);
+                if (ret != CL_EFORMAT)
+                    break;
 
                 if (SCAN_PARSE_IMAGE_FUZZY_HASH && (DCONF_OTHER & OTHER_CONF_IMAGE_FUZZY_HASH)) {
                     ret = calculate_fuzzy_image_hash(ctx, type);
@@ -6748,13 +11385,13 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
                 }
 
                 /* CL_TYPE_GRAPHICS is the catch-all for recognized image
-                 * formats without a structural parser (for example BMP and
-                 * JPEG 2000). Raw matching and optional fuzzy matching do not
+                 * formats without a structural parser (for example JPEG
+                 * 2000). Raw matching and optional fuzzy matching do not
                  * constitute complete inspection of the image layer. Keep a
                  * detection/terminal matcher result, but make a non-detecting
-                 * scan explicitly incomplete instead of returning clean. */
+                * scan explicitly incomplete instead of returning clean. */
                 cli_mark_scan_incomplete(ctx, "generic graphics parser is unsupported");
-                if (ret == CL_SUCCESS)
+                if (ret == CL_SUCCESS || ret == CL_EFORMAT)
                     ret = CL_EPARSE;
             }
             break;
@@ -6942,11 +11579,12 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
      * Embedded file type recognition may re-assign the current file as a new type, or
      * it may detect embedded files. E.g. ZIP entries in a PE file (i.e. self-extracting ZIP).
      */
-    /* The outer raw matcher is mandatory for every non-ignored layer. The
-     * legacy HTMLSKIPRAW configuration could otherwise suppress this pass
-     * after an enabled HTML parser had skipped or partially normalized the
-     * input, violating the fail-closed large-file scan contract. */
-    if ((type != CL_TYPE_IGNORED) && (!ctx->engine->sdb || typercg)) {
+    /* The outer raw matcher is mandatory for every recognized layer,
+     * including explicitly unsupported ignored types. The legacy HTMLSKIPRAW
+     * configuration could otherwise suppress this pass after an enabled
+     * parser had skipped or partially normalized the input, violating the
+     * fail-closed large-file scan contract. */
+    if (!ctx->engine->sdb || typercg) {
         uint8_t raw_typercg = typercg;
 
         /* SDB-enabled engines already performed the outer raw virus scan
@@ -6957,7 +11595,17 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
         cli_dbgmsg("cli_magic_scan: Performing raw scan to pattern match and/or detect embedded files\n");
 
-        ret = scanraw(ctx, type, raw_typercg, &dettype);
+        cli_ram_archive_trace(r6_stage ? "r6-root-publication-begin" : "parent-raw-begin", ctx->fmap, 0, ctx->fmap->len);
+        if (r6_stage) {
+            r6_operation=cli_deferred_root_commit(r6_stage,ctx,&r6_flow);
+            if (r6_operation!=CL_SUCCESS) { status=r6_operation;goto done; }
+            ret=r6_flow.matcher_status;
+            r6_operation=cli_deferred_root_close(&r6_stage);
+            if (r6_operation!=CL_SUCCESS) { status=r6_operation;goto done; }
+        } else {
+            ret = scanraw(ctx, type, raw_typercg, &dettype);
+        }
+        cli_ram_archive_trace(r6_selected ? "r6-root-publication-return" : "parent-raw-return", ctx->fmap, 0, ctx->fmap->len);
 
         // Evaluate the result from the scan to see if it end the scan of this layer early,
         // and to decid if we should propagate an error or not.
@@ -6967,11 +11615,36 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
             goto done;
         }
         status = cli_merge_scan_status(status, normalized_status);
+        raw_scan_completed = true;
+    }
+
+    if (experimental_deferred_ram_zip) {
+        if (!raw_scan_completed) {
+            cli_mark_scan_incomplete(ctx, "experimental RAM ZIP dispatch requires completed parent matching");
+            status = cli_merge_scan_status(status, CL_EREAD);
+            goto done;
+        }
+        cli_ram_archive_trace("experimental-zip-after-parent-begin", ctx->fmap, 0, ctx->fmap->len);
+        perf_nested_start(ctx, PERFT_CONTAINER, PERFT_SCAN);
+        ret = cli_unzip(ctx);
+        perf_nested_stop(ctx, PERFT_CONTAINER, PERFT_SCAN);
+        cli_ram_archive_trace("experimental-zip-after-parent-return", ctx->fmap, 0, ctx->fmap->len);
+        status = cli_merge_scan_status(status, ret);
+        normalized_status = CL_SUCCESS;
+        if (cli_scan_result_should_halt(ctx, ret, &normalized_status)) {
+            status = cli_merge_scan_status(status, normalized_status);
+            goto done;
+        }
+        status = cli_merge_scan_status(status, normalized_status);
     }
 
     /*
-     * Now run the rest of the file type parsers.
+     * Now run the rest of the file type parsers. This is the application
+     * boundary used by the R13 proof: the full-subject PCRE path has already
+     * released its subject before this dispatch begins.
      */
+    largefile_pcre_phase_dbg(ctx, "deep-parse", 0,
+                             ctx->largefile_pcre_subject_released);
     switch (type) {
         /* bytecode hooks triggered by a lsig must be a hook
          * called from one of the functions here */
@@ -6982,7 +11655,9 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
             perf_nested_start(ctx, PERFT_SCRIPT, PERFT_SCAN);
             if ((dettype != CL_TYPE_HTML) &&
                 SCAN_PARSE_HTML && (DCONF_DOC & DOC_CONF_SCRIPT) && (ret != CL_VIRUS)) {
-                ret = cli_merge_scan_status(ret, cli_scanscript(ctx));
+                ret = cli_merge_scan_status(ret, cli_scanscript(ctx, type,
+                    cli_ram_ascii_final_reader_certificate(ctx, type, dettype,
+                                                           raw_scan_completed, status, ret)));
             }
             if (((dettype == CL_TYPE_MAIL) || (cli_recursion_stack_get_type(ctx, -1) == CL_TYPE_MAIL)) &&
                 SCAN_PARSE_MAIL && (DCONF_MAIL & MAIL_CONF_MBOX) && (ret != CL_VIRUS)) {
@@ -7021,9 +11696,21 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
             break;
 
         case CL_TYPE_AI_MODEL:
+            ret = cli_scan_ai_model(ctx);
+            break;
+
         case CL_TYPE_PYTHON_COMPILED:
+            ret = cli_merge_scan_status(cli_scan_python_compiled(ctx),
+                                         cli_scan_fmap(ctx, CL_TYPE_OTHER, false, NULL, AC_SCAN_VIR, NULL));
+            break;
+
         case CL_TYPE_BINARY_DATA:
-            ret = cli_scan_fmap(ctx, CL_TYPE_OTHER, false, NULL, AC_SCAN_VIR, NULL);
+            /* The outer raw pass already covered this unnormalized layer.
+             * Repeating the generic fmap scan would run full-subject PCRE a
+             * second time after the phase boundary and contaminate the deep-
+             * parse resource interval with another PCRE allocation. */
+            if (!raw_scan_completed)
+                ret = cli_scan_fmap(ctx, CL_TYPE_OTHER, false, NULL, AC_SCAN_VIR, NULL);
             break;
 
         case CL_TYPE_PDF: /* FIXMELIMITS: pdf should be an archive! */
@@ -7048,7 +11735,36 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
 done:
 
+    if (r6_stage) {
+        /* Parser terminal branch precedes baseline root raw. Distinguish a
+         * genuine first-hit alert from failure/cancellation; never replay root
+         * callbacks for the former, never drop validated findings for the latter. */
+        update_layer_verdict_from_evidence(ctx);
+        if (!ctx->scan_incomplete && !ctx->scan_timed_out && ctx->abort_scan &&
+            !(ctx->options->general & CL_SCAN_GENERAL_ALLMATCHES) &&
+            evidence_num_indicators_type(ctx->this_layer_evidence,IndicatorType_Strong)>0) {
+            r6_operation=cli_deferred_root_parser_halt(&r6_stage,ctx,r6_report);
+        } else {
+            r6_operation=status;
+            if (r6_operation==CL_SUCCESS || r6_operation==CL_VIRUS || r6_operation==CL_VERIFIED)
+                r6_operation=ctx->scan_timed_out ? CL_ETIMEOUT : CL_ERESOURCE;
+            cli_mark_scan_incomplete(ctx,"R6 parser/work failure requires staged finding disposition");
+            r6_operation=cli_deferred_root_consume_failure(&r6_stage,ctx,r6_operation,r6_report);
+        }
+        if (r6_operation!=CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx,"R6 staged root disposition could not be completed");
+            status=cli_merge_scan_status(status,r6_operation);
+        }
+        if (r6_stage) {
+            r6_operation=cli_deferred_root_retain_report_failure(&r6_stage,ctx,
+                r6_operation==CL_SUCCESS ? CL_ERESOURCE : r6_operation,r6_report);
+            status=cli_merge_scan_status(status,r6_operation);
+        }
+    }
+
     // Filter the result from the parsers so we don't propagate non-fatal errors.
+    if (cli_consumed_postwork_guard_failed(ctx))
+        cli_mark_scan_incomplete(ctx, "owned fmap read guard rejected a required read");
     // And to convert CL_VERIFIED -> CL_SUCCESS
     (void)cli_scan_result_should_halt(ctx, status, &status);
 
@@ -7096,6 +11812,7 @@ done:
      * Run the post_scan callback after we've finalized the verdict for this layer, so the callback can make informed
      * decisions based on the verdict and evidence.
      */
+    cli_ram_archive_trace("post-callbacks-begin", ctx->fmap, 0, ctx->fmap->len);
     ret = cli_dispatch_scan_callback(ctx, CL_SCAN_CALLBACK_POST_SCAN);
     if (CL_VERIFIED == ret) {
         // Filter out CL_VERIFIED, because we don't want to propagate it up.
@@ -7155,10 +11872,14 @@ done:
                 // No action requested by callback. Keep scanning.
                 break;
             default:
-                // status = CL_SUCCESS; // Do override the status here, just log a warning.
-                cli_warnmsg("cli_magic_scan: ignoring bad return code from post_scan callback\n");
+                cli_mark_scan_incomplete(ctx, "post-scan callback returned an unexpected status");
+                status = callback_ret;
+                cli_warnmsg("cli_magic_scan: preserving post-scan callback return code %d\n", callback_ret);
         }
     }
+
+    if (cli_consumed_postwork_guard_failed(ctx))
+        cli_mark_scan_incomplete(ctx, "owned fmap read guard rejected a required read");
 
     /*
      * Post-scan callbacks may add evidence or trust the layer. Reconcile the
@@ -7176,6 +11897,7 @@ done:
      * incomplete check.  Re-apply the invariant to the final return value. */
     (void)cli_scan_result_should_halt(ctx, status, &status);
 
+    cli_ram_archive_trace("post-callbacks-return", ctx->fmap, 0, ctx->fmap->len);
     cli_dbgmsg("cli_magic_scan: returning %d %s\n", status, __AT__);
 
     /*
@@ -7185,19 +11907,37 @@ done:
      * so this may not actually cache if we exceeded limits earlier.
      * It will also check if caching is disabled.
      */
-    if ((CL_SUCCESS == status) && !ctx->scan_incomplete && !ctx->scan_timed_out &&
+    if (!defer_consumed_view_cache && (CL_SUCCESS == status) &&
+        !ctx->scan_incomplete && !ctx->scan_timed_out &&
         ((CL_VERDICT_TRUSTED == ctx->recursion_stack[ctx->recursion_level].verdict) ||
          (CL_VERDICT_NOTHING_FOUND == ctx->recursion_stack[ctx->recursion_level].verdict))) {
         // Also verify we have no weak indicators before adding to the clean cache.
         // Weak indicators may be used in the future to match a strong indicator.
         if (evidence_num_indicators_type(ctx->this_layer_evidence, IndicatorType_Weak) == 0) {
-            perf_start(ctx, PERFT_CACHE);
-            clean_cache_add(ctx);
-            perf_stop(ctx, PERFT_CACHE);
+            ret = cli_verify_consumed_cache_roots(ctx);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx,
+                    "consumed RAM remaining verification or quiescence failed before clean cache publication");
+                /* Quiescence failure is a required resource failure, not a
+                 * malformed child. Preserve evidence/verdict and prior status. */
+                if (ret == CL_EBUSY)
+                    ret = CL_ERESOURCE;
+                status = cli_merge_scan_status(status, ret);
+                (void)cli_scan_result_should_halt(ctx, status, &status);
+            } else {
+                perf_start(ctx, PERFT_CACHE);
+                clean_cache_add(ctx);
+                perf_stop(ctx, PERFT_CACHE);
+            }
         }
     }
 
 early_ret:
+
+    if (cli_consumed_postwork_guard_failed(ctx)) {
+        cli_mark_scan_incomplete(ctx, "owned fmap read guard rejected a required read");
+        (void)cli_scan_result_should_halt(ctx, status, &status);
+    }
 
     if (ctx->hook_lsig_matches != old_hook_lsig_matches) {
         /* Release this layer's bitset and restore the caller's ownership. */
@@ -7229,19 +11969,161 @@ static cl_error_t cli_preflight_child_size(cli_ctx *ctx, uint64_t size, uint32_t
     return status;
 }
 
+static cl_error_t cli_reconcile_clean_scan_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+/* Diagnostic-only history, never ZIP admission, reader or cleanup authority.
+ * Called only after the existing owned-FD eligibility check. The ticket is
+ * prepared from the actual live parent twice, never manufactured from size,
+ * object number, filename or a caller's guessed digest. */
+static bool cli_zip_owned_history_prepare(fmap_t *owner_parent,
+                                          struct fmap_history_derivation *ticket,
+                                          bool *requested)
+{
+    bool prepared;
+    *requested = owner_parent != NULL && fmap_consumed_history_requested(owner_parent);
+    if (!*requested)
+        return false;
+    prepared = fmap_consumed_history_prepare(owner_parent, owner_parent, ticket);
+    if (!prepared)
+        fmap_consumed_history_invalidate();
+    return prepared;
+}
+
+static void cli_zip_owned_history_bind(fmap_t *child,
+                                       const unsigned char sha256[32],
+                                       const struct fmap_history_derivation *ticket,
+                                       bool requested, bool prepared)
+{
+    if (!requested)
+        return;
+    if (!prepared || !fmap_consumed_history_bind(child, FMAP_HISTORY_ZIP_MEMBER,
+                                                ticket, sha256))
+        fmap_consumed_history_invalidate();
+}
+
+static cl_error_t cli_child_known_size_preflight(cli_ctx *ctx, uint64_t bytes,
+    uint32_t attributes, int desc)
+{
+    cl_error_t status;
+    /* fmap_new() accepts a native size_t length. Do not narrow a valid
+     * large-file stat result before applying policy or constructing a map. */
+    if (bytes > (uint64_t)SIZE_MAX) {
+        if (desc >= 0)
+            cli_errmsg("cli_magic_scan_desc_type: Descriptor %d exceeds the native fmap size range\n", desc);
+        else
+            cli_errmsg("prepared Stored member exceeds the native fmap size range\n");
+        cli_mark_scan_incomplete(ctx, "child descriptor exceeds the native fmap size range");
+        status = CL_ERESOURCE;
+        return status;
+    }
+
+    /* Apply known-size child limits before fmap_new() allocates its page
+     * bitmap or reserves address space. The push below repeats the check as
+     * an invariant, but it is deliberately too late to be the first gate. */
+    status = cli_preflight_child_size(ctx, bytes, attributes, "cli_magic_scan_desc_type");
+    if (status != CL_SUCCESS)
+        return status;
+
+    /* Preserve descriptor inspection and known-size admission failures before
+     * requiring parser configuration. A valid child then needs dconf before
+     * the child fmap is handed to parser dispatch. */
+    status = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan_desc_type");
+    if (status != CL_SUCCESS)
+        return status;
+
+    return CL_SUCCESS;
+}
+
+/* Actual common nested scan for BOTH descriptors and already-owned members.
+ * The same push/limits/dispatch/integrity/pop path, no direct matcher shortcut. */
+static cl_error_t cli_scan_child_map_body(cli_ctx *ctx, fmap_t *new_map,
+    cli_file_t type, uint32_t attributes, fmap_t *owner_parent,
+    int desc, uint64_t child_size)
+{
+    cl_error_t status;
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "child descriptor nested-scan handoff reached the configured time limit");
+        return status;
+    }
+
+    status = cli_recursion_stack_push(ctx, new_map, type, true, attributes); /* Perform scan with child fmap */
+    if (CL_SUCCESS != status) {
+        cli_dbgmsg("Failed to scan fmap.\n");
+        return status;
+    }
+
+    if (!owner_parent)
+        cli_zip_materialized_identity_child(ctx, desc);
+    r24_source_history_context(ctx); /* actual successful member push, no guess */
+
+    status = cli_magic_scan(ctx, type);
+    if (owner_parent) {
+        cl_error_t integrity = cli_verify_consumed_cache_roots(ctx);
+        if (integrity != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "owned ZIP member active-chain verification failed after scan");
+            status = cli_merge_cleanup_status(status, integrity);
+        }
+        cli_dbgmsg("RAM_ZIP_OWNED_EVENT event=post-scan bytes=" STDu64 " parent=%p member=%p integrity=%d\n",
+                   child_size, (void *)owner_parent, (void *)new_map, integrity);
+    }
+
+    (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
+    return status;
+}
+
+static cl_error_t cli_close_child_map(cli_ctx *ctx, fmap_t **map,
+    fmap_t *owner_parent, bool *cleanup_pending, cl_error_t status)
+{
+    if (!map || !*map) return status;
+    if (owner_parent) {
+        cl_error_t cleanup = fmap_consumed_ram_close_tracked_child(owner_parent, map);
+        if (cleanup != CL_SUCCESS || *map != NULL) {
+            cli_mark_scan_incomplete(ctx, "owned ZIP member checked cleanup failed or remains pending");
+            ctx->abort_scan = true;
+            status = cli_merge_cleanup_status(status, cleanup != CL_SUCCESS ? cleanup : CL_ERESOURCE);
+        }
+        if (cleanup_pending) *cleanup_pending = *map != NULL;
+    } else {
+        fmap_free(*map); *map = NULL;
+    }
+    return status;
+}
+
 static cl_error_t cli_magic_scan_desc_type_internal(int desc, const char *filepath, cli_ctx *ctx, cli_file_t type,
                                                     const char *name, uint32_t attributes,
-                                                    bool temporary_already_reserved)
+                                                    bool temporary_already_reserved,
+                                                    int *owned_fd, const unsigned char *owned_sha256,
+                                                    bool *still_named, bool *cleanup_pending)
 {
     STATBUF sb;
     cl_error_t status       = CL_SUCCESS;
     fmap_t *new_map         = NULL;
     bool temporary_reserved = false;
     uint64_t child_size     = 0;
+    fmap_t *owner_parent = owned_fd && ctx ? ctx->fmap : NULL;
+    struct fmap_history_derivation zip_history_ticket;
+    bool zip_history_requested = false, zip_history_prepared = false;
 
-    if (!ctx) {
-        return CL_EARG;
+    if (!ctx || !ctx->engine) {
+        if (ctx && !ctx->engine)
+            cli_mark_scan_incomplete(ctx, "child descriptor scan engine is unavailable");
+        return CL_ENULLARG;
     }
+
+    status = cli_magic_scan_validate_recursion_state(ctx, "cli_magic_scan_desc_type");
+    if (status != CL_SUCCESS)
+        goto done;
+
+    status = cli_magic_scan_validate_options(ctx, "cli_magic_scan_desc_type");
+    if (status != CL_SUCCESS)
+        goto done;
 
     cli_dbgmsg("in cli_magic_scan_desc_type (recursion_level: %u/%u)\n", ctx->recursion_level, ctx->engine->max_recursion_level);
 
@@ -7259,16 +12141,17 @@ static cl_error_t cli_magic_scan_desc_type_internal(int desc, const char *filepa
     }
     child_size = (uint64_t)sb.st_size;
 
-    /* Apply known-size child limits before fmap_new() allocates its page
-     * bitmap or reserves address space. The push below repeats the check as
-     * an invariant, but it is deliberately too late to be the first gate. */
-    status = cli_preflight_child_size(ctx, child_size, attributes, "cli_magic_scan_desc_type");
-    if (status != CL_SUCCESS)
-        goto done;
+    status = cli_child_known_size_preflight(ctx, child_size, attributes, desc);
+    if (status != CL_SUCCESS) goto done;
 
-    if (sb.st_size <= 5) {
-        cli_dbgmsg("cli_magic_scan_desc_type: Small data (%u bytes)\n", (unsigned int)sb.st_size);
-        status = CL_SUCCESS;
+    if (sb.st_size == 0) {
+        /* A descriptor is still a logical child when it has no bytes. Charge
+         * the zero-byte child to MaxFiles before returning the no-match
+         * result, while retaining the owning layer's sticky status. */
+        cli_dbgmsg("cli_magic_scan_desc_type: Empty data has no bytes to match\n");
+        status = cli_updatelimits(ctx, 0);
+        if (status == CL_SUCCESS)
+            status = cli_reconcile_clean_scan_status(ctx, CL_SUCCESS);
         goto done;
     }
 
@@ -7277,53 +12160,176 @@ static cl_error_t cli_magic_scan_desc_type_internal(int desc, const char *filepa
         if (status != CL_SUCCESS)
             goto done;
         temporary_reserved = true;
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "child descriptor temporary admission reached the configured time limit");
+            goto done;
+        }
     }
 
-    perf_start(ctx, PERFT_MAP);
-    new_map = fmap_new(desc, 0, sb.st_size, name, filepath);
-    perf_stop(ctx, PERFT_MAP);
+    if (owned_fd) {
+        if (!cli_consumed_zip_member_eligible(ctx) || *owned_fd != desc ||
+            !owned_sha256 || !still_named || !*still_named || !cleanup_pending) {
+            status = CL_EARG;
+            goto done;
+        }
+        zip_history_prepared = cli_zip_owned_history_prepare(owner_parent,
+            &zip_history_ticket, &zip_history_requested);
+        if (cli_unlink(filepath) != 0) {
+            cli_mark_scan_incomplete(ctx, "owned ZIP member locator could not be removed");
+            status = CL_EUNLINK;
+            goto done;
+        }
+        *still_named = false;
+        new_map = fmap_consumed_ram_create_child(owner_parent, owned_fd, child_size,
+                                                owned_sha256, (size_t)1024 * 1024 * 1024, &status);
+        if (!new_map && *owned_fd == -1) {
+            *cleanup_pending = true; /* Parent owns admitted raw ROI on failure. */
+            ctx->abort_scan = true;
+        }
+        if (new_map) {
+            cli_zip_owned_history_bind(new_map, owned_sha256, &zip_history_ticket,
+                                       zip_history_requested, zip_history_prepared);
+            new_map->name = name ? cli_safer_strdup(name) : NULL;
+            new_map->path = filepath ? cli_safer_strdup(filepath) : NULL;
+            if ((name && !new_map->name) || (filepath && !new_map->path)) {
+                status = CL_EMEM;
+                cli_mark_scan_incomplete(ctx, "owned ZIP member metadata could not be preserved");
+                goto done;
+            }
+            cli_dbgmsg("RAM_ZIP_OWNED_EVENT event=pre-scan bytes=" STDu64 " device=" STDu64 " inode=" STDu64 " parent=%p member=%p\n",
+                       child_size, (uint64_t)sb.st_dev, (uint64_t)sb.st_ino,
+                       (void *)owner_parent, (void *)new_map);
+        }
+    } else {
+        perf_start(ctx, PERFT_MAP);
+        new_map = fmap_new(desc, 0, sb.st_size, name, filepath);
+        perf_stop(ctx, PERFT_MAP);
+    }
     if (NULL == new_map) {
         cli_errmsg("cli_magic_scan_desc_type: CRITICAL: fmap_new() failed\n");
         cli_mark_scan_incomplete(ctx, "child descriptor map could not be created");
-        status = CL_EMEM;
+        if (!owned_fd)
+            status = CL_EMEM;
         goto done;
     }
 
-    status = cli_recursion_stack_push(ctx, new_map, type, true, attributes); /* Perform scan with child fmap */
-    if (CL_SUCCESS != status) {
-        cli_dbgmsg("Failed to scan fmap.\n");
-        goto done;
-    }
-
-    status = cli_magic_scan(ctx, type);
-
-    (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
+    status = cli_scan_child_map_body(ctx, new_map, type, attributes,
+        owner_parent, desc, child_size);
 
 done:
     if (temporary_reserved)
         cli_scan_release_temporary(ctx, child_size);
-    if (NULL != new_map) {
-        fmap_free(new_map);
-    }
+    status = cli_close_child_map(ctx, &new_map, owner_parent, cleanup_pending, status);
+    if (owned_fd && status != CL_SUCCESS && status != CL_VIRUS && status != CL_VERIFIED)
+        cli_mark_scan_incomplete(ctx, "owned ZIP member admission or scan failed");
 
+    return status;
+}
+
+/* Only checked single-Stored catalogue TLS can call this path. No input FD
+ * export, synthetic stat, copied lease or caller-supplied admission ticket. */
+cl_error_t cli_magic_scan_prepared_stored_member(cli_ctx *ctx, size_t *num_files_unzipped)
+{
+    struct cli_prepared_zip_catalogue catalogue;
+    struct fmap_original_transition transaction;
+    fmap_t *parent, *member = NULL;
+    cl_error_t status, integrity;
+    bool temporary_reserved = false, cleanup_pending = false;
+    if (!ctx || !ctx->engine || !num_files_unzipped) return CL_ENULLARG;
+    if (*num_files_unzipped == SIZE_MAX) return CL_ERESOURCE;
+    parent = ctx->fmap;
+    status = cli_magic_scan_validate_recursion_state(ctx, "prepared Stored member");
+    if (status != CL_SUCCESS) return status;
+    status = cli_magic_scan_validate_options(ctx, "prepared Stored member");
+    if (status != CL_SUCCESS) return status;
+    if (!cli_consumed_zip_member_eligible(ctx)) return CL_ERESOURCE;
+    status = cli_deferred_zip_checked_catalogue_copy(ctx, &catalogue);
+    if (status != CL_SUCCESS) return status;
+    if (!catalogue.member_bytes) return CL_EARG; /* selected single-Stored contract */
+    status = cli_child_known_size_preflight(ctx, catalogue.member_bytes, LAYER_ATTRIBUTES_NONE, -1);
+    if (status != CL_SUCCESS) return status;
+    /* Exact real push policy, including recursion, BEFORE capability moves.
+     * This is rechecked by the actual push; neither call charges a file twice. */
+    status = cli_recursion_stack_preflight(ctx, catalogue.member_bytes, LAYER_ATTRIBUTES_NONE);
+    if (status != CL_SUCCESS) return status;
+    status = cli_scan_reserve_temporary(ctx, catalogue.member_bytes);
+    if (status != CL_SUCCESS) return status;
+    temporary_reserved = true;
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS) goto done;
+    /* Real range witnesses, full original verification, sole FD/pin consume,
+     * full member residency BEFORE hashes/admission, genuine history bind.
+     * Name allocation belongs to that constructor and precedes consumption. */
+    member = cli_deferred_root_prototype_consume_stored(ctx, (size_t)1048576,
+        (size_t)1024 * 1024 * 1024, &status);
+    if (!member) goto done;
+    /* Same parser-local completed-materialization counter, before ANY child
+     * scan/push or callback, including when that subsequent work fails. The
+     * actual transform has already CRC/three-hash/readback verified full N.
+     * No count merely for a header, partial copy or failed constructor. */
+    ++*num_files_unzipped;
+    cleanup_pending = true; /* borrowed; stable parent slot already owns it */
+    integrity = fmap_original_transition_snapshot(parent,
+        &ctx->report->deferred_root_binding, &transaction);
+    if (integrity != CL_SUCCESS || transaction.member_state != FMAP_TRANSITION_MEMBER_LIVE ||
+        transaction.member_id != (uintptr_t)member ||
+        transaction.transaction.source_offset != catalogue.data_offset ||
+        transaction.transaction.member_bytes != catalogue.member_bytes ||
+        transaction.transaction.member.crc32 != catalogue.expected_crc ||
+        !member->name || strcmp(member->name, catalogue.name) != 0) {
+        status = integrity == CL_SUCCESS ? CL_EREAD : integrity;
+        cli_mark_scan_incomplete(ctx, "prepared Stored member handoff identity failed");
+        goto done;
+    }
+    /* No descriptor and no extra materialized file; normal internal scan path
+     * obtains actual child object/role context at its real stack push. */
+    status = cli_scan_child_map_body(ctx, member, CL_TYPE_ANY, LAYER_ATTRIBUTES_NONE,
+        parent, -1, catalogue.member_bytes);
+done:
+    status = cli_close_child_map(ctx, &member, parent, &cleanup_pending, status);
+    if (cleanup_pending || member) {
+        /* Do not release charge or unwind exact parent custody/context while
+         * a member owns it. No numeric FD close/retry or recovery claim. */
+        return fmap_consumed_worker_quarantine(FMAP_Q_RETAINED_CUSTODY);
+    }
+    if (temporary_reserved) cli_scan_release_temporary(ctx, catalogue.member_bytes);
+    if (status != CL_SUCCESS && status != CL_VIRUS && status != CL_VERIFIED)
+        cli_mark_scan_incomplete(ctx, "prepared Stored member admission or scan failed");
     return status;
 }
 
 cl_error_t cli_magic_scan_desc_type(int desc, const char *filepath, cli_ctx *ctx, cli_file_t type,
                                     const char *name, uint32_t attributes)
 {
-    return cli_magic_scan_desc_type_internal(desc, filepath, ctx, type, name, attributes, false);
+    return cli_magic_scan_desc_type_internal(desc, filepath, ctx, type, name, attributes, false, NULL, NULL, NULL, NULL);
 }
 
 cl_error_t cli_magic_scan_desc_type_reserved(int desc, const char *filepath, cli_ctx *ctx, cli_file_t type,
                                              const char *name, uint32_t attributes)
 {
-    return cli_magic_scan_desc_type_internal(desc, filepath, ctx, type, name, attributes, true);
+    return cli_magic_scan_desc_type_internal(desc, filepath, ctx, type, name, attributes, true, NULL, NULL, NULL, NULL);
 }
 
 cl_error_t cli_magic_scan_desc(int desc, const char *filepath, cli_ctx *ctx, const char *name, uint32_t attributes)
 {
     return cli_magic_scan_desc_type(desc, filepath, ctx, CL_TYPE_ANY, name, attributes);
+}
+
+/* unzip supplies a complete CRC/readback-verified member and a predeclared
+ * bounded-read SHA, after the ZIP cache observation. Admission failure never falls back. */
+cl_error_t cli_magic_scan_zip_owned_member_reserved(int *fd, const char *filepath,
+                                                    cli_ctx *ctx, const char *name,
+                                                    const unsigned char sha256[32],
+                                                    bool *still_named, bool *cleanup_pending)
+{
+    if (!fd || !filepath || !sha256 || !still_named || !cleanup_pending ||
+        !cli_consumed_zip_member_eligible(ctx))
+        return CL_EARG;
+    *cleanup_pending = false;
+    return cli_magic_scan_desc_type_internal(*fd, filepath, ctx, CL_TYPE_ANY, name,
+                                            LAYER_ATTRIBUTES_NONE, true, fd, sha256,
+                                            still_named, cleanup_pending);
 }
 
 /**
@@ -7348,8 +12354,8 @@ static cl_error_t magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, siz
     cli_dbgmsg("magic_scan_nested_fmap_type: [0, +%zu), [%zu, +%zu)\n",
                map->len, offset, length);
 
-    if (length <= 5) {
-        cli_dbgmsg("magic_scan_nested_fmap_type: Small data (%zu bytes)\n", length);
+    if (length == 0) {
+        cli_dbgmsg("magic_scan_nested_fmap_type: Empty data has no bytes to match\n");
         goto done;
     }
 
@@ -7372,8 +12378,22 @@ static cl_error_t magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, siz
     (void)cli_recursion_stack_pop(ctx); /* Restore the parent fmap */
 
 done:
-    if (NULL != new_map) {
-        free_duplicate_fmap(new_map); /* This fmap is just a duplicate. */
+    if (new_map && fmap_has_consumed_ram(new_map)) {
+        cl_error_t closed = fmap_close_consumed_ram(&new_map);
+        if (closed != CL_SUCCESS || new_map != NULL) {
+            cli_mark_scan_incomplete(ctx, "consumed nested view required close failed");
+            cli_scan_report_note_required_cleanup_failure(ctx->report,
+                closed != CL_SUCCESS ? closed : CL_ERESOURCE,
+                "consumed nested view required close failed");
+            ctx->abort_scan = true;
+            /* A borrowed header has no independent pending-owner slot. Never
+             * drop its last pointer or return a successful lease-release claim. */
+            if (new_map != NULL)
+                return fmap_consumed_worker_quarantine(FMAP_Q_RETAINED_CUSTODY);
+            status = cli_merge_cleanup_status(status, closed);
+        }
+    } else if (new_map) {
+        free_duplicate_fmap(new_map);
     }
 
     return status;
@@ -7386,10 +12406,23 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
     cl_error_t ret = CL_SUCCESS;
     bool explicit_length;
 
-    cli_dbgmsg("cli_magic_scan_nested_fmap_type: [%zu, +%zu)\n", offset, length);
     if (NULL == map || NULL == ctx || NULL == ctx->engine) {
         return CL_ENULLARG;
     }
+
+    ret = cli_magic_scan_validate_options(ctx, "cli_magic_scan_nested_fmap_type");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_magic_scan_validate_recursion_state(ctx, "cli_magic_scan_nested_fmap_type");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    cli_dbgmsg("cli_magic_scan_nested_fmap_type: [%zu, +%zu)\n", offset, length);
+
+    ret = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan_nested_fmap_type");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     explicit_length = (length != 0);
     if (offset > map->len || (explicit_length && (offset == map->len || length > map->len - offset))) {
@@ -7409,12 +12442,18 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
     if (ret != CL_SUCCESS)
         return ret;
 
-    if (length <= 5) {
-        cli_dbgmsg("cli_magic_scan_nested_fmap_type: Small data (%zu bytes)\n", length);
-        return CL_SUCCESS;
+    if (length == 0) {
+        /* A zero-byte nested range is still a logical child. Charge it
+         * through the shared admission path before returning the no-match
+         * result, just as descriptor-backed empty children are charged. */
+        cli_dbgmsg("cli_magic_scan_nested_fmap_type: Empty data has no bytes to match\n");
+        ret = cli_updatelimits(ctx, 0);
+        if (ret == CL_SUCCESS)
+            ret = cli_reconcile_clean_scan_status(ctx, CL_SUCCESS);
+        return ret;
     }
 
-    if (ctx->engine->engine_options & ENGINE_OPTIONS_FORCE_TO_DISK) {
+    if ((ctx->engine->engine_options & ENGINE_OPTIONS_FORCE_TO_DISK) && !map->handle_is_fd) {
         /*
          * Force to disk!
          *
@@ -7430,6 +12469,12 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
         ret = cli_scan_reserve_temporary(ctx, temporary_size);
         if (ret != CL_SUCCESS)
             return ret;
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "nested fmap temporary admission reached the configured time limit");
+            cli_scan_release_temporary(ctx, temporary_size);
+            return ret;
+        }
         temporary_reserved = true;
 
         ret = cli_gentempfd(ctx->this_layer_tmpdir, &tempfile, &fd);
@@ -7458,9 +12503,10 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
                 ret = CL_EREAD;
                 break;
             }
-            if (cli_writen(fd, copybuf, chunk) != chunk) {
+            if ((ret = cli_write_temp_output(ctx, fd, copybuf, chunk,
+                                             "nested fmap temporary output reached the configured time limit",
+                                             "nested fmap temporary output could not be written completely")) != CL_SUCCESS) {
                 cli_errmsg("cli_magic_scan_nested_fmap_type: cli_writen error writing subdoc temporary file.\n");
-                ret = CL_EWRITE;
                 break;
             }
             copied += chunk;
@@ -7469,7 +12515,11 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
         if (ret == CL_SUCCESS) {
             /* Scan only a complete copy. A partial tempfile must never be
              * treated as a faithful representation of the nested layer. */
-            ret = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, type, name, attributes);
+            ret = cli_checktimelimit(ctx);
+            if (ret != CL_SUCCESS)
+                cli_mark_scan_incomplete(ctx, "nested fmap nested-scan handoff reached the configured time limit");
+            else
+                ret = cli_magic_scan_desc_type_reserved(fd, tempfile, ctx, type, name, attributes);
         }
 
         ret = cli_cleanup_compressed_temp(ctx, &fd, tempfile, ret,
@@ -7479,10 +12529,15 @@ cl_error_t cli_magic_scan_nested_fmap_type(cl_fmap_t *map, size_t offset, size_t
         free(tempfile);
     } else {
         /*
-         * Not forced to disk.
+         * Either force-to-disk is disabled, or the nested fmap is already
+         * backed by a file descriptor. In the latter case, duplicating the
+         * same range to another temporary file would consume disk quota
+         * without making the nested scan any more disk-backed.
          *
-         * Just use nested map by scanning given fmap at offset + length.
+         * Scan the nested range as a view of the existing fmap.
          */
+        if (ctx->engine->engine_options & ENGINE_OPTIONS_FORCE_TO_DISK)
+            cli_dbgmsg("cli_magic_scan_nested_fmap_type: nested fmap is already file-backed; skipping redundant temporary copy\n");
         ret = magic_scan_nested_fmap_type(map, offset, length, ctx, type, name, attributes);
     }
     return ret;
@@ -7492,6 +12547,22 @@ cl_error_t cli_magic_scan_buff(const void *buffer, size_t length, cli_ctx *ctx, 
 {
     cl_error_t ret;
     fmap_t *map = NULL;
+
+    if (NULL == ctx || NULL == ctx->engine || (NULL == buffer && length != 0)) {
+        return CL_ENULLARG;
+    }
+
+    ret = cli_magic_scan_validate_options(ctx, "cli_magic_scan_buff");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_magic_scan_validate_recursion_state(ctx, "cli_magic_scan_buff");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan_buff");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     map = fmap_open_memory(buffer, length, name);
     if (!map) {
@@ -7552,7 +12623,8 @@ static cl_error_t scan_common(
     const char *file_type_hint,
     char **file_type_out,
     cl_scan_report_t *report,
-    uint64_t temporary_bytes_reserved)
+    uint64_t temporary_bytes_reserved,
+    const struct cli_consumed_ram_profile *consumed_profile)
 {
     cl_error_t status = CL_SUCCESS;
     cl_error_t ret;
@@ -7565,6 +12637,7 @@ static cl_error_t scan_common(
     char *new_temp_prefix = NULL;
     size_t new_temp_prefix_len;
     char *new_temp_path = NULL;
+    bool scan_tempdir_created = false;
 
     time_t current_time;
     struct tm tm_struct;
@@ -7651,6 +12724,7 @@ static cl_error_t scan_common(
 
     ctx.dconf  = (struct cli_dconf *)engine->dconf;
     ctx.cb_ctx = context;
+    ctx.consumed_ram_profile = consumed_profile;
 
     /* A caller may already own disk-backed bytes that remain live for this
      * scan, such as clamd's fully staged INSTREAM source. Charge them before
@@ -7665,8 +12739,9 @@ static cl_error_t scan_common(
     }
 
     ctx.recursion_stack_size = ctx.engine->max_recursion_level;
-    ctx.recursion_stack      = calloc(sizeof(cli_scan_layer_t), ctx.recursion_stack_size);
+    ctx.recursion_stack      = cli_max_calloc(ctx.recursion_stack_size, sizeof(cli_scan_layer_t));
     if (!ctx.recursion_stack) {
+        cli_errmsg("scan_common: unable to allocate the bounded recursion stack\n");
         status = CL_EMEM;
         goto done;
     }
@@ -7691,7 +12766,18 @@ static cl_error_t scan_common(
             }
         } else {
             char buf[64];
-            cli_dbgmsg("scan_common: gettimeofday error: %s\n", cli_strerror(errno, buf, 64));
+            cli_errmsg("scan_common: gettimeofday error: %s; scan deadline could not be established\n",
+                       cli_strerror(errno, buf, 64));
+            cli_mark_scan_incomplete(&ctx, "scan deadline could not be established");
+            status = CL_ERESOURCE;
+            goto done;
+        }
+
+        if (cli_scan_set_monotonic_deadline(&ctx, ctx.engine->maxscantime) != CL_SUCCESS) {
+            cli_errmsg("scan_common: monotonic scan deadline could not be established\n");
+            cli_mark_scan_incomplete(&ctx, "monotonic scan deadline could not be established");
+            status = CL_ERESOURCE;
+            goto done;
         }
     }
 
@@ -7727,6 +12813,7 @@ static cl_error_t scan_common(
             new_temp_prefix     = cli_max_calloc(1, new_temp_prefix_len + 1);
             if (!new_temp_prefix) {
                 cli_errmsg("scan_common: Failed to allocate memory for temp directory name.\n");
+                cli_mark_scan_incomplete(&ctx, "scan-level temporary directory name could not be allocated");
                 status = CL_EMEM;
                 goto done;
             }
@@ -7738,6 +12825,7 @@ static cl_error_t scan_common(
             new_temp_prefix     = cli_max_calloc(1, new_temp_prefix_len + 1);
             if (!new_temp_prefix) {
                 cli_errmsg("scan_common: Failed to allocate memory for temp directory name.\n");
+                cli_mark_scan_incomplete(&ctx, "scan-level temporary directory name could not be allocated");
                 status = CL_EMEM;
                 goto done;
             }
@@ -7749,6 +12837,7 @@ static cl_error_t scan_common(
         free(new_temp_prefix);
         if (NULL == new_temp_path) {
             cli_errmsg("scan_common: Failed to generate temp directory name.\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level temporary directory could not be allocated");
             status = CL_EMEM;
             goto done;
         }
@@ -7758,9 +12847,11 @@ static cl_error_t scan_common(
 
         if (mkdir(ctx.this_layer_tmpdir, 0700)) {
             cli_errmsg("Can't create temporary directory for scan: %s.\n", ctx.this_layer_tmpdir);
+            cli_mark_scan_incomplete(&ctx, "scan-level temporary directory could not be created");
             status = CL_EACCES;
             goto done;
         }
+        scan_tempdir_created = true;
     } else {
         /*
          * Use the configured temp directory.
@@ -7780,10 +12871,13 @@ static cl_error_t scan_common(
     ctx.recursion_stack[ctx.recursion_level].object_id = ctx.object_count;
     ctx.object_count++;
 
+    cli_zip_materialized_identity_root(&ctx);
+
     if (ctx.options->general & CL_SCAN_GENERAL_COLLECT_METADATA) {
         ctx.metadata_json = json_object_new_object();
         if (NULL == ctx.metadata_json) {
             cli_errmsg("scan_common: no memory for json properties object\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be allocated");
             status = CL_EMEM;
             goto done;
         }
@@ -7794,12 +12888,14 @@ static cl_error_t scan_common(
         status = cli_jsonstr(ctx.metadata_json, "Magic", "CLAMJSONv0");
         if (status != CL_SUCCESS) {
             cli_errmsg("scan_common: error setting Magic property in metadata.json\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be recorded");
             goto done;
         }
         if (ctx.fmap->name) {
             status = cli_jsonstr(ctx.metadata_json, "FileName", ctx.fmap->name);
             if (status != CL_SUCCESS) {
                 cli_errmsg("scan_common: error setting FileName property in metadata.json\n");
+                cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be recorded");
                 goto done;
             }
         }
@@ -7807,20 +12903,29 @@ static cl_error_t scan_common(
             status = cli_jsonstr(ctx.metadata_json, "FilePath", ctx.fmap->path);
             if (status != CL_SUCCESS) {
                 cli_errmsg("scan_common: error setting FilePath property in metadata.json\n");
+                cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be recorded");
                 goto done;
             }
         }
         status = cli_jsonuint64(ctx.metadata_json, "FileSize", (uint64_t)ctx.fmap->len);
         if (status != CL_SUCCESS) {
             cli_errmsg("scan_common: error setting FileSize property in metadata.json\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be recorded");
             goto done;
         }
         status = cli_jsonuint64(ctx.metadata_json, "ObjectID", (uint64_t)ctx.recursion_stack[ctx.recursion_level].object_id);
         if (status != CL_SUCCESS) {
             cli_errmsg("scan_common: error setting ObjectID property in metadata.json\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level root metadata could not be recorded");
             goto done;
         }
     }
+
+    /* The actual root stack/map/object/report now exist. Flush its admitted
+     * history and context before ordinary parser dispatch can admit a child.
+     * Inactive tracing is a no-op; validation/failure handling stays in the
+     * bounded R24 writer. The deferred collector must not emit it again. */
+    r24_source_history_context(&ctx);
 
     /*
      * DO THE SCAN!
@@ -7838,6 +12943,7 @@ static cl_error_t scan_common(
 #endif
         if (NULL == jstring) {
             cli_errmsg("scan_common: no memory for json serialization.\n");
+            cli_mark_scan_incomplete(&ctx, "scan-level metadata JSON could not be serialized");
             status = CL_EMEM;
             goto done;
         }
@@ -7866,15 +12972,22 @@ static cl_error_t scan_common(
 
             if ((ret = cli_newfilepathfd(ctx.this_layer_tmpdir, "metadata.json", &tmpname, &fd)) != CL_SUCCESS) {
                 cli_dbgmsg("scan_common: Can't create json properties file, ret = %i.\n", ret);
+                cli_mark_scan_incomplete(&ctx, "scan-level metadata JSON could not be created");
+                status = cli_merge_cleanup_status(status, ret);
             } else {
-                if ((size_t)-1 == cli_writen(fd, jstring, strlen(jstring))) {
+                if (cli_writen(fd, jstring, strlen(jstring)) != strlen(jstring)) {
                     cli_dbgmsg("scan_common: cli_writen error writing json properties file.\n");
+                    cli_mark_scan_incomplete(&ctx, "scan-level metadata JSON could not be written completely");
+                    status = cli_merge_cleanup_status(status, CL_EWRITE);
                 } else {
                     cli_dbgmsg("json written to: %s\n", tmpname);
                 }
             }
             if (fd != -1) {
-                close(fd);
+                if (close(fd) != 0) {
+                    cli_mark_scan_incomplete(&ctx, "scan-level metadata JSON could not be closed");
+                    status = cli_merge_cleanup_status(status, CL_EWRITE);
+                }
             }
             if (NULL != tmpname) {
                 free(tmpname);
@@ -7952,7 +13065,8 @@ static cl_error_t scan_common(
      * verdict from the remaining evidence, then reapply the incomplete-scan
      * policy so an ignored limit alert cannot turn skipped content into clean. */
     update_layer_verdict_from_evidence(&ctx);
-    if (ctx.scan_incomplete && (CL_EMEM != status) && (CL_ERROR != status)) {
+    (void)cli_scan_residency_guard(&ctx);
+    if (ctx.scan_incomplete) {
         cl_error_t reconciled_status = status;
 
         (void)cli_scan_result_should_halt(&ctx, status, &reconciled_status);
@@ -7971,7 +13085,7 @@ static cl_error_t scan_common(
     /*
      * If the caller requested a hash, we need to get it from the fmap.
      */
-    if (NULL != hash_out) {
+    if (NULL != hash_out && !cli_ram_residency_is_terminal()) {
         // Allocate a buffer for the hash
         size_t hash_len   = cli_hash_len(requested_hash_type);
         char *hash_string = malloc(hash_len * 2 + 1); // +1 for the null terminator
@@ -7981,19 +13095,19 @@ static cl_error_t scan_common(
         } else {
             // Get the hash from the fmap.
             uint8_t *hash = NULL;
-            ret           = fmap_get_hash(map, &hash, requested_hash_type);
+            ret           = fmap_get_hash_ctx(map, &hash, requested_hash_type, &ctx);
             if (CL_SUCCESS != ret || hash == NULL) {
                 cli_errmsg("scan_common: fmap_get_hash failed: %d\n", ret);
                 status = ret;
             } else {
                 // Convert hash to string.
-                size_t i;
-                for (i = 0; i < hash_len; i++) {
-                    sprintf(hash_string + i * 2, "%02x", hash[i]);
+                if (!scanners_hash_to_hex(hash, hash_len, hash_string, hash_len * 2 + 1)) {
+                    cli_errmsg("scan_common: failed to encode hash string\n");
+                    free(hash_string);
+                    status = CL_EARG;
+                } else {
+                    *hash_out = hash_string;
                 }
-                hash_string[hash_len * 2] = 0;
-
-                *hash_out = hash_string;
             }
         }
     }
@@ -8018,12 +13132,12 @@ done:
 
     if ((NULL != ctx.engine) &&
         (ctx.engine->engine_options & ENGINE_OPTIONS_TMPDIR_RECURSION) &&
+        scan_tempdir_created &&
         (NULL != ctx.this_layer_tmpdir)) {
 
         if (!ctx.engine->keeptmp && cli_rmdirs(ctx.this_layer_tmpdir) != 0) {
             cli_mark_scan_incomplete(&ctx, "scan-level temporary directory could not be removed");
-            if (status == CL_SUCCESS || status == CL_CLEAN || status == CL_VERIFIED || status == CL_BREAK)
-                status = CL_EUNLINK;
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
     }
 
@@ -8084,6 +13198,31 @@ done:
     return status;
 }
 
+static cl_error_t cli_legacy_scan_status(cl_error_t status,
+                                         cl_verdict_t verdict,
+                                         const char **virname)
+{
+    const char *alert = (virname != NULL) ? *virname : NULL;
+
+    if (verdict == CL_VERDICT_POTENTIALLY_UNWANTED && alert != NULL) {
+        if (strcmp(alert, "Heuristics.Limits.Exceeded.MaxFileSize") == 0 ||
+            strcmp(alert, "Heuristics.Limits.Exceeded.MaxScanSize") == 0)
+            return CL_EMAXSIZE;
+        if (strcmp(alert, "Heuristics.Limits.Exceeded.MaxFiles") == 0)
+            return CL_EMAXFILES;
+        if (strcmp(alert, "Heuristics.Limits.Exceeded.MaxRecursion") == 0)
+            return CL_EMAXREC;
+        if (strcmp(alert, "Heuristics.Limits.Exceeded.MaxScanTime") == 0)
+            return CL_ETIMEOUT;
+    }
+
+    if (verdict == CL_VERDICT_STRONG_INDICATOR ||
+        verdict == CL_VERDICT_POTENTIALLY_UNWANTED)
+        return CL_VIRUS;
+
+    return status;
+}
+
 cl_error_t cl_scandesc(
     int desc,
     const char *filename,
@@ -8121,11 +13260,7 @@ cl_error_t cl_scandesc(
         }
     }
 
-    if (verdict_out == CL_VERDICT_STRONG_INDICATOR || verdict_out == CL_VERDICT_POTENTIALLY_UNWANTED) {
-        // Reporting "CL_VIRUS" is more important than reporting an error,
-        // because... unfortunately we can only do one with this API.
-        status = CL_VIRUS;
-    }
+    status = cli_legacy_scan_status(status, verdict_out, virname);
 
     return status;
 }
@@ -8168,16 +13303,316 @@ cl_error_t cl_scandesc_callback(
         }
     }
 
-    if (verdict_out == CL_VERDICT_STRONG_INDICATOR || verdict_out == CL_VERDICT_POTENTIALLY_UNWANTED) {
-        // Reporting "CL_VIRUS" is more important than reporting an error,
-        // because... unfortunately we can only do one with this API.
-        status = CL_VIRUS;
-    }
+    status = cli_legacy_scan_status(status, verdict_out, virname);
 
     return status;
 }
 
-cl_error_t cli_scandesc_ex2_with_temporary_bytes(
+cl_error_t cli_scan_consumed_ram_ex2(
+    struct roi_input **input,
+    const char *display_name,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    cl_scan_report_t **report_out,
+    fmap_t **pending_cleanup)
+{
+    /* Existing callers retain the conservative whole-input protocol. */
+    return cli_scan_consumed_ram_profile_ex2(input, display_name, verdict_out,
+        last_alert_out, scanned_out, engine, scanoptions, context, NULL,
+        report_out, pending_cleanup);
+}
+
+cl_error_t cli_scan_consumed_ram_profile_ex2(
+    struct roi_input **input,
+    const char *display_name,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const struct cli_consumed_ram_profile *profile,
+    cl_scan_report_t **report_out,
+    fmap_t **pending_cleanup)
+{
+    cl_error_t status = CL_SUCCESS;
+    cl_error_t cleanup_status = CL_SUCCESS;
+    struct r89_pcre_session diagnostic_session;
+    bool diagnostic_cleanup_attempted=false, diagnostic_input_known=false, diagnostic_pending_known=false;
+    cl_error_t reported_status;
+    enum roi_status owner_status;
+    struct roi_stats owner_stats;
+    fmap_t *map = NULL;
+    cl_scan_report_t *report = NULL;
+    cli_ctx failure = {0};
+    bool scan_called = false;
+    bool history_requested = false;
+    const char *failure_reason = "consumed RAM scan admission failed";
+    char *display_basename = NULL;
+
+    /* A trusted metadata callback profile is NOT process containment. Generic
+     * embedding/profile-less callers refuse BEFORE report/ROI/payload work. */
+    if (!fmap_consumed_worker_matches(profile, context, input, pending_cleanup, report_out))
+        return CL_ERESOURCE;
+
+    r89_pcre_session_begin(&diagnostic_session);
+
+    if (verdict_out != NULL)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (last_alert_out != NULL)
+        *last_alert_out = NULL;
+    if (scanned_out != NULL)
+        *scanned_out = 0;
+
+    /* An occupied report is a caller-owned resource, not a reusable slot. */
+    if (report_out == NULL) {
+        r89_pcre_session_end(&diagnostic_session,CL_ENULLARG,0,0,0,CL_SUCCESS,0,NULL,0,NULL,0);
+        return CL_ENULLARG;
+    }
+    if (*report_out != NULL) {
+        r89_pcre_session_end(&diagnostic_session,CL_EARG,0,0,0,CL_SUCCESS,0,NULL,0,NULL,0);
+        return CL_EARG;
+    }
+    status = cli_scan_report_create(&report, engine);
+    if (status != CL_SUCCESS) {
+        r89_pcre_session_end(&diagnostic_session,status,0,0,0,CL_SUCCESS,0,NULL,0,NULL,0);
+        return status; /* No owner transfer or new report exists. */
+    }
+    *report_out = report;
+    cli_scan_report_set_target(report, display_name);
+
+    if (input == NULL || *input == NULL || verdict_out == NULL ||
+        last_alert_out == NULL || engine == NULL || scanoptions == NULL ||
+        pending_cleanup == NULL) {
+        status = CL_ENULLARG;
+        failure_reason = "consumed RAM scan requires owner, verdict, alert, engine, options and cleanup slot";
+        goto done;
+    }
+    diagnostic_input_known=true; diagnostic_pending_known=true;
+    if (!profile || profile->version != CLI_CONSUMED_RAM_PROFILE_VERSION ||
+        profile->fixed_engine != engine || profile->callback_context != context ||
+        (profile->stored_policy != CLI_RAM_STORED_EXISTING &&
+         profile->stored_policy != CLI_RAM_STORED_REQUIRE_VIEW)) {
+        status = CL_EARG;
+        failure_reason = "consumed RAM profile or Stored policy is invalid";
+        goto done;
+    }
+    if (profile->kernel_seals_required && !profile->terminal_residency_required) {
+        status = CL_EARG;
+        failure_reason = "sealed backing requires stable-root terminal residency policy";
+        goto done;
+    }
+    if (profile->allocation_domain_required && !profile->kernel_seals_required) {
+        status = CL_EARG;
+        failure_reason = "allocation domain requires sealed stable-root policy";
+        goto done;
+    }
+    report->ram_teardown.required = profile->terminal_residency_required;
+    if (profile->stored_policy == CLI_RAM_STORED_REQUIRE_VIEW || profile->terminal_residency_required) {
+        static const char *conflicts[] = {
+            "CLAMAV_EXPERIMENTAL_DEFERRED_STORED_R6", "CLAMAV_RAM_ZIP_OWNED_STORED",
+            "CLAMAV_EXPERIMENTAL_RAM_ZIP_PARENT_FIRST",
+            "CLAMAV_ZIP_READBACK_DIAG", "CLAMAV_ZIP_IMMEDIATE_READBACK_DIAG",
+            "CLAMAV_ZIP_RETAIN_FAILED_OUTPUT_DIAG", "CLAMAV_ZIP_MATERIALIZED_TRACE_FD"
+        };
+        size_t option;
+        if (engine->keeptmp || (engine->engine_options & ENGINE_OPTIONS_FORCE_TO_DISK) ||
+            (profile->stored_policy == CLI_RAM_STORED_REQUIRE_VIEW &&
+             (!(scanoptions->parse & CL_SCAN_PARSE_ARCHIVE) || !engine->dconf ||
+              !(engine->dconf->archive & ARCH_CONF_ZIP)))) {
+            status = CL_EARG;
+            failure_reason = "required Stored views conflict with keep-temp, force-to-disk or disabled ZIP parsing";
+            goto done;
+        }
+        for (option = 0; option < sizeof(conflicts) / sizeof(conflicts[0]); ++option) {
+            if (getenv(conflicts[option]) != NULL) {
+                status = CL_EARG;
+                failure_reason = "required Stored views conflict with transform or output-retaining settings";
+                goto done;
+            }
+        }
+        if (profile->stored_policy == CLI_RAM_STORED_REQUIRE_VIEW)
+            cli_dbgmsg("RAM_STORED_POLICY policy=required_resident_view materialization_fallback=0\n");
+    }
+    if (*pending_cleanup != NULL) {
+        status = CL_EARG;
+        failure_reason = "consumed RAM scan cleanup slot is already occupied";
+        goto done;
+    }
+
+    owner_status = roi_get_stats(*input, &owner_stats);
+    switch (owner_status) {
+        case ROI_OK:
+            break;
+        case ROI_INVALID:
+            status = CL_EARG;
+            goto done;
+        case ROI_RESOURCE:
+            status = CL_ERESOURCE;
+            goto done;
+        case ROI_BUSY:
+            status = CL_EBUSY;
+            goto done;
+        default:
+            status = CL_EREAD;
+            goto done;
+    }
+    if (profile->kernel_seals_required &&
+        (owner_stats.kernel_seals_required != ROI_REQUIRED_KERNEL_SEALS ||
+         roi_check_health(*input, 0) != ROI_OK)) {
+        status = CL_ERESOURCE;
+        failure_reason = "native sealed-backing admission policy or health mismatch";
+        goto done;
+    }
+    if ((bool)owner_stats.domain_required != profile->allocation_domain_required ||
+        (profile->allocation_domain_required && roi_check_domain_health(*input) != ROI_OK)) {
+        status = CL_ERESOURCE;
+        failure_reason = "native allocation-domain policy or health mismatch";
+        goto done;
+    }
+    cli_scan_report_set_root_size(report, owner_stats.bytes);
+    if (owner_stats.bytes == 0) {
+        status = CL_EARG;
+        failure_reason = "consumed RAM scan requires a nonempty owner";
+        goto done;
+    }
+    if (owner_stats.bytes > SIZE_MAX) {
+        status = CL_ERESOURCE;
+        failure_reason = "consumed RAM root exceeds the native fmap size range";
+        goto done;
+    }
+    if ((engine->maxfilesize != 0 && owner_stats.bytes > engine->maxfilesize) ||
+        (engine->maxscansize != 0 && owner_stats.bytes > engine->maxscansize)) {
+        status = CL_EMAXSIZE;
+        failure_reason = "consumed RAM root exceeds configured limits";
+        goto done;
+    }
+
+    if (display_name != NULL) {
+        status = cli_basename(display_name, strlen(display_name), &display_basename, true);
+        if (status != CL_SUCCESS) {
+            failure_reason = "consumed RAM display basename could not be preserved";
+            goto done;
+        }
+    }
+    {
+        int saved_errno = errno;
+        const char *option = getenv("CLAMAV_RAM_HISTORY_BIND");
+        history_requested = option != NULL && strcmp(option, "1") == 0;
+        errno = saved_errno;
+    }
+    /* Recording scope begins before any attempted opt-in history constructor.
+     * Refusal is diagnostic only: preserve the original scanner admission. */
+    if (history_requested && !fmap_consumed_history_evidence_enable())
+        fmap_consumed_history_invalidate();
+    map = history_requested ? fmap_open_consumed_ram_with_history(input, &status)
+                            : fmap_open_consumed_ram(input, &status);
+    if (map == NULL) {
+        if (history_requested)
+            fmap_consumed_history_invalidate();
+        if (status == CL_SUCCESS)
+            status = CL_ERESOURCE; /* Never serialize rejected admission as clean. */
+        goto done;
+    }
+
+    if (history_requested) {
+        struct fmap_history_record history;
+        if (!fmap_consumed_history_snapshot(map, &history) ||
+            !fmap_consumed_history_bind(map, FMAP_HISTORY_ORIGINAL_ROOT, NULL,
+                                        history.output.sha256))
+            fmap_consumed_history_invalidate();
+    }
+
+    /* Preserve filename metadata without turning the label into a locator. */
+    map->name = display_basename;
+    display_basename = NULL;
+    if (profile->terminal_residency_required) {
+        status = fmap_consumed_ram_require_terminal(map);
+        if (status != CL_SUCCESS) {
+            failure_reason = "stable root terminal residency binding refused";
+            goto done;
+        }
+    }
+    scan_called = true;
+    status = scan_common(map, display_name, verdict_out, last_alert_out,
+                         scanned_out, engine, scanoptions, context,
+                         NULL, NULL, NULL, NULL, NULL, report, 0, profile);
+    if (profile->terminal_residency_required && fmap_consumed_ram_scan_returned(map) != CL_SUCCESS)
+        cli_scan_report_note_required_cleanup_failure(report, CL_ERESOURCE,
+            "terminal residency scan-return binding failed");
+
+done:
+    if (!scan_called) {
+        failure.scan_incomplete = true;
+        failure.scan_incomplete_reason = failure_reason;
+        failure.skipped_operations = 1;
+        failure.limit_exceeded = status == CL_EMAXSIZE;
+        if (!failure.limit_exceeded)
+            failure.limit_exceeded_result = CL_ERESOURCE;
+        cli_scan_report_finish(report, &failure, status,
+                               verdict_out != NULL ? *verdict_out : CL_VERDICT_NOTHING_FOUND,
+                               last_alert_out != NULL ? *last_alert_out : NULL);
+    } else {
+        /* scan_common normally finalized this report with its full metrics.
+         * This is only a fallback; finalized reports are not overwritten. */
+        cli_scan_report_finish(report, NULL, status, *verdict_out, *last_alert_out);
+    }
+
+    if (map != NULL) {
+        diagnostic_cleanup_attempted=true;
+        if (report->ram_teardown.required) {
+            struct roi_teardown_receipt receipt = {0};
+            cleanup_status = fmap_close_consumed_ram_observed(&map, &receipt);
+            report->ram_teardown = receipt;
+            report->ram_teardown.required = 1;
+            cli_scan_report_capture_ram_residency(report);
+        } else {
+            cleanup_status = fmap_close_consumed_ram(&map);
+        }
+        if (map != NULL) {
+            /* A valid empty slot was checked before any ownership transfer.
+             * Keep a retryable owner reachable even when teardown is pending. */
+            *pending_cleanup = map;
+            if (cleanup_status == CL_SUCCESS)
+                cleanup_status = CL_EREAD;
+        }
+        if (cleanup_status != CL_SUCCESS) {
+            cli_scan_report_note_required_cleanup_failure(
+                report, cleanup_status,
+                map != NULL ? "required consumed RAM teardown is still pending"
+                            : "required consumed RAM integrity verification or cleanup failed");
+        }
+    }
+
+    if (report->deferred_binding_owned && !cli_ram_residency_is_terminal())
+        (void)cli_deferred_report_flush_pending(report);
+    if (report->deferred_receipts_json || report->deferred_binding_owned) {
+        /* Historical failure reconciliation can preserve a validated finding
+         * without inventing a callback or mutating the destroyed ctx. The
+         * checked private API's required report owns any fallback alert. */
+        (void)cl_scan_report_get_verdict(report,verdict_out);
+        if (*last_alert_out==NULL) (void)cl_scan_report_get_last_alert(report,last_alert_out);
+    }
+
+    /* Use the same detection-preserving outcome as the report helper. In
+     * particular, a positive allmatch success stays success/resource-incomplete;
+     * an earlier parser/abort error stays that error. Avoid merging CL_BREAK
+     * into a different API error while the report preserves the abort status.
+     * Also reflect report serialization/allocation failures in the API status. */
+    free(display_basename);
+    if (cl_scan_report_get_status(report, &reported_status) == CL_SUCCESS)
+        status = reported_status;
+    r89_pcre_session_end(&diagnostic_session,status,scan_called,1,
+        diagnostic_cleanup_attempted,cleanup_status,diagnostic_input_known,input,
+        diagnostic_pending_known,pending_cleanup,report!=NULL);
+    return status;
+}
+
+static cl_error_t scandesc_ex2_with_private_ram(
     int desc,
     const char *filename,
     cl_verdict_t *verdict_out,
@@ -8192,14 +13627,32 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
     const char *file_type_hint,
     char **file_type_out,
     uint64_t temporary_bytes_reserved,
-    cl_scan_report_t **report_out)
+    cl_scan_report_t **report_out,
+    bool private_ram)
 {
     cl_error_t status = CL_SUCCESS;
     cl_fmap_t *map    = NULL;
     STATBUF sb;
     char *filename_base      = NULL;
     cl_scan_report_t *report = NULL;
+    struct fmap_private_ram_cleanup *private_cleanup = NULL;
+    bool private_admission_failed = false;
+    const char *private_failure_reason = "private RAM admission failed";
     uint64_t root_size;
+
+    if (NULL != verdict_out)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (NULL != last_alert_out)
+        *last_alert_out = NULL;
+    if (NULL != scanned_out)
+        *scanned_out = 0;
+    if (NULL != hash_out)
+        *hash_out = NULL;
+    if (NULL != file_type_out)
+        *file_type_out = NULL;
+
+    if (NULL != report_out)
+        *report_out = NULL;
 
     if (NULL != report_out) {
         status = cli_scan_report_create(&report, engine);
@@ -8215,15 +13668,6 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
         return CL_ENULLARG;
     }
 
-    *verdict_out    = CL_VERDICT_NOTHING_FOUND;
-    *last_alert_out = NULL;
-    if (NULL != scanned_out)
-        *scanned_out = 0;
-    if (NULL != hash_out)
-        *hash_out = NULL;
-    if (NULL != file_type_out)
-        *file_type_out = NULL;
-
     if (FSTAT(desc, &sb) == -1) {
         cli_errmsg("cl_scandesc_callback: Can't fstat descriptor %d\n", desc);
         status = CL_ESTAT;
@@ -8237,6 +13681,12 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
     root_size = (uint64_t)sb.st_size;
     cli_scan_report_set_root_size(report, root_size);
 
+    if (root_size > SIZE_MAX) {
+        cli_errmsg("cl_scandesc_callback: Descriptor %d exceeds the native fmap size range\n", desc);
+        status = CL_ERESOURCE;
+        goto done;
+    }
+
     /* Reject a known-size root before fmap_new() allocates its page bitmap or
      * reserves address space. Use the normal scan path with a metadata-only
      * fmap so AlertExceedsMax, callbacks, reports, and the legacy result
@@ -8244,6 +13694,12 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
     if ((engine->maxfilesize != 0 && root_size > engine->maxfilesize) ||
         (engine->maxscansize != 0 && root_size > engine->maxscansize)) {
         fmap_t preflight_map = {0};
+        if (private_ram) {
+            status = CL_EMAXSIZE;
+            private_admission_failed = true;
+            private_failure_reason = "private RAM root exceeds configured limits";
+            goto done;
+        }
 
         if (root_size > SIZE_MAX) {
             status = CL_ERESOURCE;
@@ -8269,12 +13725,18 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
             file_type_hint,
             NULL,
             report,
-            temporary_bytes_reserved);
+            temporary_bytes_reserved, NULL);
         goto done;
     }
 
-    if (sb.st_size <= 5) {
-        cli_dbgmsg("cl_scandesc_callback: File too small (" STDu64 " bytes), ignoring\n", (uint64_t)sb.st_size);
+    if (sb.st_size == 0) {
+        if (private_ram) {
+            status = CL_EARG;
+            private_admission_failed = true;
+            private_failure_reason = "private RAM admission requires a nonempty object";
+            goto done;
+        }
+        cli_dbgmsg("cl_scandesc_callback: Empty file has no bytes to match\n");
         status = CL_SUCCESS;
         goto done;
     }
@@ -8282,7 +13744,20 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
         (void)cli_basename(filename, strlen(filename), &filename_base, true /* posix_support_backslash_pathsep */);
     }
 
-    if (NULL == (map = fmap_new(desc, 0, sb.st_size, filename_base, filename))) {
+    if (private_ram) {
+        map = fmap_new_private_ram_fd(desc, (size_t)root_size, filename_base, filename, &status);
+        if (map == NULL) {
+            private_admission_failed = true;
+            goto done;
+        }
+        private_cleanup = fmap_private_ram_cleanup_observe(map);
+        if (private_cleanup == NULL) {
+            status = CL_EMEM;
+            private_admission_failed = true;
+            private_failure_reason = "private RAM cleanup observer allocation failed";
+            goto done;
+        }
+    } else if (NULL == (map = fmap_new(desc, 0, sb.st_size, filename_base, filename))) {
         cli_errmsg("CRITICAL: fmap_new() failed\n");
         status = CL_EMEM;
         goto done;
@@ -8303,19 +13778,94 @@ cl_error_t cli_scandesc_ex2_with_temporary_bytes(
         file_type_hint,
         file_type_out,
         report,
-        temporary_bytes_reserved);
+        temporary_bytes_reserved, NULL);
 
 done:
-    cli_scan_report_finish(report, NULL, status, *verdict_out, *last_alert_out);
-
+    if (private_admission_failed) {
+        cli_ctx failure = {0};
+        failure.scan_incomplete = true;
+        failure.scan_incomplete_reason = private_failure_reason;
+        failure.skipped_operations = 1;
+        failure.limit_exceeded = status == CL_EMAXSIZE;
+        /* These are private backing/admission failures, not unsupported file
+         * formats. Keep the precise API status (including empty-input EARG). */
+        if (!failure.limit_exceeded)
+            failure.limit_exceeded_result = CL_ERESOURCE;
+        cli_scan_report_finish(report, &failure, status, *verdict_out, *last_alert_out);
+    } else {
+        cli_scan_report_finish(report, NULL, status, *verdict_out, *last_alert_out);
+    }
     if (NULL != map) {
         fmap_free(map);
+    }
+    if (private_cleanup != NULL) {
+        bool closed = false;
+        cl_error_t cleanup_status = fmap_private_ram_cleanup_result(private_cleanup, &closed);
+        if (!closed)
+            cleanup_status = CL_EREAD;
+        if (cleanup_status != CL_SUCCESS) {
+            cli_scan_report_note_required_cleanup_failure(report, cleanup_status,
+                closed ? "required private RAM descriptor close failed"
+                       : "required private RAM teardown is still pending");
+            /* All-match detections may return CL_SUCCESS with a positive
+             * verdict. Keep their legacy status consistent with the report;
+             * completion/skipped metadata independently records the failure. */
+            if (status != CL_SUCCESS ||
+                (*verdict_out != CL_VERDICT_STRONG_INDICATOR &&
+                 *verdict_out != CL_VERDICT_POTENTIALLY_UNWANTED))
+                status = cli_merge_cleanup_status(status, cleanup_status);
+        }
+        fmap_private_ram_cleanup_release(&private_cleanup);
     }
     if (NULL != filename_base) {
         free(filename_base);
     }
 
     return status;
+}
+
+cl_error_t cli_scandesc_ex2_with_temporary_bytes(
+    int desc,
+    const char *filename,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const char *hash_hint,
+    char **hash_out,
+    const char *hash_alg,
+    const char *file_type_hint,
+    char **file_type_out,
+    uint64_t temporary_bytes_reserved,
+    cl_scan_report_t **report_out)
+{
+    return scandesc_ex2_with_private_ram(desc, filename, verdict_out, last_alert_out, scanned_out, engine, scanoptions,
+        context, hash_hint, hash_out, hash_alg, file_type_hint, file_type_out,
+        temporary_bytes_reserved, report_out, false);
+}
+
+cl_error_t cli_scandesc_private_ram_ex2(
+    int desc,
+    const char *filename,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const char *hash_hint,
+    char **hash_out,
+    const char *hash_alg,
+    const char *file_type_hint,
+    char **file_type_out,
+    uint64_t temporary_bytes_reserved,
+    cl_scan_report_t **report_out)
+{
+    return scandesc_ex2_with_private_ram(desc, filename, verdict_out, last_alert_out, scanned_out, engine, scanoptions,
+        context, hash_hint, hash_out, hash_alg, file_type_hint, file_type_out,
+        temporary_bytes_reserved, report_out, true);
 }
 
 cl_error_t cl_scandesc_ex2(
@@ -8422,11 +13972,7 @@ cl_error_t cl_scanmap_callback(
         }
     }
 
-    if (verdict_out == CL_VERDICT_STRONG_INDICATOR || verdict_out == CL_VERDICT_POTENTIALLY_UNWANTED) {
-        // Reporting "CL_VIRUS" is more important than reporting an error,
-        // because... unfortunately we can only do one with this API.
-        status = CL_VIRUS;
-    }
+    status = cli_legacy_scan_status(status, verdict_out, virname);
 
     return status;
 }
@@ -8450,6 +13996,20 @@ cl_error_t cl_scanmap_ex2(
     cl_error_t status;
     cl_scan_report_t *report = NULL;
 
+    if (NULL != verdict_out)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (NULL != last_alert_out)
+        *last_alert_out = NULL;
+    if (NULL != scanned_out)
+        *scanned_out = 0;
+    if (NULL != hash_out)
+        *hash_out = NULL;
+    if (NULL != file_type_out)
+        *file_type_out = NULL;
+
+    if (NULL != report_out)
+        *report_out = NULL;
+
     if (NULL != report_out) {
         status = cli_scan_report_create(&report, engine);
         if (status != CL_SUCCESS)
@@ -8465,15 +14025,6 @@ cl_error_t cl_scanmap_ex2(
     }
 
     cli_scan_report_set_root_size(report, (uint64_t)map->len);
-
-    *verdict_out    = CL_VERDICT_NOTHING_FOUND;
-    *last_alert_out = NULL;
-    if (NULL != scanned_out)
-        *scanned_out = 0;
-    if (NULL != hash_out)
-        *hash_out = NULL;
-    if (NULL != file_type_out)
-        *file_type_out = NULL;
 
     if (NULL != filename && map->name == NULL) {
         // Use the provided name for the fmap name if one wasn't already set.
@@ -8495,7 +14046,7 @@ cl_error_t cl_scanmap_ex2(
         file_type_hint,
         file_type_out,
         report,
-        0);
+        0, NULL);
 }
 
 cl_error_t cl_scanmap_ex(
@@ -8535,6 +14086,17 @@ cl_error_t cli_magic_scan_file(const char *filename, cli_ctx *ctx, const char *o
     int fd         = -1;
     cl_error_t ret = CL_EOPEN;
 
+    if (filename == NULL || ctx == NULL || ctx->engine == NULL)
+        return CL_ENULLARG;
+
+    ret = cli_magic_scan_validate_options(ctx, "cli_magic_scan_file");
+    if (ret != CL_SUCCESS)
+        return ret;
+
+    ret = cli_magic_scan_validate_dconf(ctx, "cli_magic_scan_file");
+    if (ret != CL_SUCCESS)
+        return ret;
+
     /* internal version of cl_scanfile with arec/mrec preserved */
     fd = safe_open(filename, O_RDONLY | O_BINARY);
     if (fd < 0) {
@@ -8548,8 +14110,7 @@ done:
     if (fd >= 0) {
         if (close(fd) != 0) {
             cli_mark_scan_incomplete(ctx, "temporary scan directory file could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED || ret == CL_BREAK)
-                ret = CL_EREAD;
+            ret = cli_merge_cleanup_status(ret, CL_EREAD);
         }
     }
 
@@ -8590,11 +14151,7 @@ cl_error_t cl_scanfile(
         }
     }
 
-    if (verdict_out == CL_VERDICT_STRONG_INDICATOR || verdict_out == CL_VERDICT_POTENTIALLY_UNWANTED) {
-        // Reporting "CL_VIRUS" is more important than reporting an error,
-        // because... unfortunately we can only do one with this API.
-        status = CL_VIRUS;
-    }
+    status = cli_legacy_scan_status(status, verdict_out, virname);
 
     return status;
 }
@@ -8634,13 +14191,151 @@ cl_error_t cl_scanfile_callback(
         }
     }
 
-    if (verdict_out == CL_VERDICT_STRONG_INDICATOR || verdict_out == CL_VERDICT_POTENTIALLY_UNWANTED) {
-        // Reporting "CL_VIRUS" is more important than reporting an error,
-        // because... unfortunately we can only do one with this API.
-        status = CL_VIRUS;
-    }
+    status = cli_legacy_scan_status(status, verdict_out, virname);
 
     return status;
+}
+
+static cl_error_t scanfile_ex2_with_temporary_bytes(
+    const char *filename,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const char *hash_hint,
+    char **hash_out,
+    const char *hash_alg,
+    const char *file_type_hint,
+    char **file_type_out,
+    uint64_t temporary_bytes_reserved,
+    cl_scan_report_t **report_out)
+{
+    int fd;
+    cl_error_t ret;
+    cl_scan_report_t *report = NULL;
+    const char *fname;
+
+    if (NULL != verdict_out)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (NULL != last_alert_out)
+        *last_alert_out = NULL;
+    if (NULL != scanned_out)
+        *scanned_out = 0;
+    if (NULL != hash_out)
+        *hash_out = NULL;
+    if (NULL != file_type_out)
+        *file_type_out = NULL;
+
+    if (NULL != report_out)
+        *report_out = NULL;
+
+    if (NULL == filename || NULL == verdict_out || NULL == last_alert_out ||
+        NULL == engine || NULL == scanoptions) {
+        if (NULL != report_out && cli_scan_report_create(&report, engine) == CL_SUCCESS) {
+            *report_out = report;
+            cli_scan_report_set_target(report, filename);
+            cli_scan_report_finish(report, NULL, CL_ENULLARG, CL_VERDICT_NOTHING_FOUND, NULL);
+        }
+        return CL_ENULLARG;
+    }
+
+    fname = cli_to_utf8_maybe_alloc(filename);
+
+    if (!fname) {
+        if (NULL != report_out) {
+            if (cli_scan_report_create(&report, engine) == CL_SUCCESS) {
+                *report_out = report;
+                cli_scan_report_set_target(report, filename);
+                cli_scan_report_finish(report, NULL, CL_EARG, CL_VERDICT_NOTHING_FOUND, NULL);
+            }
+        }
+        return CL_EARG;
+    }
+
+    if ((fd = safe_open(fname, O_RDONLY | O_BINARY)) == -1) {
+        int open_errno = errno;
+
+        if (NULL != report_out) {
+            if (cli_scan_report_create(&report, engine) == CL_SUCCESS) {
+                *report_out = report;
+                cli_scan_report_set_target(report, filename);
+                cli_scan_report_finish(report, NULL, open_errno == EACCES ? CL_EACCES : CL_EOPEN,
+                                       CL_VERDICT_NOTHING_FOUND, NULL);
+            }
+        }
+        if (fname != filename)
+            free((char *)fname);
+        if (open_errno == EACCES) {
+            return CL_EACCES;
+        } else {
+            return CL_EOPEN;
+        }
+    }
+
+    if (fname != filename)
+        free((char *)fname);
+
+    ret = cli_scandesc_ex2_with_temporary_bytes(
+        fd,
+        filename,
+        verdict_out,
+        last_alert_out,
+        scanned_out,
+        engine,
+        scanoptions,
+        context,
+        hash_hint,
+        hash_out,
+        hash_alg,
+        file_type_hint,
+        file_type_out,
+        temporary_bytes_reserved,
+        report_out);
+
+    if (close(fd) != 0) {
+        cli_scan_report_note_post_scan_failure(
+            (NULL != report_out) ? *report_out : NULL,
+            CL_EREAD,
+            "input descriptor could not be closed");
+        ret = cli_merge_cleanup_status(ret, CL_EREAD);
+    }
+
+    return ret;
+}
+
+cl_error_t cli_scanfile_ex2_with_temporary_bytes(
+    const char *filename,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const char *hash_hint,
+    char **hash_out,
+    const char *hash_alg,
+    const char *file_type_hint,
+    char **file_type_out,
+    uint64_t temporary_bytes_reserved,
+    cl_scan_report_t **report_out)
+{
+    return scanfile_ex2_with_temporary_bytes(
+        filename,
+        verdict_out,
+        last_alert_out,
+        scanned_out,
+        engine,
+        scanoptions,
+        context,
+        hash_hint,
+        hash_out,
+        hash_alg,
+        file_type_hint,
+        file_type_out,
+        temporary_bytes_reserved,
+        report_out);
 }
 
 cl_error_t cl_scanfile_ex2(
@@ -8658,45 +14353,7 @@ cl_error_t cl_scanfile_ex2(
     char **file_type_out,
     cl_scan_report_t **report_out)
 {
-    int fd;
-    cl_error_t ret;
-    cl_scan_report_t *report = NULL;
-    const char *fname        = cli_to_utf8_maybe_alloc(filename);
-
-    if (NULL != report_out)
-        *report_out = NULL;
-
-    if (!fname) {
-        if (NULL != report_out) {
-            if (cli_scan_report_create(&report, engine) == CL_SUCCESS) {
-                *report_out = report;
-                cli_scan_report_set_target(report, filename);
-                cli_scan_report_finish(report, NULL, CL_EARG, CL_VERDICT_NOTHING_FOUND, NULL);
-            }
-        }
-        return CL_EARG;
-    }
-
-    if ((fd = safe_open(fname, O_RDONLY | O_BINARY)) == -1) {
-        if (NULL != report_out) {
-            if (cli_scan_report_create(&report, engine) == CL_SUCCESS) {
-                *report_out = report;
-                cli_scan_report_set_target(report, filename);
-                cli_scan_report_finish(report, NULL, errno == EACCES ? CL_EACCES : CL_EOPEN, CL_VERDICT_NOTHING_FOUND, NULL);
-            }
-        }
-        if (errno == EACCES) {
-            return CL_EACCES;
-        } else {
-            return CL_EOPEN;
-        }
-    }
-
-    if (fname != filename)
-        free((char *)fname);
-
-    ret = cl_scandesc_ex2(
-        fd,
+    return scanfile_ex2_with_temporary_bytes(
         filename,
         verdict_out,
         last_alert_out,
@@ -8709,18 +14366,8 @@ cl_error_t cl_scanfile_ex2(
         hash_alg,
         file_type_hint,
         file_type_out,
+        0,
         report_out);
-
-    if (close(fd) != 0) {
-        cli_scan_report_note_post_scan_failure(
-            (NULL != report_out) ? *report_out : NULL,
-            CL_EREAD,
-            "input descriptor could not be closed");
-        if ((ret == CL_SUCCESS) || (ret == CL_VERIFIED))
-            ret = CL_EREAD;
-    }
-
-    return ret;
 }
 
 cl_error_t cl_scanfile_ex(

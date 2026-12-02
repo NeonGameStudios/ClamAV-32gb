@@ -1,0 +1,63 @@
+{
+  "record_type": "read-only Sonic1/R2-container admission snapshot",
+  "date": "2026-10-08",
+  "scope": {
+    "host": "sonic1",
+    "login_profile": "sonic1-camera-key",
+    "collection": "MCP-SSH read-only diagnostics",
+    "qualification_result": false,
+    "workload_started": false,
+    "host_or_container_state_changed": false,
+    "note": "Transient safety snapshot only; not qualification evidence or a reusable admission pass."
+  },
+  "container": {
+    "name": "clamav-fmap-abi-fix-r1-pcre-20261008",
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "state": "running",
+    "observed_process": "sleep infinity only",
+    "mounts": [
+      {
+        "source": "/tmp/clamav-qualification-disk-lv-v1",
+        "destination": "/qualification",
+        "read_write": false,
+        "propagation": "rprivate"
+      },
+      {
+        "source": "/tmp/clamav-qualification-disk-lv-v1/clamav-fmap-abi-fix-r1-pcre-20261008",
+        "destination": "/evidence",
+        "read_write": true,
+        "propagation": "rprivate"
+      }
+    ],
+    "cgroup_v2_memory": {
+      "current_bytes": 26074861568,
+      "maximum_bytes": 51539607552,
+      "file_bytes": 26022940672,
+      "active_file_bytes": 25196498944,
+      "anonymous_bytes": 196608,
+      "shared_memory_bytes": 469757952
+    }
+  },
+  "host": {
+    "memory_total_bytes": 66800082944,
+    "memory_available_bytes": 61472346112,
+    "swap_total_bytes": 0,
+    "swap_used_bytes": 0,
+    "qualification_filesystem": {
+      "mount": "/tmp/clamav-qualification-disk-lv-v1",
+      "device": "/dev/mapper/ubuntu--vg-clamav_qualification_v1",
+      "size_bytes": 474991255552,
+      "used_bytes": 242739277824,
+      "available_bytes": 211877433344
+    }
+  },
+  "admission_check": {
+    "required_effective_available_kib": 50331648,
+    "effective_available_kib": 24867916,
+    "shortfall_kib": 25463732,
+    "calculation": "min(host MemAvailable, max(0, cgroup memory.max - memory.current)); integer KiB, matching largefile_host_preflight.sh",
+    "result": "fail",
+    "reason": "The running R2 container has only 24,867,916 KiB effective headroom at this snapshot, below the fixed 48-GiB admission requirement."
+  }
+}

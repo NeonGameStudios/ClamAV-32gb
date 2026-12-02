@@ -70,11 +70,17 @@ static pthread_t probe_th;
 
 static int cpool_addunix(char *path)
 {
+    size_t path_len;
     struct sockaddr_un *srv;
     struct CP_ENTRY *cpe = &cp->pool[cp->entries - 1];
 
     if (!cli_is_abspath(path)) {
         logg(LOGG_ERROR, "Unix clamd socket must be an absolute path\n");
+        return 1;
+    }
+    path_len = strlen(path);
+    if (path_len >= sizeof(srv->sun_path)) {
+        logg(LOGG_ERROR, "Unix clamd socket path is too long\n");
         return 1;
     }
     if (!(srv = (struct sockaddr_un *)malloc(sizeof(*srv)))) {
@@ -83,8 +89,7 @@ static int cpool_addunix(char *path)
     }
 
     srv->sun_family = AF_UNIX;
-    strncpy(srv->sun_path, path, sizeof(srv->sun_path));
-    srv->sun_path[sizeof(srv->sun_path) - 1] = '\0';
+    memcpy(srv->sun_path, path, path_len + 1);
     cpe->type                                = 0;
     cpe->dead                                = 1;
     cpe->local                               = 1;
@@ -204,14 +209,14 @@ static void *cpool_mon(_UNUSED_ void *v)
     return NULL;
 }
 
-void cpool_init(struct optstruct *opts)
+int cpool_init(struct optstruct *opts)
 {
     const struct optstruct *opt;
     int failed = 0;
 
     if (!(cp = calloc(sizeof(*cp), 1))) {
         logg(LOGG_ERROR, "Out of memory while initializing the connection pool");
-        return;
+        return 1;
     }
 
     cp->local_cpe = NULL;
@@ -220,7 +225,7 @@ void cpool_init(struct optstruct *opts)
         while (opt) {
             char *socktype = opt->strarg;
 
-            if (addslot()) return;
+            if (addslot()) return 1;
             if (!strncasecmp(socktype, "unix:", 5)) {
                 failed = cpool_addunix(socktype + 5);
             } else if (!strncasecmp(socktype, "tcp:", 4)) {
@@ -239,18 +244,24 @@ void cpool_init(struct optstruct *opts)
         }
         if (failed) {
             cpool_free();
-            return;
+            return 1;
         }
     }
 
     if (!cp->entries) {
         logg(LOGG_ERROR, "No ClamdSocket specified\n");
         cpool_free();
-        return;
+        return 1;
     }
     quitting = 0;
-    pthread_create(&probe_th, NULL, cpool_mon, NULL);
+    if (pthread_create(&probe_th, NULL, cpool_mon, NULL) != 0) {
+        logg(LOGG_ERROR, "Failed to start the connection-pool monitor thread\n");
+        quitting = 1;
+        cpool_free();
+        return 1;
+    }
     srand(time(NULL));
+    return 0;
 }
 
 void cpool_free(void)

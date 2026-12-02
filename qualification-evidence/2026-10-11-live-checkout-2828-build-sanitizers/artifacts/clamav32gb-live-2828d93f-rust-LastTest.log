@@ -1,0 +1,852 @@
+Start testing: Oct 11 15:31 UTC
+----------------------------------------------------------
+28/32 Testing: libclamav_rust
+28/32 Test: libclamav_rust
+Command: "/usr/bin/cmake" "-E" "env" "RUSTUP_SKIP_SELF_UPDATE=1" "RUSTUP_TOOLCHAIN=nightly-2026-10-03-x86_64-unknown-linux-gnu" "CARGO_CMD=test" "CARGO_TARGET_DIR=/workspace/builds/rust-native-asan" "RUSTFLAGS=-Zsanitizer=address" "RUSTC=/src/build/bin/rustc" "/src/build/bin/cargo" "test" "--locked" "--target" "x86_64-unknown-linux-gnu" "--release" "--target-dir" "/workspace/builds/rust-native-asan" "--color" "always"
+Directory: /workspace/source/libclamav_rust
+"libclamav_rust" start time: Oct 11 15:31 UTC
+Output:
+----------------------------------------------------------
+[1m[33mwarning[0m[1m: virtual workspace defaulting to `resolver = "1"` despite one or more workspace members being on edition 2021 which implies `resolver = "2"`[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: to keep the current resolver, specify `workspace.resolver = "1"` in the workspace root's manifest
+  [1m[94m= [0m[1mnote[0m: to use the edition 2021 resolver, specify `workspace.resolver = "2"` in the workspace root's manifest
+  [1m[94m= [0m[1mnote[0m: for more details see https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions
+[1m[33mwarning[0m[1m: `package.homepage` is redundant with `package.repository`[0m
+  [1m[94m--> [0mlibclamav_rust/delharc/Cargo.toml:9:12
+   [1m[94m|[0m
+[1m[94m 9[0m [1m[94m|[0m homepage = "https://github.com/royaltm/rust-delharc"
+   [1m[94m|[0m            [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m10[0m [1m[94m|[0m repository = "https://github.com/royaltm/rust-delharc"
+   [1m[94m|[0m              [1m[94m-----------------------------------------[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `cargo::redundant_homepage` is set to `warn` by default
+[1m[96mhelp[0m: consider removing `package.homepage`
+[1m[33mwarning[0m: `delharc` (manifest) generated 1 warning
+[1m[33mwarning[0m[1m: unused import: `crate::fsshttpb::data::exguid::ExGuid`[0m
+ [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:3:5
+  [1m[94m|[0m
+[1m[94m3[0m [1m[94m|[0m use crate::fsshttpb::data::exguid::ExGuid;
+  [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: fields `guid` and `serial` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data/serial_number.rs:12:9
+   [1m[94m|[0m
+[1m[94m11[0m [1m[94m|[0m pub struct SerialNumber {
+   [1m[94m|[0m            [1m[94m------------[0m [1m[94mfields in this struct[0m
+[1m[94m12[0m [1m[94m|[0m     pub guid: Guid,
+   [1m[94m|[0m         [1m[33m^^^^[0m
+[1m[94m13[0m [1m[94m|[0m     pub serial: u64,
+   [1m[94m|[0m         [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `SerialNumber` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: fields `compound` and `length` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data/stream_object.rs:14:9
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m pub struct ObjectHeader {
+   [1m[94m|[0m            [1m[94m------------[0m [1m[94mfields in this struct[0m
+[1m[94m14[0m [1m[94m|[0m     pub compound: bool,
+   [1m[94m|[0m         [1m[33m^^^^^^^^[0m
+[1m[94m15[0m [1m[94m|[0m     pub object_type: ObjectType,
+[1m[94m16[0m [1m[94m|[0m     pub length: u64,
+   [1m[94m|[0m         [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `id`, `size`, `chunk_reference`, and `data` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:30:16
+   [1m[94m|[0m
+[1m[94m29[0m [1m[94m|[0m pub(crate) struct DataElementFragment {
+   [1m[94m|[0m                   [1m[94m-------------------[0m [1m[94mfields in this struct[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) id: ExGuid,
+   [1m[94m|[0m                [1m[33m^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) size: u64,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) chunk_reference: DataElementFragmentChunkReference,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) data: ReaderBlob,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `DataElementFragment` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `offset` and `length` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:38:16
+   [1m[94m|[0m
+[1m[94m37[0m [1m[94m|[0m pub(crate) struct DataElementFragmentChunkReference {
+   [1m[94m|[0m                   [1m[94m---------------------------------[0m [1m[94mfields in this struct[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) offset: u64,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+[1m[94m39[0m [1m[94m|[0m     pub(crate) length: u64,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `DataElementFragmentChunkReference` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `metadata` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:22:16
+   [1m[94m|[0m
+[1m[94m20[0m [1m[94m|[0m pub(crate) struct ObjectGroup {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfield in this struct[0m
+[1m[94m21[0m [1m[94m|[0m     pub(crate) declarations: Vec<ObjectGroupDeclaration>,
+[1m[94m22[0m [1m[94m|[0m     pub(crate) metadata: Vec<ObjectGroupMetadata>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectGroup` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `blob_id` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:42:9
+   [1m[94m|[0m
+[1m[94m40[0m [1m[94m|[0m     Blob {
+   [1m[94m|[0m     [1m[94m----[0m [1m[94mfield in this variant[0m
+[1m[94m41[0m [1m[94m|[0m         object_id: ExGuid,
+[1m[94m42[0m [1m[94m|[0m         blob_id: ExGuid,
+   [1m[94m|[0m         [1m[33m^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectGroupDeclaration` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `change_frequency` is never read[0m
+   [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:167:16
+    [1m[94m|[0m
+[1m[94m166[0m [1m[94m|[0m pub(crate) struct ObjectGroupMetadata {
+    [1m[94m|[0m                   [1m[94m-------------------[0m [1m[94mfield in this struct[0m
+[1m[94m167[0m [1m[94m|[0m     pub(crate) change_frequency: ObjectChangeFrequency,
+    [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `ObjectGroupMetadata` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:57:16
+   [1m[94m|[0m
+[1m[94m55[0m [1m[94m|[0m pub(crate) struct StorageIndexManifestMapping {
+   [1m[94m|[0m                   [1m[94m---------------------------[0m [1m[94mfield in this struct[0m
+[1m[94m56[0m [1m[94m|[0m     pub(crate) mapping_id: ExGuid,
+[1m[94m57[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexManifestMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:65:16
+   [1m[94m|[0m
+[1m[94m62[0m [1m[94m|[0m pub(crate) struct StorageIndexCellMapping {
+   [1m[94m|[0m                   [1m[94m-----------------------[0m [1m[94mfield in this struct[0m
+[1m[94m...[0m
+[1m[94m65[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexCellMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:72:16
+   [1m[94m|[0m
+[1m[94m70[0m [1m[94m|[0m pub(crate) struct StorageIndexRevisionMapping {
+   [1m[94m|[0m                   [1m[94m---------------------------[0m [1m[94mfield in this struct[0m
+[1m[94m71[0m [1m[94m|[0m     pub(crate) revision_mapping: ExGuid,
+[1m[94m72[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexRevisionMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `file_type`, `file`, `legacy_file_version`, and `file_format` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/packaging.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct OneStorePackaging {
+   [1m[94m|[0m                   [1m[94m-----------------[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) file_type: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) file: Guid,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) legacy_file_version: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) file_format: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `OneStorePackaging` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `0` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property/time.rs:36:29
+   [1m[94m|[0m
+[1m[94m36[0m [1m[94m|[0m pub(crate) struct Timestamp(u64);
+   [1m[94m|[0m                   [1m[94m---------[0m [1m[33m^^^[0m
+   [1m[94m|[0m                   [1m[94m|[0m
+   [1m[94m|[0m                   [1m[94mfield in this struct[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: consider removing this field
+   [1m[94m= [0m[1mnote[0m: `Timestamp` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/embedded_file_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) picture_container: Option<ExGuid>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) is_layout_size_set_by_user: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) text: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) text_language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m26[0m [1m[94m|[0m     pub(crate) layout_alignment_in_parent: Option<LayoutAlignment>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) layout_alignment_self: Option<LayoutAlignment>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) source_path: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) file_type: FileType,
+[1m[94m32[0m [1m[94m|[0m     pub(crate) picture_width: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) picture_height: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) recording_duration: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `last_modified`, `is_layout_size_set_by_user`, and `language_code` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/image_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m22[0m [1m[94m|[0m     pub(crate) is_layout_size_set_by_user: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `created_at` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/note_tag_container.rs:26:16
+   [1m[94m|[0m
+[1m[94m24[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) definition: Option<ExGuid>,
+[1m[94m26[0m [1m[94m|[0m     pub(crate) created_at: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `last_modified` and `language_code` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/number_list_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_element_node.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) created_at: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) author_original: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) author_most_recent: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+[1m[94m26[0m [1m[94m|[0m     pub(crate) is_deletable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) is_selectable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m28[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_group.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) layout_tight_alignment: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) is_deletable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m34[0m [1m[94m|[0m     pub(crate) is_title_date: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m35[0m [1m[94m|[0m     pub(crate) is_selectable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m36[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) is_read_only: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) descendants_cannot_be_moved: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m39[0m [1m[94m|[0m     pub(crate) tight_layout: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `entity_guid`, `cached_title`, `schema_revision_in_order_to_read`, `schema_revision_in_order_to_write`, `created_at`, and `is_deleted` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_metadata.rs:15:16
+   [1m[94m|[0m
+[1m[94m14[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m15[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) cached_title: String,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_read: Option<u32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_write: Option<u32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) page_level: i32,
+[1m[94m20[0m [1m[94m|[0m     pub(crate) created_at: Timestamp,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m21[0m [1m[94m|[0m     pub(crate) is_deleted: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) cached_title: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) orientation_portrait: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) page_width: Option<f32>,  // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) page_height: Option<f32>, // FIXME: Force this?
+[1m[94m26[0m [1m[94m|[0m     pub(crate) page_margin_origin_x: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) page_margin_origin_y: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m28[0m [1m[94m|[0m     pub(crate) page_margin_left: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^[0m
+[1m[94m29[0m [1m[94m|[0m     pub(crate) page_margin_right: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) page_margin_top: Option<f32>,  // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) page_margin_bottom: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) page_size: PageSize,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `entity_guid`, `page_metadata`, and `created_at` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_series_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) page_spaces: Vec<CellId>,
+[1m[94m21[0m [1m[94m|[0m     pub(crate) page_metadata: Vec<ExGuid>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m22[0m [1m[94m|[0m     pub(crate) created_at: Option<Timestamp>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `hyperlink_protected` and `hidden` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/paragraph_style_object.rs:37:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m...[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) hyperlink_protected: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) hidden: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/rich_text_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified_time: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) tight_layout: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) is_title_time: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) is_boiler_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) is_title_date: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m36[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `schema_revision_in_order_to_read` and `schema_revision_in_order_to_write` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/section_metadata_node.rs:14:16
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m14[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_read: u32,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m15[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_write: u32,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `context_id`, `entity_guid`, and `created_at` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/section_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) context_id: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) page_series: Vec<ExGuid>,
+[1m[94m20[0m [1m[94m|[0m     pub(crate) created_at: Timestamp,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_cell_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_row_node.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified_time` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/title_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified_time: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `header` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:25:5
+   [1m[94m|[0m
+[1m[94m23[0m [1m[94m|[0m pub(crate) struct OneStore<'a> {
+   [1m[94m|[0m                   [1m[94m--------[0m [1m[94mfield in this struct[0m
+[1m[94m24[0m [1m[94m|[0m     schema: Guid,
+[1m[94m25[0m [1m[94m|[0m     header: StoreHeader,
+   [1m[94m|[0m     [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `OneStore` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `file_identity`, `ancestor_identity`, `last_code_version_that_wrote_to_it`, and `file_name_crc` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/header.rs:16:5
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct StoreHeader {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     file_identity: Guid,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     ancestor_identity: Guid,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     last_code_version_that_wrote_to_it: Option<u32>,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     file_name_crc: u32,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StoreHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `id` and `context` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/object_space.rs:24:5
+   [1m[94m|[0m
+[1m[94m23[0m [1m[94m|[0m pub(crate) struct ObjectSpace<'a> {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfields in this struct[0m
+[1m[94m24[0m [1m[94m|[0m     id: ExGuid,
+   [1m[94m|[0m     [1m[33m^^[0m
+[1m[94m25[0m [1m[94m|[0m     context: ExGuid,
+   [1m[94m|[0m     [1m[33m^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectSpace` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `0` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/types/property.rs:21:16
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m     ContextIds(u32),
+   [1m[94m|[0m     [1m[94m----------[0m [1m[33m^^^[0m
+   [1m[94m|[0m     [1m[94m|[0m
+   [1m[94m|[0m     [1m[94mfield in this variant[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `PropertyValue` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+[1m[96mhelp[0m: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   [1m[94m|[0m
+[1m[94m21[0m [91m- [0m    ContextIds([91mu32[0m),
+[1m[94m21[0m [92m+ [0m    ContextIds([92m()[0m),
+   [1m[94m|[0m
+
+[1m[33mwarning[0m[1m: associated function `parse` is never used[0m
+   [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/types/property.rs:115:19
+    [1m[94m|[0m
+[1m[94m 26[0m [1m[94m|[0m impl PropertyValue {
+    [1m[94m|[0m [1m[94m------------------[0m [1m[94massociated function in this implementation[0m
+[1m[94m...[0m
+[1m[94m115[0m [1m[94m|[0m     pub(crate) fn parse(property_id: PropertyId, reader: Reader) -> Result<PropertyValue> {
+    [1m[94m|[0m                   [1m[33m^^^^^[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's named elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:35:46
+   [1m[94m|[0m
+[1m[94m35[0m [1m[94m|[0m     pub(crate) fn data_root(&'a self) -> &'a ObjectSpace {
+   [1m[94m|[0m                              [1m[94m--[0m           [1m[94m--[0m [1m[33m^^^^^^^^^^^[0m [1m[33mthe same lifetime is hidden here[0m
+   [1m[94m|[0m                              [1m[94m|[0m            [1m[94m|[0m
+   [1m[94m|[0m                              [1m[94m|[0m            [1m[94mthe same lifetime is named here[0m
+   [1m[94m|[0m                              [1m[94mthe lifetime is named here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   [1m[94m= [0m[1mnote[0m: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+[1m[96mhelp[0m: consistently use `'a`
+   [1m[94m|[0m
+[1m[94m35[0m [1m[94m| [0m    pub(crate) fn data_root(&'a self) -> &'a ObjectSpace[92m<'a>[0m {
+   [1m[94m|[0m                                                         [92m++++[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's elided elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:44:36
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m|[0m pub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore> {
+   [1m[94m|[0m                                    [1m[33m^^^^^^^^^^^^^^^^^^[0m            [1m[33m^^^^^^^^[0m [1m[33mthe same lifetime is hidden here[0m
+   [1m[94m|[0m                                    [1m[33m|[0m
+   [1m[94m|[0m                                    [1m[33mthe lifetime is elided here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+[1m[96mhelp[0m: use `'_` for type paths
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m| [0mpub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore[92m<'_>[0m> {
+   [1m[94m|[0m                                                                          [92m++++[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's elided elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/object_space.rs:31:30
+   [1m[94m|[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object> {
+   [1m[94m|[0m                              [1m[33m^^^^^[0m                        [1m[33m^^^^^^^[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33m||[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33m|the same lifetime is hidden here[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33mthe same lifetime is elided here[0m
+   [1m[94m|[0m                              [1m[33mthe lifetime is elided here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+[1m[96mhelp[0m: use `'_` for type paths
+   [1m[94m|[0m
+[1m[94m31[0m [1m[94m| [0m    pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object[92m<'_>[0m> {
+   [1m[94m|[0m                                                                  [92m++++[0m
+
+[1m[33mwarning[0m: `onenote_parser` (lib) generated 39 warnings (run `cargo fix --lib -p onenote_parser` to apply 4 suggestions)
+[1m[92m   Compiling[0m clamav_rust v0.0.1 (/workspace/source/libclamav_rust)
+[1m[33mwarning[0m[1m: use of deprecated method `openssl::asn1::Asn1StringRef::as_utf8`: truncates at the first interior NUL byte; use `to_string` instead[0m
+   [1m[94m--> [0mlibclamav_rust/src/codesign.rs:664:50
+    [1m[94m|[0m
+[1m[94m664[0m [1m[94m|[0m         .and_then(|name_entry| name_entry.data().as_utf8().ok())
+    [1m[94m|[0m                                                  [1m[33m^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(deprecated)]` on by default
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:328:18
+    [1m[94m|[0m
+[1m[94m328[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:353:18
+    [1m[94m|[0m
+[1m[94m353[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:379:18
+    [1m[94m|[0m
+[1m[94m379[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:393:18
+    [1m[94m|[0m
+[1m[94m393[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:421:18
+    [1m[94m|[0m
+[1m[94m421[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:435:18
+    [1m[94m|[0m
+[1m[94m435[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:463:18
+    [1m[94m|[0m
+[1m[94m463[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:477:18
+    [1m[94m|[0m
+[1m[94m477[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: calls to `std::str::from_utf8` with an invalid literal always return an error[0m
+   [1m[94m--> [0mlibclamav_rust/src/ffi_util.rs:294:25
+    [1m[94m|[0m
+[1m[94m294[0m [1m[94m|[0m         if let Err(e) = std::str::from_utf8(b"\x80") {
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^^^^^^^^^^^^[0m[1m[94m-------[0m[1m[33m^[0m
+    [1m[94m|[0m                                             [1m[94m|[0m
+    [1m[94m|[0m                                             [1m[94mthe literal was valid UTF-8 up to the 0 bytes[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(invalid_from_utf8)]` on by default
+
+[1m[33mwarning[0m: `clamav_rust` (lib test) generated 10 warnings
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 19.29s
+[1m[92m     Running[0m unittests src/lib.rs (/workspace/builds/rust-native-asan/x86_64-unknown-linux-gnu/release/build/clamav_rust/1a26ae9251dcf6ef/out/clamav_rust-1a26ae9251dcf6ef)
+
+running 161 tests
+test alz::tests::alz_crc32_matches_known_payload ... ok
+test alz::tests::bzip2_complete_stream_consumes_exact_extent ... ok
+test alz::tests::deflate_error_preserves_output_produced_before_error ... ok
+test alz::tests::bzip2_trailing_compressed_bytes_are_rejected_after_scan ... ok
+test alz::tests::bzip2_error_preserves_output_produced_before_error ... ok
+test alz::tests::directory_payload_is_fail_visible_after_metadata ... ok
+test alz::tests::deflate_output_size_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::deflate_limit_uses_decompressed_size_not_header ... ok
+test alz::tests::exhausted_total_limit_does_not_record_unsupported_method ... ok
+test alz::tests::deflate_trailing_compressed_bytes_are_rejected_after_scan ... ok
+test alz::tests::exhausted_total_limit_skips_later_extraction ... ok
+test alz::tests::exhausted_total_limit_uses_stored_size_for_nocomp ... ok
+test alz::tests::extraction_error_does_not_stop_later_entries ... ok
+test alz::tests::invalid_payload_bounds_reports_metadata_before_parse_error ... ok
+test alz::tests::later_parse_error_preserves_earlier_extracted_entries ... ok
+test alz::tests::metadata_file_positions_are_one_based_and_include_skipped_entries ... ok
+test alz::tests::exhausted_total_limit_records_compressed_entry_with_zero_declared_size ... ok
+test alz::tests::queued_file_limit_allows_tiny_current_member ... ok
+test alz::tests::queued_file_limit_ignores_tiny_members ... ok
+test alz::tests::queued_file_limit_ignores_unsupported_entries ... ok
+test alz::tests::queued_file_limit_skips_later_extraction ... ok
+test alz::tests::queued_file_limit_does_not_trust_compressed_tiny_hint ... ok
+test alz::tests::queued_file_limit_stops_before_later_invalid_payload_bounds ... ok
+test alz::tests::reader_stream_path_preserves_member_output ... ok
+test alz::tests::reader_stream_path_requires_end_marker ... ok
+test alz::tests::reader_stream_preserves_in_range_header_read_failure ... ok
+test alz::tests::reader_stream_preserves_in_range_member_read_failure ... ok
+test alz::tests::stop_decision_preserves_earlier_extracted_entries ... ok
+test alz::tests::stop_decision_runs_for_directory_entries ... ok
+test alz::tests::stop_decision_stops_archive_traversal ... ok
+test alz::tests::stored_crc_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::stored_output_size_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::tiny_stored_file_bypasses_partial_size_budget ... ok
+test alz::tests::successful_empty_member_does_not_double_count_previous_output ... ok
+test alz::tests::total_limit_does_not_set_per_file_limit ... ok
+test alz::tests::total_limit_ignores_tiny_members ... ok
+test alz::tests::total_limit_uses_checked_remaining_budget ... ok
+test alz::tests::total_limit_skips_extraction_when_remaining_budget_is_tiny ... ok
+test alz::tests::trailing_bytes_after_end_marker_are_fail_visible ... ok
+test alz::tests::unsupported_method_is_recorded_for_scanner_admission ... ok
+test alz::tests::unsupported_method_with_invalid_payload_bounds_reports_parse_error ... ok
+test alz::tests::zero_compressed_deflate_member_is_parse_error ... ok
+test alz::tests::zero_compressed_nonzero_declared_size_is_parse_error ... ok
+test alz::tests::total_limit_records_compressed_entry_when_remaining_budget_is_tiny ... ok
+test cdiff::tests::cdiff_ffi_rejects_a_null_verifier ... ok
+test cdiff::tests::add_delete_exchange ... ok
+test cdiff::tests::delete_first_line ... ok
+test cdiff::tests::delete_last_line ... ok
+test cdiff::tests::delete_line_not_match ... ok
+test cdiff::tests::delete_out_of_bounds ... ok
+test cdiff::tests::exchange_first_line ... ok
+test cdiff::tests::delete_second_line ... ok
+test cdiff::tests::exchange_last_line ... ok
+test cdiff::tests::exchange_out_of_bounds ... ok
+test cdiff::tests::hash_reader_matches_sha256_without_whole_input_storage ... ok
+test cdiff::tests::get_hash_rejects_a_length_past_eof ... ok
+test cdiff::tests::malformed_command_remainder_is_fail_visible ... ok
+test cdiff::tests::exchange_second_line ... ok
+test cdiff::tests::parse_move_fail_eof ... ok
+test cdiff::tests::parse_move_fail_int ... ok
+test cdiff::tests::parse_move_works ... ok
+test cdiff::tests::process_lines_rejects_declared_body_size_mismatch ... ok
+test cdiff::tests::move_db ... ok
+test cdiff::tests::read_size_accepts_a_short_valid_header ... ok
+test cdiff::tests::script2cdiff_missing_hyphen ... ok
+test cdiff::tests::signature_footer_offset_rejects_a_short_file ... ok
+test codesign::tests::verifier_new_rejects_null_error_output ... ok
+test codesign::tests::bounded_file_rejects_individual_allocation_overflow ... ok
+test css_image_extract::tests::extract_data_image_gif ... ok
+test codesign::tests::malformed_signature_header_is_fail_visible ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_in_quotes ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_in_quotes_2 ... ok
+test css_image_extract::tests::extract_data_image_gif_in_quotes ... ok
+test ctx::tests::current_fmap_rejects_missing_recursion_stack ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_invalid_type ... ok
+test ctx::tests::current_fmap_rejects_recursion_level_outside_stack ... ok
+test cvd::tests::cvd_open_null_path_populates_error_output ... ok
+test cvd::tests::ffi_null_arguments_are_fail_visible ... ok
+test cvd::tests::from_file_rejects_creation_time_overflow ... ok
+test cvd::tests::time_getter_handles_pre_epoch_value ... ok
+test evidence::tests::evidence_mutations_reject_null_handles_with_errors ... ok
+test evidence::tests::evidence_queries_reject_null_handles ... ok
+test ffi_layout_tests::scan_context_ffi_layout_matches_c ... ok
+test ffi_layout_tests::widened_matcher_ffi_layout_matches_c ... ok
+test cvd::tests::unpack_to_propagates_archive_entry_failures ... ok
+test ffi_util::tests::basic ... ok
+test ffi_util::tests::size ... ok
+test fmap::tests::need_failure_is_reported_as_a_read_failure ... ok
+test fmap::tests::need_off_rejects_out_of_bounds_before_callback ... ok
+test fmap::tests::reader_copies_bounded_windows_and_releases_each_window ... ok
+test fmap::tests::reader_in_range_callback_failure_is_distinct_from_eof ... ok
+test fmap::tests::reader_never_requests_more_than_the_destination_buffer ... ok
+test fmap::tests::reader_rejects_negative_seek_without_changing_position ... ok
+test fmap::tests::reader_seek_end_uses_checked_map_length ... ok
+test fmap::tests::whole_input_rejects_oversized_maps_before_residency_request ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_null_error_output ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_invalid_image_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_short_output_before_decoding ... ok
+test fuzzy_hash::tests::fuzzy_hash_check_rejects_null_matcher_data ... ok
+test fuzzy_hash::tests::fuzzy_hash_check_rejects_null_state ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_accepts_valid_image ... ok
+test fuzzy_hash::tests::fuzzy_hash_load_rejects_null_map_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_load_rejects_null_signature_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_loads_multiple_metadata_records_for_one_hash ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_loads_and_finds_exact_image_hashes ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_matches_within_declared_hamming_distance ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_rejects_distance_above_hash_width ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_rejects_extra_signature_fields ... ok
+test fuzzy_hash::tests::fuzzy_hash_reader_rejects_null_scan_context_with_null_argument_status ... ok
+LibClamAV info: darkness
+LibClamAV Warning: my old
+LibClamAV Error: friend.
+test logging::tests::parse_move_works ... ok
+test logging::tests::log_messages_with_nul_are_sanitized ... ok
+test onenote::tests::from_bytes_rejects_modern_parse_failure_without_legacy_record ... ok
+test onenote::tests::from_bytes_rejects_truncated_legacy_attachment ... ok
+test onenote::tests::legacy_iterator_checked_payload_range ... ok
+test onenote::tests::legacy_reader_aborts_after_sink_begin_failure ... ok
+test onenote::tests::legacy_reader_aborts_after_sink_failure ... ok
+test onenote::tests::legacy_reader_contains_source_reader_panics_and_aborts_sink ... ok
+test onenote::tests::legacy_reader_does_not_scan_beyond_declared_length ... ok
+test onenote::tests::legacy_reader_handles_short_source_reads ... ok
+test onenote::tests::legacy_reader_preserves_source_read_failure ... ok
+test onenote::tests::legacy_reader_rejects_declared_length_before_fixed_prefix ... ok
+test onenote::tests::legacy_reader_rejects_eof_before_declared_file_length ... ok
+test onenote::tests::legacy_reader_retries_interrupted_reads ... ok
+test cdiff::tests::process_lines_rejects_overlong_command_line ... ok
+test onenote::tests::legacy_scan_borrows_attachment_bytes ... ok
+test onenote::tests::legacy_scan_rejects_truncated_attachment ... ok
+test onenote::tests::modern_reader_contains_source_reader_panics ... ok
+test onenote::tests::only_format_and_parse_failures_enter_legacy_fallback ... ok
+test onenote::tests::resource_failures_never_enter_legacy_fallback ... ok
+test onenote::tests::scan_bytes_rejects_modern_parse_failure_without_legacy_record ... ok
+test scanners::tests::alz_metadata_directory_limit_hard_failure_stops_with_terminal_status ... ok
+test scanners::tests::alz_metadata_directory_limit_success_continues ... ok
+test scanners::tests::alz_metadata_limit_failure_is_fail_visible ... ok
+test scanners::tests::alz_metadata_limit_hard_failure_stops_with_terminal_status ... ok
+test scanners::tests::alz_metadata_limit_success_continues ... ok
+test scanners::tests::alz_metadata_scan_format_error_stops ... ok
+test scanners::tests::alz_metadata_scan_hard_error_stops ... ok
+test scanners::tests::alz_metadata_scan_success_continues ... ok
+test scanners::tests::alz_metadata_scan_virus_stops ... ok
+test scanners::tests::alz_metadata_size_rejects_platform_overflow ... ok
+test scanners::tests::lha_member_range_rejects_truncation_and_overflow ... ok
+test scanners::tests::lha_output_chunk_rejects_decoder_overflow ... ok
+test scanners::tests::lha_pathname_admission_rejects_expansion_overflow ... ok
+test scanners::tests::onenote_fallback_is_limited_to_shared_magic_format_failures ... ok
+test scanners::tests::rust_context_error_status_preserves_failure_class ... ok
+test scanners::tests::rust_fmap_callback_failure_status_is_preserved ... ok
+test scanners::tests::rust_parser_status_reconciles_sticky_clean_completion ... ok
+test scanners::tests::rust_reader_timeout_status_is_preserved ... ok
+test scanners::tests::rust_spool_cleanup_status_is_fail_visible ... ok
+test scanners::tests::rust_spool_write_retries_interrupted_syscalls ... ok
+test scanners::tests::temp_spool_cleanup_rejects_replaced_path ... ok
+test scanners::tests::temp_spool_cleanup_reports_path_inspection_failure ... ok
+test sys::fmap_layout_tests::cl_fmap_layout_matches_c_contract ... ok
+test onenote::tests::legacy_reader_streams_attachment_chunks ... ok
+test util::tests::archive_metadata_filepos_rejects_narrowing ... ok
+LibClamAV Warning: err is NULL
+test util::tests::glob_null_error_output_is_fail_visible ... ok
+test util::tests::glob_pattern_errors_are_fail_visible ... ok
+LibClamAV Warning: err is NULL
+test util::tests::mkdir_null_error_output_is_fail_visible ... ok
+LibClamAV Warning: path is NULL
+test util::tests::mkdir_null_path_is_fail_visible ... ok
+test onenote::tests::legacy_reader_finds_marker_across_scan_window_boundary ... ok
+test onenote::tests::legacy_reader_finds_marker_after_scan_window ... ok
+
+test result: ok. 161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+<end of output>
+Test time =  19.59 sec
+----------------------------------------------------------
+Test Passed.
+"libclamav_rust" end time: Oct 11 15:31 UTC
+"libclamav_rust" time elapsed: 00:00:19
+----------------------------------------------------------
+
+End testing: Oct 11 15:31 UTC

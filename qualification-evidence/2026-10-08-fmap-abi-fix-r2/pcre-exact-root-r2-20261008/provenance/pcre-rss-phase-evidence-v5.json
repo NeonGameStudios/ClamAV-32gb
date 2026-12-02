@@ -1,0 +1,102 @@
+{
+  "proof_format_version": 5,
+  "evidence_type": "pcre-rss-phases",
+  "qualification_result": "pass",
+  "capability_kind": "matcher",
+  "capability_id": "pcre",
+  "source_manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+  "platform": "Linux-x86_64",
+  "budgets": {
+    "rss_budget_kb": 33554432,
+    "pcre_rss_budget_kb": 41943040,
+    "post_pcre_rss_budget_kb": 12582912
+  },
+  "identity": {
+    "source_manifest": {
+      "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/source-manifest.txt",
+      "sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938"
+    },
+    "build_identity": {
+      "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/build-identity-CMakeCache.txt",
+      "sha256": "eefff7052ec008e86d0de9ebedc5de485dd64ad8ebe9d1a865292dd10a913355"
+    }
+  },
+  "subject": {
+    "case_id": "matcher:pcre:full-subject-tail",
+    "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "expected_signature": "PcreZipTail32G.UNOFFICIAL",
+    "detected_signature": "PcreZipTail32G.UNOFFICIAL",
+    "expected_offset": 34359738091,
+    "detected_offset": 34359738091,
+    "completion": "DETECTION_TERMINATED",
+    "exit_code": 1
+  },
+  "continuation": {
+    "case_id": "matcher:pcre:full-subject-release",
+    "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "completion": "COMPLETE",
+    "exit_code": 0
+  },
+  "transition": {
+    "subject_released": true,
+    "deep_parse_started_after_release": true,
+    "phase_markers_are_runtime_events": true
+  },
+  "measurements": {
+    "strict_whole_workload_rss_cap_kb": 33554432,
+    "pcre_phase_rss_cap_kb": 41943040,
+    "post_pcre_rss_cap_kb_exclusive": 12582912,
+    "detection": {
+      "sample_count": 2604,
+      "whole_workload_peak_kb": 31731936,
+      "peak_phase": "pcre",
+      "peak_identity": {"object_id": 0, "recursion_level": 0, "subject_bytes": 34359738368},
+      "pcre_phase_peak_kb": 31731936,
+      "all_objects_post_pcre_peak_kb": 55076,
+      "temporary_peak_bytes": 0,
+      "oom_events_peak": 0,
+      "oom_kill_events_peak": 0
+    },
+    "continuation": {
+      "sample_count": 12232,
+      "whole_workload_peak_kb": 31686276,
+      "peak_phase": "pcre",
+      "peak_identity": {"object_id": 0, "recursion_level": 0, "subject_bytes": 34359738368},
+      "pcre_phase_peak_kb": 31686276,
+      "all_objects_post_pcre_peak_kb": 135072,
+      "all_objects_post_pcre_peak_identity": {"object_id": 2, "recursion_level": 2, "subject_bytes": 34359705207, "sequence": 10106},
+      "temporary_peak_bytes": 68719410414,
+      "temporary_budget_bytes": 68719476736,
+      "temporary_headroom_bytes": 66322,
+      "logical_bytes": 68719476384,
+      "matcher_bytes": 103104386304,
+      "skipped_operations": 0,
+      "oom_events_peak": 0,
+      "oom_kill_events_peak": 0
+    },
+    "detection_report_semantics_caveat": "The report pairs status=0/status_name=No viruses detected with verdict=2 and last_alert=PcreZipTail32G.UNOFFICIAL; the frozen verifier explicitly expects this combination. Preserve as a report-schema follow-up, not as a claim that the detection was clean."
+  },
+  "artifacts": [
+    {"role": "fixture", "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip", "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a"},
+    {"role": "scanner-binary", "path": "evidence/r02-fmap-pager-r2-20261008/release-build/clamscan/clamscan", "sha256": "ac7891ebf5349a1c74f0bc964312dce81fd5496ac29e89d834377f4d3a9679db"},
+    {"role": "execution-context-original", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/execution-context-original.json", "sha256": "53bb977dab625a64d1d3d1e199b85806b589a06c0c66054231eee4d2f9195cd9"},
+    {"role": "execution-context", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/execution-context-reconciled-v1.json", "sha256": "564796b6dc656f84520b1793fcf5c99f32c28fced51319d7c63dd2b2efcb93b2"},
+    {"role": "detection-container-id", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/detection-container.id", "sha256": "68cd3f53b9ec174261da4fc035d6b31c99d4c3fe4913d275bdb988e543acc591"},
+    {"role": "continuation-container-id", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/continuation-container.id", "sha256": "68cd3f53b9ec174261da4fc035d6b31c99d4c3fe4913d275bdb988e543acc591"},
+    {"role": "detection-config", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/detection-config.json", "sha256": "90f9fb8cebde1acd7eddc8b4d70c54894c2f3e2ab3a8db8a51e53218a671b4d0"},
+    {"role": "detection-database", "path": "qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-database.ldb", "sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a"},
+    {"role": "detection-rss-samples", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/detection-rss-samples.tsv", "sha256": "d9c14d7f3440458e1989f2ec39729b061e1c0b1a0b2f249bbb6f65f267f54125"},
+    {"role": "detection-scan-report", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/detection-scan-report.json", "sha256": "3f37016e1a99229267bbe65f6bfe532008b0ddb0ec8a730cf6aab65223807e9a"},
+    {"role": "detection-process-log", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/detection-process.log", "sha256": "af8e58c186406b14606b7d93a2059f17a5dfb6c1b7306ea11b350d46913e8f6c"},
+    {"role": "detection-resource-row", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/detection-resource.tsv", "sha256": "7c5070b8126147054b93ccb1dbf69ad3e7ecbe59bc2f0a6293d8146e22466017"},
+    {"role": "detection-phase-events", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/detection.phase", "sha256": "5ff7ea1673237c1debb5e805483872a86b575917ad51382e06e8b1373e927c20"},
+    {"role": "continuation-config", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/continuation-config.json", "sha256": "d28fb7bf9ac1f1f7cca280fa16926dde21ba745a9550685a4d3e3347fad5add0"},
+    {"role": "continuation-database", "path": "qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-database.ldb", "sha256": "8f77f5744a5e40bd0884b65aed246834347988c96b73fd356618bc8d56574480"},
+    {"role": "continuation-rss-samples", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/continuation-rss-samples.tsv", "sha256": "0d8f7a269aeb056119779c6107eee0f30ddc8f35f4e2ea1ca0352007be54a7c7"},
+    {"role": "continuation-scan-report", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/continuation-scan-report.json", "sha256": "7f63402628ba9aa9cf359d178f80c43cff48f8f49cc0fbae3fb1fc433d5b861f"},
+    {"role": "continuation-process-log", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/artifacts/continuation-process.log", "sha256": "8febd5bc3c8c91343f9044a5c91c9a9a3256c2faef05c7186707958b134d75d2"},
+    {"role": "continuation-resource-row", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/continuation-resource.tsv", "sha256": "48354ea22e98b06a709d400f03e843e9651dc5e501716e4df435bfe982d20d3d"},
+    {"role": "continuation-phase-events", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/continuation.phase", "sha256": "5f8d8142307f4e5213610ee6d9278986eaed89d4246d38ad4dd650bd0ede6732"},
+    {"role": "preflight", "path": "evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/preflight.json", "sha256": "92c54972cf22655061eb681a7606449f09442db061c5be865f770c999efd3ca1"}
+  ]
+}

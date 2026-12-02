@@ -14,6 +14,11 @@ if [ ! -f "$manifest" ]; then
     exit 1
 fi
 
+. "$root/tools/largefile_unsupported_allowlist.sh"
+if ! largefile_validate_unsupported_kind_rows "$manifest"; then
+    exit 1
+fi
+
 awk -F '\t' '
     NR == 1 {
         if (NF != 5 || $1 != "kind" || $2 != "id" || $3 != "status" ||
@@ -86,7 +91,7 @@ done
 
 # These are the build switches that can change which large-file ingress,
 # parser, matcher, or resource policy is present in the resulting binary.
-required_features='BYTECODE_RUNTIME LARGE_FILE_DEFAULTS MMAP_FOR_CROSSCOMPILING DISABLE_MPOOL ENABLE_FUZZ ENABLE_EXTERNAL_MSPACK ENABLE_JSON_SHARED ENABLE_APP ENABLE_MILTER ENABLE_CLAMONACC ENABLE_MAN_PAGES ENABLE_DOXYGEN ENABLE_EXAMPLES ENABLE_TESTS ENABLE_LIBCLAMAV_ONLY ENABLE_STATIC_LIB ENABLE_SHARED_LIB ENABLE_UNRAR ENABLE_SYSTEMD ENABLE_WERROR ENABLE_ALL_THE_WARNINGS ENABLE_DEBUG ENABLE_EXPERIMENTAL ENABLE_FRESHCLAM_DNS_FIX ENABLE_FRESHCLAM_NO_CACHE ENABLE_STRN_INTERNAL MAINTAINER_MODE OPTIMIZE'
+required_features='BYTECODE_RUNTIME LARGE_FILE_DEFAULTS LARGE_FILE_QUALIFICATION_TEST MMAP_FOR_CROSSCOMPILING DISABLE_MPOOL ENABLE_FUZZ ENABLE_EXTERNAL_MSPACK ENABLE_JSON_SHARED ENABLE_APP ENABLE_MILTER ENABLE_CLAMONACC ENABLE_MAN_PAGES ENABLE_DOXYGEN ENABLE_EXAMPLES ENABLE_TESTS ENABLE_LIBCLAMAV_ONLY ENABLE_STATIC_LIB ENABLE_SHARED_LIB ENABLE_UNRAR ENABLE_SYSTEMD ENABLE_WERROR ENABLE_ALL_THE_WARNINGS ENABLE_DEBUG ENABLE_EXPERIMENTAL ENABLE_FRESHCLAM_DNS_FIX ENABLE_FRESHCLAM_NO_CACHE ENABLE_STRN_INTERNAL MAINTAINER_MODE OPTIMIZE'
 for id in $required_features; do
     if ! awk -F '\t' -v wanted_id="$id" \
         '$1 == "feature" && $2 == wanted_id { found = 1 } END { exit !found }' "$manifest"; then
@@ -95,8 +100,7 @@ for id in $required_features; do
     fi
 done
 
-required_unsupported='macos-first-release aarch64-first-release autoit-ea06-script-over-1g autoit-ea05-output-over-4g bytecode-v1-over-4g dmg-blkx-metadata-over-64m egg-compat-member-over-1g egg-extra-field-over-1g elf-legacy-metadata-over-4g legacy-callback-over-1g image-fuzzy-over-contiguous-limit pdf-stream-over-4g script-normalization-over-4g vba-over-4g'
-for id in $required_unsupported; do
+for id in $largefile_required_unsupported_ids; do
     if ! awk -F '\t' -v wanted_id="$id" \
         '$1 == "unsupported" && $2 == wanted_id && $3 == "unsupported" { found = 1 } END { exit !found }' "$manifest"; then
         echo "capability manifest is missing deliberate unsupported feature ${id}" >&2

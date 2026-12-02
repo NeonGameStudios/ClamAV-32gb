@@ -190,6 +190,16 @@ static bool gif_range_within_map(const fmap_t *map, size_t offset, size_t length
     return map != NULL && offset <= map->len && length <= map->len - offset;
 }
 
+static size_t gif_readn(fmap_t *map, void *dst, size_t offset, size_t length)
+{
+    /* A fixed GIF structure that extends past EOF is malformed input, not an
+     * operational callback failure. Preserve CL_EREAD only when the complete
+     * requested range is available to the fmap callback. */
+    if (!gif_range_within_map(map, offset, length))
+        return 0;
+    return fmap_readn(map, dst, offset, length);
+}
+
 cl_error_t cli_parsegif(cli_ctx *ctx)
 {
     cl_error_t status = CL_SUCCESS;
@@ -208,17 +218,29 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
 
     if (NULL == ctx) {
         cli_dbgmsg("GIF: passed context was NULL\n");
-        status = CL_EARG;
+        status = CL_ENULLARG;
         goto done;
     }
     map = ctx->fmap;
 
-    /* A map shorter than the signature cannot be a confirmed GIF. Once the
-     * signature-sized range exists, a failed fmap read is an operational
-     * failure and must not become a clean non-GIF result. */
-    if (map->len < strlen("GIF"))
+    if (map == NULL) {
+        status      = gif_parse_error(ctx, "GIF input map is unavailable");
+        parse_error = true;
         goto done;
-    if (NULL == (signature = fmap_need_off(map, offset, strlen("GIF")))) {
+    }
+
+    /* A recognized GIF entry with fewer than three signature bytes is a
+     * malformed layer, not a clean non-GIF result. Once the signature-sized
+     * range exists, a failed fmap read is an operational failure and must not
+     * become a clean non-GIF result. */
+    if (map->len < strlen("GIF")) {
+        status      = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.TruncatedMagic");
+        parse_error = true;
+        goto done;
+    }
+    /* The signature is consumed immediately and is not retained across any
+     * later fmap operation, so do not pin its page for the whole parser. */
+    if (NULL == (signature = fmap_need_off_once(map, offset, strlen("GIF")))) {
         cli_dbgmsg("GIF: Can't read GIF magic bytes completely\n");
         status      = gif_read_status(ctx, (size_t)-1, strlen("GIF"), "Heuristics.Broken.Media.GIF.CantReadMagic");
         parse_error = true;
@@ -238,7 +260,7 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
         goto scan_overlay;
     }
     {
-        size_t bytes_read = fmap_readn(map, &version, offset, strlen("89a"));
+        size_t bytes_read = gif_readn(map, &version, offset, strlen("89a"));
         if (bytes_read != strlen("89a")) {
             cli_dbgmsg("GIF: Can't read GIF format version completely\n");
             status      = gif_read_status(ctx, bytes_read, strlen("89a"), "Heuristics.Broken.Media.GIF.TruncatedVersion");
@@ -251,11 +273,17 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
     version[3] = '\0';
     cli_dbgmsg("GIF: Version: %s\n", version);
 
+    if (memcmp(version, "87a", 3) != 0 && memcmp(version, "89a", 3) != 0) {
+        status      = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.InvalidVersion");
+        parse_error = true;
+        goto scan_overlay;
+    }
+
     /*
      * Read the Logical Screen Descriptor
      */
     {
-        size_t bytes_read = fmap_readn(map, &screen_desc, offset, sizeof(screen_desc));
+        size_t bytes_read = gif_readn(map, &screen_desc, offset, sizeof(screen_desc));
         if (bytes_read != sizeof(screen_desc)) {
             cli_errmsg("GIF: Can't read logical screen description, file truncated?\n");
             status      = gif_read_status(ctx, bytes_read, sizeof(screen_desc), "Heuristics.Broken.Media.GIF.TruncatedScreenDescriptor");
@@ -287,11 +315,17 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
     while (1) {
         uint8_t block_label = 0;
 
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "GIF block traversal reached the configured time limit");
+            goto scan_overlay;
+        }
+
         /*
          * Get the block label
          */
         {
-            size_t bytes_read = fmap_readn(map, &block_label, offset, sizeof(block_label));
+            size_t bytes_read = gif_readn(map, &block_label, offset, sizeof(block_label));
             if (bytes_read != sizeof(block_label)) {
                 if (have_image_data) {
                     cli_errmsg("GIF: Missing GIF trailer, file inspection is incomplete.\n");
@@ -317,10 +351,12 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
         switch (block_label) {
             case GIF_LABEL_EXTENSION_INTRODUCER: {
                 uint8_t extension_label = 0;
+                uint8_t expected_extension_block_size = 0;
+                const char *invalid_extension_block_size_reason = NULL;
                 cli_dbgmsg("GIF: Extension introducer:\n");
 
                 {
-                    size_t bytes_read = fmap_readn(map, &extension_label, offset, sizeof(extension_label));
+                    size_t bytes_read = gif_readn(map, &extension_label, offset, sizeof(extension_label));
                     if (bytes_read != sizeof(extension_label)) {
                         cli_errmsg("GIF: Failed to read the extension block label, file truncated?\n");
                         status      = gif_read_status(ctx, bytes_read, sizeof(extension_label), "Heuristics.Broken.Media.GIF.TruncatedExtension");
@@ -336,7 +372,7 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
                     /* The size of a graphic control extension block is fixed. */
                     struct gif_graphic_control_extension graphic_control_extension;
                     {
-                        size_t bytes_read = fmap_readn(map, &graphic_control_extension, offset, sizeof(graphic_control_extension));
+                        size_t bytes_read = gif_readn(map, &graphic_control_extension, offset, sizeof(graphic_control_extension));
                         if (bytes_read != sizeof(graphic_control_extension)) {
                             cli_errmsg("GIF: EOF in the graphic control extension, file truncated?\n");
                             status      = gif_read_status(ctx, bytes_read, sizeof(graphic_control_extension), "Heuristics.Broken.Media.GIF.TruncatedGraphicControlExtension");
@@ -344,30 +380,57 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
                             goto scan_overlay;
                         }
                     }
+
+                    /* The fixed payload is structurally confirmed only when
+                     * its declared data length and terminator agree with the
+                     * GIF grammar. Otherwise the following bytes cannot be
+                     * trusted as the next block boundary. */
+                    if (graphic_control_extension.block_size != 4) {
+                        status = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.InvalidGraphicControlBlockSize");
+                        parse_error = true;
+                        goto scan_overlay;
+                    }
+                    if (graphic_control_extension.block_terminator != GIF_BLOCK_TERMINATOR) {
+                        status = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.InvalidGraphicControlTerminator");
+                        parse_error = true;
+                        goto scan_overlay;
+                    }
                     offset += sizeof(graphic_control_extension);
                 } else {
                     switch (extension_label) {
                         case GIF_LABEL_GRAPHIC_PLAIN_TEXT_EXTENSION:
                             cli_dbgmsg("GIF:   Plain text extension\n");
+                            expected_extension_block_size = 12;
+                            invalid_extension_block_size_reason =
+                                "Heuristics.Broken.Media.GIF.InvalidPlainTextExtensionBlockSize";
                             break;
                         case GIF_LABEL_SPECIAL_COMMENT_EXTENSION:
                             cli_dbgmsg("GIF:   Special comment extension\n");
                             break;
                         case GIF_LABEL_SPECIAL_APP_EXTENSION:
                             cli_dbgmsg("GIF:   Special app extension\n");
+                            expected_extension_block_size = 11;
+                            invalid_extension_block_size_reason =
+                                "Heuristics.Broken.Media.GIF.InvalidApplicationExtensionBlockSize";
                             break;
                         default:
                             cli_dbgmsg("GIF:   Unfamiliar extension, label: 0x%x\n", extension_label);
                     }
 
                     while (1) {
+                        status = cli_checktimelimit(ctx);
+                        if (status != CL_SUCCESS) {
+                            cli_mark_scan_incomplete(ctx, "GIF extension traversal reached the configured time limit");
+                            goto scan_overlay;
+                        }
+
                         /*
                          * Skip over the extension and any sub-blocks,
                          * Try to read the block size for each sub-block to skip them.
                          */
                         uint8_t extension_block_size = 0;
                         {
-                            size_t bytes_read = fmap_readn(map, &extension_block_size, offset, sizeof(extension_block_size));
+                            size_t bytes_read = gif_readn(map, &extension_block_size, offset, sizeof(extension_block_size));
                             if (bytes_read != sizeof(extension_block_size)) {
                                 cli_errmsg("GIF: EOF while attempting to read the block size for an extension, file truncated?\n");
                                 status      = gif_read_status(ctx, bytes_read, sizeof(extension_block_size), "Heuristics.Broken.Media.GIF.TruncatedExtension");
@@ -375,6 +438,14 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
                                 goto scan_overlay;
                             }
                         }
+                        if (invalid_extension_block_size_reason &&
+                            extension_block_size != expected_extension_block_size) {
+                            status = gif_parse_error(ctx, invalid_extension_block_size_reason);
+                            parse_error = true;
+                            goto scan_overlay;
+                        }
+                        expected_extension_block_size = 0;
+                        invalid_extension_block_size_reason = NULL;
                         offset += sizeof(extension_block_size);
                         if (extension_block_size == GIF_BLOCK_TERMINATOR) {
                             cli_dbgmsg("GIF:     No more sub-blocks for this extension.\n");
@@ -397,10 +468,11 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
             case GIF_LABEL_GRAPHIC_IMAGE_DESCRIPTOR: {
                 struct gif_image_descriptor image_desc;
                 size_t local_color_table_size = 0;
+                uint8_t lzw_minimum_code_size = 0;
 
                 cli_dbgmsg("GIF: Found an image descriptor.\n");
                 {
-                    size_t bytes_read = fmap_readn(map, &image_desc, offset, sizeof(image_desc));
+                    size_t bytes_read = gif_readn(map, &image_desc, offset, sizeof(image_desc));
                     if (bytes_read != sizeof(image_desc)) {
                         cli_errmsg("GIF: Can't read image descriptor, file truncated?\n");
                         status      = gif_read_status(ctx, bytes_read, sizeof(image_desc), "Heuristics.Broken.Media.GIF.TruncatedImageDescriptor");
@@ -432,22 +504,37 @@ cl_error_t cli_parsegif(cli_ctx *ctx)
                 /*
                  * Parse the image data.
                  */
-                if (offset >= map->len) {
-                    cli_errmsg("GIF: EOF before the LZW minimum code size, file truncated?\n");
-                    status      = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.TruncatedImageData");
+                {
+                    size_t bytes_read = gif_readn(map, &lzw_minimum_code_size, offset, sizeof(lzw_minimum_code_size));
+                    if (bytes_read != sizeof(lzw_minimum_code_size)) {
+                        cli_errmsg("GIF: Can't read the LZW minimum code size, file truncated?\n");
+                        status      = gif_read_status(ctx, bytes_read, sizeof(lzw_minimum_code_size), "Heuristics.Broken.Media.GIF.TruncatedLzwMinimumCodeSize");
+                        parse_error = true;
+                        goto scan_overlay;
+                    }
+                }
+                if (lzw_minimum_code_size < 2 || lzw_minimum_code_size > 8) {
+                    cli_errmsg("GIF: Invalid LZW minimum code size: %u\n", (unsigned int)lzw_minimum_code_size);
+                    status      = gif_parse_error(ctx, "Heuristics.Broken.Media.GIF.InvalidLzwMinimumCodeSize");
                     parse_error = true;
                     goto scan_overlay;
                 }
-                offset++; /* Skip over the LZW Minimum Code Size uint8_t */
+                offset += sizeof(lzw_minimum_code_size);
 
                 while (1) {
+                    status = cli_checktimelimit(ctx);
+                    if (status != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "GIF image-data traversal reached the configured time limit");
+                        goto scan_overlay;
+                    }
+
                     /*
                      * Skip over the image data block(s).
                      * Try to read the block size for each image data sub-block to skip them.
                      */
                     uint8_t image_data_block_size = 0;
                     {
-                        size_t bytes_read = fmap_readn(map, &image_data_block_size, offset, sizeof(image_data_block_size));
+                        size_t bytes_read = gif_readn(map, &image_data_block_size, offset, sizeof(image_data_block_size));
                         if (bytes_read != sizeof(image_data_block_size)) {
                             cli_errmsg("GIF: EOF while attempting to read the block size for an image data block, file truncated?\n");
                             status      = gif_read_status(ctx, bytes_read, sizeof(image_data_block_size), "Heuristics.Broken.Media.GIF.TruncatedImageDataBlock");
@@ -497,12 +584,20 @@ scan_overlay:
         // Is there an overlay?
         if (offset < map->len) {
             cli_dbgmsg("GIF: Found extra data after the end of the GIF data stream: %zu bytes, we'll scan it!\n", map->len - offset);
+            if (ctx->engine == NULL) {
+                cli_mark_scan_incomplete(ctx, "GIF overlay scan requires an owning engine");
+                status = CL_ENULLARG;
+                goto done;
+            }
             status = cli_magic_scan_nested_fmap_type(map, offset, map->len - offset, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             goto done;
         }
     }
 
 done:
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
+
     if (parse_error && (status == CL_SUCCESS))
         status = CL_EPARSE;
 

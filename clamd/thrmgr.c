@@ -162,14 +162,15 @@ static void remove_frompools(threadpool_t *t)
     pthread_mutex_unlock(&pools_lock);
 }
 
-static void print_queue(int f, work_queue_t *queue, struct timeval *tv_now)
+static int print_queue(int f, work_queue_t *queue, struct timeval *tv_now)
 {
     long umin = LONG_MAX, umax = 0, usum = 0;
     unsigned invalids = 0, cnt = 0;
+    int write_error    = 0;
     work_item_t *q;
 
     if (!queue->head)
-        return;
+        return 0;
     for (q = queue->head; q; q = q->next) {
         long delta;
         delta = tv_now->tv_usec - q->time_queued.tv_usec;
@@ -185,13 +186,17 @@ static void print_queue(int f, work_queue_t *queue, struct timeval *tv_now)
         usum += delta;
         ++cnt;
     }
-    mdprintf(f, " min_wait: %.6f max_wait: %.6f avg_wait: %.6f",
-             umin / 1e6, umax / 1e6, usum / (1e6 * cnt));
+    if (mdprintf(f, " min_wait: %.6f max_wait: %.6f avg_wait: %.6f",
+                 umin / 1e6, umax / 1e6, usum / (1e6 * cnt)) < 0)
+        write_error = 1;
     if (invalids)
-        mdprintf(f, " (INVALID timestamps: %u)", invalids);
+        if (mdprintf(f, " (INVALID timestamps: %u)", invalids) < 0)
+            write_error = 1;
     if (cnt + invalids != (unsigned)queue->item_count)
-        mdprintf(f, " (ERROR: %u != %u)", cnt + invalids,
-                 (unsigned)queue->item_count);
+        if (mdprintf(f, " (ERROR: %u != %u)", cnt + invalids,
+                     (unsigned)queue->item_count) < 0)
+            write_error = 1;
+    return write_error ? -1 : 0;
 }
 
 int thrmgr_printstats(int f, char term)
@@ -203,9 +208,15 @@ int thrmgr_printstats(int f, char term)
     const struct cl_engine **seen = NULL;
     int has_libc_memstats         = 0;
 
+#define STATS_MDPRINTF(...)              \
+    do {                                  \
+        if (mdprintf(f, __VA_ARGS__) < 0) \
+            error_flag = 1;              \
+    } while (0)
+
     pthread_mutex_lock(&pools_lock);
     for (cnt = 0, l = pools; l; l = l->nxt) cnt++;
-    mdprintf(f, "POOLS: %u\n\n", cnt);
+    STATS_MDPRINTF("POOLS: %u\n\n", cnt);
     for (l = pools; l && !error_flag; l = l->nxt) {
         threadpool_t *pool = l->pool;
         const char *state;
@@ -214,7 +225,7 @@ int thrmgr_printstats(int f, char term)
         cnt = 0;
 
         if (!pool) {
-            mdprintf(f, "NULL\n\n");
+            STATS_MDPRINTF("NULL\n\n");
             continue;
         }
         /* now we can access desc->, knowing that they won't get freed
@@ -234,25 +245,26 @@ int thrmgr_printstats(int f, char term)
                 state = "??";
                 break;
         }
-        mdprintf(f, "STATE: %s %s\n", state, l->nxt ? "" : "PRIMARY");
-        mdprintf(f, "THREADS: live %u  idle %u max %u idle-timeout %u\n", pool->thr_alive, pool->thr_idle, pool->thr_max,
-                 pool->idle_timeout);
+        STATS_MDPRINTF("STATE: %s %s\n", state, l->nxt ? "" : "PRIMARY");
+        STATS_MDPRINTF("THREADS: live %u  idle %u max %u idle-timeout %u\n", pool->thr_alive, pool->thr_idle, pool->thr_max,
+                       pool->idle_timeout);
         /* TODO: show both queues */
-        mdprintf(f, "QUEUE: %u items", pool->single_queue->item_count + pool->bulk_queue->item_count);
+        STATS_MDPRINTF("QUEUE: %u items", pool->single_queue->item_count + pool->bulk_queue->item_count);
         gettimeofday(&tv_now, NULL);
-        print_queue(f, pool->bulk_queue, &tv_now);
-        print_queue(f, pool->single_queue, &tv_now);
-        mdprintf(f, "\n");
+        if (print_queue(f, pool->bulk_queue, &tv_now) < 0 ||
+            print_queue(f, pool->single_queue, &tv_now) < 0)
+            error_flag = 1;
+        STATS_MDPRINTF("\n");
         for (task = pool->tasks; task; task = task->nxt) {
             double delta;
             size_t used, total;
 
             delta = tv_now.tv_usec - task->tv.tv_usec;
             delta += (tv_now.tv_sec - task->tv.tv_sec) * 1000000.0;
-            mdprintf(f, "\t%s %f %s\n",
-                     task->command ? task->command : "N/A",
-                     delta / 1e6,
-                     task->filename ? task->filename : "");
+            STATS_MDPRINTF("\t%s %f %s\n",
+                           task->command ? task->command : "N/A",
+                           delta / 1e6,
+                           task->filename ? task->filename : "");
             if (task->engine) {
                 /* we usually have at most 2 engines so a linear
                  * search is good enough */
@@ -283,12 +295,16 @@ int thrmgr_printstats(int f, char term)
                 }
             }
         }
-        mdprintf(f, "\n");
+        STATS_MDPRINTF("\n");
     }
     free((void *)seen);
 #ifdef HAVE_MALLINFO
     {
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && __GLIBC_PREREQ(2, 33)
+        struct mallinfo2 inf = mallinfo2();
+#else
         struct mallinfo inf = mallinfo();
+#endif
         mem_heap            = inf.arena / (1024 * 1024.0);
         mem_mmap            = inf.hblkhd / (1024 * 1024.0);
         mem_used            = (inf.usmblks + inf.uordblks) / (1024 * 1024.0);
@@ -298,19 +314,20 @@ int thrmgr_printstats(int f, char term)
     }
 #endif
     if (error_flag) {
-        mdprintf(f, "ERROR: error encountered while formatting statistics\n");
+        STATS_MDPRINTF("ERROR: error encountered while formatting statistics\n");
     } else {
         if (has_libc_memstats)
-            mdprintf(f, "MEMSTATS: heap %.3fM mmap %.3fM used %.3fM free %.3fM releasable %.3fM pools %u pools_used %.3fM pools_total %.3fM\n",
-                     mem_heap, mem_mmap, mem_used, mem_free, mem_releasable, pool_cnt,
-                     pool_used / (1024 * 1024.0), pool_total / (1024 * 1024.0));
+            STATS_MDPRINTF("MEMSTATS: heap %.3fM mmap %.3fM used %.3fM free %.3fM releasable %.3fM pools %u pools_used %.3fM pools_total %.3fM\n",
+                           mem_heap, mem_mmap, mem_used, mem_free, mem_releasable, pool_cnt,
+                           pool_used / (1024 * 1024.0), pool_total / (1024 * 1024.0));
         else
-            mdprintf(f, "MEMSTATS: heap N/A mmap N/A used N/A free N/A releasable N/A pools %u pools_used %.3fM pools_total %.3fM\n",
-                     pool_cnt, pool_used / (1024 * 1024.0), pool_total / (1024 * 1024.0));
+            STATS_MDPRINTF("MEMSTATS: heap N/A mmap N/A used N/A free N/A releasable N/A pools %u pools_used %.3fM pools_total %.3fM\n",
+                           pool_cnt, pool_used / (1024 * 1024.0), pool_total / (1024 * 1024.0));
     }
-    mdprintf(f, "END%c", term);
+    STATS_MDPRINTF("END%c", term);
     pthread_mutex_unlock(&pools_lock);
-    return 0;
+#undef STATS_MDPRINTF
+    return error_flag ? -1 : 0;
 }
 
 void thrmgr_destroy(threadpool_t *threadpool)
@@ -408,7 +425,7 @@ threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void 
     size_t stacksize;
 #endif
 
-    if (max_threads <= 0) {
+    if (max_threads <= 0 || max_queue <= 0) {
         return NULL;
     }
 
@@ -435,9 +452,13 @@ threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void 
     threadpool->thr_alive     = 0;
     threadpool->thr_idle      = 0;
     threadpool->thr_multiscan = 0;
+    threadpool->reserved      = 0;
+    threadpool->reserved_bulk = 0;
     threadpool->idle_timeout  = idle_timeout;
     threadpool->handler       = handler;
     threadpool->tasks         = NULL;
+    threadpool->wakeup       = NULL;
+    threadpool->wakeup_data  = NULL;
 
     if (pthread_mutex_init(&(threadpool->pool_mutex), NULL)) {
         free(threadpool->single_queue);
@@ -606,9 +627,21 @@ static inline int thrmgr_contended(threadpool_t *pool, int bulk)
 {
     /* don't allow bulk items to exceed 50% of queue, so that
      * non-bulk items get a chance to be in the queue */
-    if (bulk && pool->bulk_queue->item_count >= pool->queue_max / 2)
+    if (bulk && pool->bulk_queue->item_count + pool->reserved_bulk >= pool->queue_max / 2)
         return 1;
-    return pool->bulk_queue->item_count + pool->single_queue->item_count + pool->thr_alive - pool->thr_idle >= pool->queue_max;
+    return pool->bulk_queue->item_count + pool->single_queue->item_count + pool->thr_alive - pool->thr_idle + pool->reserved >= pool->queue_max;
+}
+
+/* The reservation is consumed only when a reserved dispatch is committed.
+ * Restore it while pool_mutex is held if admission or worker creation fails,
+ * so another queued stream cannot be starved by a request that never entered
+ * the work queue. */
+static void thrmgr_restore_reservation_locked(threadpool_t *pool)
+{
+    pool->reserved++;
+    pool->reserved_bulk++;
+    pthread_cond_signal(&pool->queueable_single_cond);
+    pthread_cond_signal(&pool->queueable_bulk_cond);
 }
 
 /* when both queues have tasks, it will pick 4 items from the single queue,
@@ -663,6 +696,7 @@ static void *thrmgr_worker(void *arg)
     threadpool_t *threadpool = (threadpool_t *)arg;
     void *job_data;
     int retval, must_exit = FALSE, stats_inited = FALSE;
+    int job_completed = FALSE;
     struct timespec timeout;
 
     /* loop looking for work */
@@ -677,9 +711,13 @@ static void *thrmgr_worker(void *arg)
         }
         thrmgr_setactiveengine(NULL);
         thrmgr_setactivetask(NULL, IDLE_TASK);
+        threadpool->thr_idle++;
+        if (job_completed && threadpool->wakeup) {
+            threadpool->wakeup(threadpool->wakeup_data);
+            job_completed = FALSE;
+        }
         timeout.tv_sec  = time(NULL) + threadpool->idle_timeout;
         timeout.tv_nsec = 0;
-        threadpool->thr_idle++;
         while (((job_data = thrmgr_pop(threadpool)) == NULL) && (threadpool->state != POOL_EXIT)) {
             /* Sleep, awaiting wakeup */
             pthread_cond_signal(&threadpool->idle_cond);
@@ -701,6 +739,7 @@ static void *thrmgr_worker(void *arg)
         }
         if (job_data) {
             threadpool->handler(job_data);
+            job_completed = TRUE;
         } else if (must_exit) {
             break;
         }
@@ -724,10 +763,12 @@ static void *thrmgr_worker(void *arg)
     return NULL;
 }
 
-static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, int bulk)
+static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, int bulk, int reserved)
 {
     int ret = TRUE;
     pthread_t thr_id;
+    int active;
+    int reservation_consumed = FALSE;
 
     if (!threadpool) {
         return FALSE;
@@ -744,7 +785,22 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
         pthread_cond_t *queueable_cond;
         int items;
 
+        if (reserved) {
+            if (threadpool->reserved <= 0) {
+                ret = FALSE;
+                break;
+            }
+            threadpool->reserved--;
+            if (threadpool->reserved_bulk > 0)
+                threadpool->reserved_bulk--;
+            reservation_consumed = TRUE;
+        }
+
         if (threadpool->state != POOL_VALID) {
+            if (reservation_consumed) {
+                thrmgr_restore_reservation_locked(threadpool);
+                reservation_consumed = FALSE;
+            }
             ret = FALSE;
             break;
         }
@@ -757,28 +813,51 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
             queueable_cond = &threadpool->queueable_single_cond;
         }
 
-        while (thrmgr_contended(threadpool, bulk)) {
+        while (!reserved && thrmgr_contended(threadpool, bulk)) {
             logg(LOGG_DEBUG_NV, "THRMGR: contended, sleeping\n");
             pthread_cond_wait(queueable_cond, &threadpool->pool_mutex);
             logg(LOGG_DEBUG_NV, "THRMGR: contended, woken\n");
         }
 
+        /* Never publish a queued job unless there is already an idle worker
+         * or a newly created worker that can consume it.  The previous order
+         * accepted the job first, then treated pthread_create() failure as a
+         * successful dispatch, leaving the request queued forever. */
+        if (threadpool->thr_idle == 0 && threadpool->thr_alive < threadpool->thr_max) {
+            if (pthread_create(&thr_id, &(threadpool->pool_attr),
+                               thrmgr_worker, threadpool) != 0) {
+                logg(LOGG_ERROR, "pthread_create failed; dispatch rejected\n");
+                if (reservation_consumed) {
+                    thrmgr_restore_reservation_locked(threadpool);
+                    reservation_consumed = FALSE;
+                }
+                ret = FALSE;
+                break;
+            }
+            threadpool->thr_alive++;
+        }
+
         if (!work_queue_add(queue, user_data)) {
+            if (reservation_consumed) {
+                thrmgr_restore_reservation_locked(threadpool);
+                reservation_consumed = FALSE;
+            }
             ret = FALSE;
             break;
         }
 
         items = threadpool->single_queue->item_count + threadpool->bulk_queue->item_count;
-        if ((threadpool->thr_idle < items) &&
-            (threadpool->thr_alive < threadpool->thr_max)) {
-            /* Start a new thread */
-            if (pthread_create(&thr_id, &(threadpool->pool_attr),
-                               thrmgr_worker, threadpool) != 0) {
-                logg(LOGG_ERROR, "pthread_create failed\n");
-            } else {
-                threadpool->thr_alive++;
-            }
-        }
+        active = threadpool->thr_alive - threadpool->thr_idle;
+        if (active < 0)
+            active = 0;
+        /* Keep queue admission observable for the certified one-worker
+         * service profile. These counters are sampled while pool_mutex is
+         * held, immediately after the item is accepted, so a qualification
+         * run cannot claim contention merely because clients were launched
+         * concurrently. */
+        logg(LOGG_DEBUG_NV,
+             "THRMGR: dispatch accepted: active=%d queued=%d max_threads=%d max_queue=%d\n",
+             active, items, threadpool->thr_max, threadpool->queue_max);
         pthread_cond_signal(&(threadpool->pool_cond));
 
     } while (0);
@@ -792,7 +871,7 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
 
 int thrmgr_dispatch(threadpool_t *threadpool, void *user_data)
 {
-    return thrmgr_dispatch_internal(threadpool, user_data, 0);
+    return thrmgr_dispatch_internal(threadpool, user_data, 0, 0);
 }
 
 int thrmgr_group_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk)
@@ -804,13 +883,96 @@ int thrmgr_group_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *use
         logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
         pthread_mutex_unlock(&group->mutex);
     }
-    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk)) && group) {
+    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk, 0)) && group) {
         pthread_mutex_lock(&group->mutex);
         group->jobs--;
         logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
         pthread_mutex_unlock(&group->mutex);
     }
     return ret;
+}
+
+int thrmgr_group_dispatch_reserved(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk)
+{
+    int ret;
+
+    if (group) {
+        pthread_mutex_lock(&group->mutex);
+        group->jobs++;
+        logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
+        pthread_mutex_unlock(&group->mutex);
+    }
+    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk, 1)) && group) {
+        pthread_mutex_lock(&group->mutex);
+        group->jobs--;
+        logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
+        pthread_mutex_unlock(&group->mutex);
+    }
+    return ret;
+}
+
+int thrmgr_try_reserve(threadpool_t *threadpool)
+{
+    int active;
+    int queued;
+    int ret = FALSE;
+
+    if (!threadpool)
+        return FALSE;
+
+    if (pthread_mutex_lock(&threadpool->pool_mutex) != 0)
+        return FALSE;
+
+    active = threadpool->thr_alive - threadpool->thr_idle;
+    if (active < 0)
+        active = 0;
+    queued = threadpool->single_queue->item_count + threadpool->bulk_queue->item_count;
+    if (threadpool->state == POOL_VALID && active + queued + threadpool->reserved < threadpool->thr_max &&
+        active + queued + threadpool->reserved < threadpool->queue_max) {
+        threadpool->reserved++;
+        threadpool->reserved_bulk++;
+        ret = TRUE;
+    }
+
+    pthread_mutex_unlock(&threadpool->pool_mutex);
+    return ret;
+}
+
+void thrmgr_release_reservation(threadpool_t *threadpool)
+{
+    thrmgr_wakeup_fn wakeup;
+    void *wakeup_data;
+    int released = FALSE;
+
+    if (!threadpool)
+        return;
+
+    if (pthread_mutex_lock(&threadpool->pool_mutex) != 0)
+        return;
+    if (threadpool->reserved > 0) {
+        released = TRUE;
+        threadpool->reserved--;
+        if (threadpool->reserved_bulk > 0)
+            threadpool->reserved_bulk--;
+        pthread_cond_signal(&threadpool->queueable_single_cond);
+        pthread_cond_signal(&threadpool->queueable_bulk_cond);
+    }
+    wakeup      = threadpool->wakeup;
+    wakeup_data = threadpool->wakeup_data;
+    pthread_mutex_unlock(&threadpool->pool_mutex);
+    if (released && wakeup)
+        wakeup(wakeup_data);
+}
+
+void thrmgr_set_wakeup(threadpool_t *threadpool, thrmgr_wakeup_fn wakeup, void *data)
+{
+    if (!threadpool)
+        return;
+    if (pthread_mutex_lock(&threadpool->pool_mutex) != 0)
+        return;
+    threadpool->wakeup      = wakeup;
+    threadpool->wakeup_data = data;
+    pthread_mutex_unlock(&threadpool->pool_mutex);
 }
 
 /* returns

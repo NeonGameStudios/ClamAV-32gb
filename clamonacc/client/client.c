@@ -54,6 +54,7 @@
 
 // libclamav
 #include "clamav.h"
+#include "scan_report.h"
 #include "str.h"
 #include "others.h"
 
@@ -80,6 +81,89 @@ static cl_error_t onas_scan_status(int infected, int errors, cl_error_t report_s
     if (report_status != CL_SUCCESS)
         return report_status;
     return errors ? CL_ECREAT : CL_CLEAN;
+}
+
+static uint64_t onas_normalize_file_limit(uint64_t configured)
+{
+    if (configured == 0 || configured > CLI_MAX_LARGE_FILESIZE)
+        return CLI_MAX_LARGE_FILESIZE;
+
+    return configured;
+}
+
+static uint64_t onas_effective_file_limit(uint64_t maxstream, uint64_t sizelimit)
+{
+    maxstream = onas_normalize_file_limit(maxstream);
+    sizelimit = onas_normalize_file_limit(sizelimit);
+
+    return (maxstream < sizelimit) ? maxstream : sizelimit;
+}
+
+int onas_client_write_failure_report(FILE *stream, const char *target,
+                                     cl_error_t status, uint64_t root_size,
+                                     uint64_t effective_limit, uint64_t event_id)
+{
+    cl_scan_report_t *report = NULL;
+    cl_scan_report_limits_t limits;
+    char *json = NULL;
+    cl_error_t report_status = status;
+    const char *reason;
+    int result = 0;
+
+    if (stream == NULL)
+        return 0;
+
+    /* A timeout is an application abort in the on-access evidence contract;
+     * keep the transport-specific timeout visible in the human reason while
+     * giving the structured report its fail-closed completion classification.
+     * Never serialize a clean or detection-shaped fallback when the real
+     * daemon frame was not retained. */
+    if (report_status == CL_ETIMEOUT)
+        report_status = CL_BREAK;
+    else if (report_status == CL_SUCCESS || report_status == CL_CLEAN ||
+             report_status == CL_VIRUS)
+        report_status = CL_ERROR;
+
+    reason = (status == CL_ETIMEOUT) ? "OnAccessCurlTimeout" : cl_strerror(status);
+    memset(&limits, 0, sizeof(limits));
+    if (status == CL_EMAXSIZE)
+        limits.max_file_size = effective_limit;
+
+    if (cli_scan_report_create(&report, NULL) != CL_SUCCESS)
+        return -1;
+    cli_scan_report_set_target(report, target != NULL ? target : "FD");
+    cli_scan_report_finish(report, NULL, report_status,
+                           CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_set_fallback_details(report, root_size,
+                                         status == CL_EMAXSIZE ? &limits : NULL,
+                                         "CL_TYPE_BINARY_DATA", reason);
+    if (cl_scan_report_to_json(report, &json) != CL_SUCCESS) {
+        cl_scan_report_free(report);
+        return -1;
+    }
+
+    result = onas_write_scan_report(stream, json, strlen(json), event_id);
+
+    free(json);
+    cl_scan_report_free(report);
+    return result;
+}
+
+static int onas_expect_pong(CURL *curl, int64_t timeout)
+{
+    struct onas_rcvln rcv;
+    char *response = NULL;
+    int response_length;
+
+    onas_recvlninit(&rcv, curl, 0);
+    response_length = onas_recvln(&rcv, &response, NULL, timeout);
+    if (response_length != (int)sizeof("PONG") || response == NULL ||
+        memcmp(response, "PONG\0", sizeof("PONG")) != 0) {
+        logg(LOGG_DEBUG, "ClamClient: unexpected response from clamd to PING\n");
+        return -1;
+    }
+
+    return 0;
 }
 
 void onas_print_server_version(struct onas_context **ctx)
@@ -155,7 +239,8 @@ int onas_check_remote(struct onas_context **ctx, cl_error_t *err)
         }
 
 #ifndef ONAS_DEBUG
-        if (onas_sendln(curl, zPING, sizeof(zPING), timeout, NULL)) {
+        if (onas_sendln(curl, zPING, sizeof(zPING), timeout, NULL) ||
+            onas_expect_pong(curl, timeout)) {
             logg(LOGG_ERROR, "ClamClient: could not ping clamd, %s\n", curl_easy_strerror(curlcode));
             *err = CL_EARG;
             curl_easy_cleanup(curl);
@@ -250,7 +335,8 @@ int16_t onas_ping_clamd(struct onas_context **ctx)
         curlcode = curl_easy_perform(curl);
         if (CURLE_OK != curlcode) {
             logg(LOGG_DEBUG, "ClamClient: could not connect to clamd, %s\n", curl_easy_strerror(curlcode));
-        } else if (CURLE_OK == onas_sendln(curl, zPING, sizeof(zPING), timeout, NULL)) {
+        } else if (CURLE_OK == onas_sendln(curl, zPING, sizeof(zPING), timeout, NULL) &&
+                   onas_expect_pong(curl, timeout) == 0) {
 
             if (!optget((*ctx)->opts, "wait")->enabled) {
                 logg(LOGG_INFO, "PONG\n");
@@ -530,14 +616,14 @@ int onas_get_clamd_version(struct onas_context **ctx)
         return 2;
     }
 
-    while ((len = onas_recvln(&rcv, &buff, NULL, timeout))) {
-        if (len == -1) {
-            logg(LOGG_DEBUG, "ClamClient: clamd did not respond with version information\n");
-            break;
-        }
-        printf("%s\n", buff);
+    len = onas_recvln(&rcv, &buff, NULL, timeout);
+    if (len <= 0 || buff == NULL || len <= (int)sizeof("ClamAV ") ||
+        strncmp(buff, "ClamAV ", sizeof("ClamAV ") - 1) != 0) {
+        logg(LOGG_DEBUG, "ClamClient: clamd did not respond with a valid version frame\n");
+        curl_easy_cleanup(curl);
+        return 2;
     }
-
+    printf("%s\n", buff);
     curl_easy_cleanup(curl);
     return 0;
 }
@@ -549,6 +635,7 @@ int onas_get_clamd_version(struct onas_context **ctx)
  * @param portnum   the port to use in case of TCP connection, set to 0 if connecting to a local socket
  * @param scantype  the type of scan to perform, e.g. fdpass, stream
  * @param maxstream the max streamsize (in bytes) allowed across the socket per file
+ * @param sizelimit the configured OnAccessMaxFileSize limit for the file
  * @param fname     the name of the file to be scanned
  * @param fd        the file descriptor for the file to be scanned, often (but not always) this is held by fanotify
  * @param timeout   time in ms to allow curl before timing out connection attempts
@@ -556,20 +643,27 @@ int onas_get_clamd_version(struct onas_context **ctx)
  * @param infected  return variable indicating whether daemon returned with an infected verdict or not
  * @param err       return variable passed to the daemon protocol interface indicating how many things went wrong in the course of scanning
  * @param ret_code  return variable passed to the daemon protocol interface indicating last known issue or success
+ * @param report_stream  optional JSONL stream for the validated daemon report
+ * @param report_written  output flag set when this attempt retained a report
  */
-int onas_client_scan(const char *tcpaddr, int64_t portnum, int32_t scantype, uint64_t maxstream, const char *fname, int fd, int64_t timeout, STATBUF sb, int *infected, int *err, cl_error_t *ret_code)
+int onas_client_scan(const char *tcpaddr, int64_t portnum, int32_t scantype, uint64_t maxstream, uint64_t sizelimit, const char *fname, int fd, int64_t timeout, STATBUF sb, int *infected, int *err, cl_error_t *ret_code, FILE *report_stream, int *report_written, uint64_t event_id)
 {
     CURL *curl        = NULL;
     CURLcode curlcode = CURLE_OK;
     int errors        = 0;
     int scan_result   = 0;
     int printok       = 1;
+    int local_report_written = 0;
     cl_error_t status = CL_CLEAN;
     action_source_t action_source;
     char *resolved_action_path = NULL;
     bool have_action_source    = false;
     bool regular_file          = S_ISREG(sb.st_mode);
+    uint64_t effective_limit   = onas_effective_file_limit(maxstream, sizelimit);
     static bool disconnected   = false;
+
+    if (report_written == NULL)
+        report_written = &local_report_written;
 
     action_source_init(&action_source);
 
@@ -581,8 +675,32 @@ int onas_client_scan(const char *tcpaddr, int64_t portnum, int32_t scantype, uin
         *ret_code = CL_SUCCESS;
     }
 
+    /* Reject malformed metadata before narrowing the signed stat size to an
+     * unsigned limit comparison.  The protocol helpers repeat this check at
+     * the wire boundary, but the scan-thread entry point must preserve the
+     * same CL_ESTAT classification when its caller supplied the stat result.
+     */
+    if (sb.st_size < 0) {
+        logg(LOGG_ERROR, "%s: On-access input has an invalid negative size. ERROR\n",
+             fname ? fname : "FD");
+        status = CL_ESTAT;
+        goto done;
+    }
+
     if (!regular_file) {
         scantype = STREAM;
+    }
+
+    /* Keep direct callers and path-based commands on the same contract as
+     * the scan-thread preflight. The daemon's StreamMaxLength and the local
+     * OnAccessMaxFileSize are both bounded by the certified ceiling; the
+     * stricter effective limit must be enforced before any wire command or
+     * action-source setup can occur. */
+    if (regular_file && (uint64_t)sb.st_size > effective_limit) {
+        logg(LOGG_ERROR, "%s: File size exceeds the effective on-access limit; refusing to submit a partial scan. ERROR\n",
+             fname ? fname : "FD");
+        status = CL_EMAXSIZE;
+        goto done;
     }
 
     if (action && (NULL != fname) && regular_file) {
@@ -629,11 +747,13 @@ int onas_client_scan(const char *tcpaddr, int64_t portnum, int32_t scantype, uin
         disconnected = false;
     }
 
-    if ((scan_result = onas_dsresult(curl, scantype, maxstream, fname, have_action_source ? &action_source : NULL, fd, timeout,
-                                     &printok, err, ret_code)) >= 0) {
+    if ((scan_result = onas_dsresult(curl, scantype, effective_limit, fname, have_action_source ? &action_source : NULL, fd, timeout,
+                                     &printok, err, ret_code, report_stream,
+                                     report_written, event_id)) >= 0) {
         *infected = scan_result;
     } else {
-        logg(LOGG_DEBUG, "ClamClient: connection could not be established ... return code %d\n", ret_code ? *ret_code : scan_result);
+        logg(LOGG_DEBUG, "ClamClient: connection could not be established ... return code %d\n",
+             ret_code ? (int)*ret_code : scan_result);
         errors = 1;
     }
 

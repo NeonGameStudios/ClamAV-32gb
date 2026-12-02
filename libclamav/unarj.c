@@ -36,6 +36,8 @@
 #include <fcntl.h>
 #include <ctype.h>
 
+#include <zlib.h>
+
 #include "clamav.h"
 #include "str.h"
 #include "others.h"
@@ -58,6 +60,7 @@
 #define MAXMATCH 256
 
 #define CODE_BIT 16
+#define ARJ_MAX_TERMINAL_PADDING_BYTES (CODE_BIT / CHAR_BIT)
 #define NT (CODE_BIT + 3)
 #define PBIT 5
 #define TBIT 5
@@ -85,6 +88,75 @@ static bool arj_range_within_map(const fmap_t *map, size_t offset, size_t length
     return map != NULL && offset <= map->len && length <= map->len - offset;
 }
 
+static cl_error_t arj_read_fixed_range(fmap_t *map, void *dst, size_t offset, size_t length)
+{
+    size_t bytes_read;
+
+    if (!arj_range_within_map(map, offset, length))
+        return CL_EFORMAT;
+
+    bytes_read = fmap_readn_full(map, dst, offset, length);
+    if (bytes_read == length)
+        return CL_SUCCESS;
+    if (bytes_read == (size_t)-1)
+        return CL_EREAD;
+    return CL_EFORMAT;
+}
+
+static bool arj_advance_offset(arj_metadata_t *metadata, size_t amount)
+{
+    if (metadata == NULL || metadata->map == NULL || metadata->offset > metadata->map->len ||
+        amount > metadata->map->len - metadata->offset)
+        return false;
+
+    metadata->offset += amount;
+    return true;
+}
+
+static cl_error_t arj_reconcile_header_status(cli_ctx *ctx, cl_error_t status);
+
+cl_error_t cli_unarj_sfx_header_check(cli_ctx *ctx, size_t offset)
+{
+    uint16_t header_size;
+    uint8_t first_header_size;
+    cl_error_t ret;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "ARJ input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    /* The ARJ-SFX filetype signature contains fields from the main header,
+     * but not its declared size or first-header length.  Reject impossible
+     * values as a weak candidate before the full parser can confirm a layer.
+     * Keep a valid-sized but truncated header on the confirmed error path. */
+    if (!arj_range_within_map(ctx->fmap, offset, 5U))
+        return CL_EFORMAT;
+
+    ret = arj_read_fixed_range(ctx->fmap, &header_size, offset + 2U, sizeof(header_size));
+    if (ret != CL_SUCCESS) {
+        if (ret == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "ARJ SFX header could not be read completely");
+        return ret;
+    }
+    header_size = le16_to_host(header_size);
+    if (header_size < FIRST_HDR_SIZE || header_size > HEADERSIZE_MAX)
+        return CL_EFORMAT;
+
+    ret = arj_read_fixed_range(ctx->fmap, &first_header_size, offset + 4U, sizeof(first_header_size));
+    if (ret != CL_SUCCESS) {
+        if (ret == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "ARJ SFX header could not be read completely");
+        return ret;
+    }
+    if (first_header_size < FIRST_HDR_SIZE)
+        return CL_EFORMAT;
+
+    return arj_reconcile_header_status(ctx, CL_SUCCESS);
+}
+
 static const void *unarj_need_off_once_len(fmap_t *map, size_t offset, size_t length, size_t *length_out,
                                            cl_error_t *read_status)
 {
@@ -98,6 +170,31 @@ static const void *unarj_need_off_once_len(fmap_t *map, size_t offset, size_t le
         *read_status = CL_EFORMAT;
     }
     return data;
+}
+
+static cl_error_t arj_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status;
+
+    if (ctx == NULL)
+        return CL_SUCCESS;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+    return status;
+}
+
+/* A confirmed ARJ header walk must not turn an already incomplete scan into
+ * a clean direct-entry result.  Keep this reconciliation at the confirmation
+ * boundary; member-loop helpers intentionally use sticky state to continue
+ * after deferred per-member limits. */
+static cl_error_t arj_reconcile_header_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && status == CL_SUCCESS && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
 }
 
 #ifndef HAVE_ATTRIB_PACKED
@@ -159,6 +256,7 @@ typedef struct arj_file_hdr_tag {
 typedef struct arj_decode_tag {
     unsigned char *text;
     fmap_t *map;
+    cli_ctx *ctx;
     size_t offset;
     const uint8_t *buf;
     const void *bufend;
@@ -174,17 +272,32 @@ typedef struct arj_decode_tag {
     unsigned char pt_len[NPT];
     unsigned char sub_bit_buf;
     uint16_t pt_table[PTABLESIZE];
+    unsigned int terminal_padding_bytes;
     int status;
 } arj_decode_t;
 
 static cl_error_t fill_buf(arj_decode_t *decode_data, int n)
 {
+    cl_error_t time_status;
+
     if (decode_data->status != CL_SUCCESS)
         return decode_data->status;
-    if (((uint64_t)decode_data->bit_buf) * (n > 0 ? 2 << (n - 1) : 0) > UINT32_MAX)
+    time_status = arj_checktimelimit(decode_data->ctx, "ARJ compressed decoder reached the configured time limit");
+    if (time_status != CL_SUCCESS) {
+        decode_data->status = time_status;
+        return time_status;
+    }
+    if (((uint64_t)decode_data->bit_buf) * (n > 0 ? 2 << (n - 1) : 0) > UINT32_MAX) {
+        decode_data->status = CL_EFORMAT;
         return CL_EFORMAT;
+    }
     decode_data->bit_buf = (((uint64_t)decode_data->bit_buf) << n) & 0xFFFF;
     while (n > decode_data->bit_count) {
+        time_status = arj_checktimelimit(decode_data->ctx, "ARJ compressed decoder reached the configured time limit");
+        if (time_status != CL_SUCCESS) {
+            decode_data->status = time_status;
+            return time_status;
+        }
         decode_data->bit_buf |= decode_data->sub_bit_buf << (n -= decode_data->bit_count);
         if (decode_data->comp_size != 0) {
             decode_data->comp_size--;
@@ -203,6 +316,19 @@ static cl_error_t fill_buf(arj_decode_t *decode_data, int n)
             decode_data->sub_bit_buf = *decode_data->buf++;
             decode_data->offset++;
         } else {
+            /* ARJ stores a four-byte member CRC immediately after the
+             * compressed payload. A valid terminal bitstream may need up to
+             * one decoder bit-window of zero padding to finish its final
+             * lookahead, but a missing CRC trailer proves that this is a
+             * truncated member. Bound the synthetic padding so malformed
+             * input cannot obtain an unbounded stream of fabricated bits. */
+            if (decode_data->map == NULL || decode_data->offset > decode_data->map->len ||
+                decode_data->map->len - decode_data->offset < sizeof(uint32_t) ||
+                decode_data->terminal_padding_bytes >= ARJ_MAX_TERMINAL_PADDING_BYTES) {
+                decode_data->status = CL_EFORMAT;
+                return CL_EFORMAT;
+            }
+            decode_data->terminal_padding_bytes++;
             decode_data->sub_bit_buf = 0;
         }
         decode_data->bit_count = CHAR_BIT;
@@ -234,14 +360,23 @@ static cl_error_t decode_start(arj_decode_t *decode_data)
     return init_getbits(decode_data);
 }
 
-static cl_error_t write_text(int ofd, unsigned char *data, size_t length)
+static cl_error_t arj_write_text(arj_metadata_t *metadata, int ofd, const unsigned char *data, size_t length,
+                                 const char *write_failure_reason)
 {
     size_t count;
+    cl_error_t status;
+    cli_ctx *ctx = metadata->ctx;
+
+    status = arj_checktimelimit(ctx, "ARJ member output reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
 
     count = cli_writen(ofd, data, length);
     if (count != length) {
+        cli_mark_scan_incomplete(ctx, write_failure_reason);
         return CL_EWRITE;
     }
+    metadata->crc = (uint32_t)crc32(metadata->crc, data, (uInt)length);
     return CL_SUCCESS;
 }
 
@@ -251,6 +386,7 @@ static cl_error_t make_table(arj_decode_t *decode_data, int nchar, unsigned char
     unsigned short count[17], weight[17], start[18], *p;
     unsigned int i, k, len, ch, jutbits, avail, nextcode, mask;
 
+    count[0] = 0;
     for (i = 1; i <= 16; i++) {
         count[i] = 0;
     }
@@ -322,6 +458,11 @@ static cl_error_t make_table(arj_decode_t *decode_data, int nchar, unsigned char
                 table[i] = ch;
             }
         } else {
+            if ((size_t)(k >> jutbits) >= (size_t)tablesize) {
+                cli_dbgmsg("UNARJ: bounds exceeded\n");
+                decode_data->status = CL_EUNPACK;
+                return CL_EUNPACK;
+            }
             p = &table[k >> jutbits];
             i = len - tablebits;
             while (i != 0) {
@@ -361,6 +502,13 @@ static cl_error_t read_pt_len(arj_decode_t *decode_data, int nn, int nbit, int i
     unsigned short mask;
 
     n = arj_getbits(decode_data, nbit);
+    if (decode_data->status != CL_SUCCESS)
+        return decode_data->status;
+    if (n > nn || n > NPT) {
+        cli_dbgmsg("UNARJ: code-length count exceeds the decoder table\n");
+        decode_data->status = CL_EUNPACK;
+        return CL_EUNPACK;
+    }
     if (n == 0) {
         if (nn > NPT) {
             cli_dbgmsg("UNARJ: bounds exceeded\n");
@@ -368,6 +516,8 @@ static cl_error_t read_pt_len(arj_decode_t *decode_data, int nn, int nbit, int i
             return CL_EUNPACK;
         }
         c = arj_getbits(decode_data, nbit);
+        if (decode_data->status != CL_SUCCESS)
+            return decode_data->status;
         for (i = 0; i < nn; i++) {
             decode_data->pt_len[i] = 0;
         }
@@ -503,9 +653,14 @@ static uint16_t decode_c(arj_decode_t *decode_data)
 
     if (decode_data->blocksize == 0) {
         decode_data->blocksize = arj_getbits(decode_data, 16);
-        read_pt_len(decode_data, NT, TBIT, 3);
-        read_c_len(decode_data);
-        read_pt_len(decode_data, NT, PBIT, -1);
+        if (decode_data->status != CL_SUCCESS)
+            return 0;
+        if (read_pt_len(decode_data, NT, TBIT, 3) != CL_SUCCESS)
+            return 0;
+        if (read_c_len(decode_data) != CL_SUCCESS)
+            return 0;
+        if (read_pt_len(decode_data, NT, PBIT, -1) != CL_SUCCESS)
+            return 0;
     }
     decode_data->blocksize--;
     j = decode_data->c_table[decode_data->bit_buf >> 4];
@@ -526,12 +681,17 @@ static uint16_t decode_c(arj_decode_t *decode_data)
         } while (j >= NC);
     }
     fill_buf(decode_data, (int)(decode_data->c_len[j]));
+    if (decode_data->status != CL_SUCCESS)
+        return 0;
     return j;
 }
 
 static uint16_t decode_p(arj_decode_t *decode_data)
 {
     unsigned short j, mask;
+
+    if (decode_data->status != CL_SUCCESS)
+        return 0;
 
     j = decode_data->pt_table[decode_data->bit_buf >> 8];
     if (j >= NP) {
@@ -551,9 +711,13 @@ static uint16_t decode_p(arj_decode_t *decode_data)
         } while (j >= NP);
     }
     fill_buf(decode_data, (int)(decode_data->pt_len[j]));
+    if (decode_data->status != CL_SUCCESS)
+        return 0;
     if (j != 0) {
         j--;
         j = (1 << j) + arj_getbits(decode_data, (int)j);
+        if (decode_data->status != CL_SUCCESS)
+            return 0;
     }
     return j;
 }
@@ -569,9 +733,11 @@ static cl_error_t decode(arj_metadata_t *metadata)
     memset(&decode_data, 0, sizeof(decode_data));
     decode_data.text = (unsigned char *)cli_max_calloc(DDICSIZ, 1);
     if (!decode_data.text) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ decoder buffer could not be allocated");
         return CL_EMEM;
     }
     decode_data.map       = metadata->map;
+    decode_data.ctx       = metadata->ctx;
     decode_data.offset    = metadata->offset;
     decode_data.comp_size = metadata->comp_size;
     ret                   = decode_start(&decode_data);
@@ -583,15 +749,22 @@ static cl_error_t decode(arj_metadata_t *metadata)
     decode_data.status = CL_SUCCESS;
 
     while (count < metadata->orig_size) {
+        ret = arj_checktimelimit(metadata->ctx, "ARJ member decompression reached the configured time limit");
+        if (ret != CL_SUCCESS) {
+            free(decode_data.text);
+            metadata->offset = decode_data.offset;
+            return ret;
+        }
         if ((chr = decode_c(&decode_data)) <= UCHAR_MAX) {
             decode_data.text[out_ptr] = (unsigned char)chr;
             count++;
             if (++out_ptr >= DDICSIZ) {
                 out_ptr = 0;
-                if (write_text(metadata->ofd, decode_data.text, DDICSIZ) != CL_SUCCESS) {
+                if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, DDICSIZ,
+                                          "ARJ member output could not be written completely")) != CL_SUCCESS) {
                     free(decode_data.text);
                     metadata->offset = decode_data.offset;
-                    return CL_EWRITE;
+                    return ret;
                 }
             }
         } else {
@@ -620,10 +793,11 @@ static cl_error_t decode(arj_metadata_t *metadata)
                     decode_data.text[out_ptr] = decode_data.text[i];
                     if (++out_ptr >= DDICSIZ) {
                         out_ptr = 0;
-                        if (write_text(metadata->ofd, decode_data.text, DDICSIZ) != CL_SUCCESS) {
+                        if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, DDICSIZ,
+                                                  "ARJ member output could not be written completely")) != CL_SUCCESS) {
                             free(decode_data.text);
                             metadata->offset = decode_data.offset;
-                            return CL_EWRITE;
+                            return ret;
                         }
                     }
                     if (++i >= DDICSIZ) {
@@ -639,8 +813,9 @@ static cl_error_t decode(arj_metadata_t *metadata)
         }
     }
     if (decode_data.status == CL_SUCCESS && out_ptr != 0) {
-        if (write_text(metadata->ofd, decode_data.text, out_ptr) != CL_SUCCESS)
-            decode_data.status = CL_EWRITE;
+        if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, out_ptr,
+                                  "ARJ member output could not be written completely")) != CL_SUCCESS)
+            decode_data.status = ret;
     }
     if (decode_data.status != CL_SUCCESS) {
         free(decode_data.text);
@@ -736,9 +911,11 @@ static cl_error_t decode_f(arj_metadata_t *metadata)
     memset(&decode_data, 0, sizeof(decode_data));
     decode_data.text = (unsigned char *)cli_max_calloc(DDICSIZ, 1);
     if (!decode_data.text) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ decoder buffer could not be allocated");
         return CL_EMEM;
     }
     decode_data.map       = metadata->map;
+    decode_data.ctx       = metadata->ctx;
     decode_data.offset    = metadata->offset;
     decode_data.comp_size = metadata->comp_size;
     ret                   = init_getbits(&decode_data);
@@ -751,6 +928,12 @@ static cl_error_t decode_f(arj_metadata_t *metadata)
     decode_data.status                      = CL_SUCCESS;
 
     while (count < metadata->orig_size) {
+        ret = arj_checktimelimit(metadata->ctx, "ARJ member decompression reached the configured time limit");
+        if (ret != CL_SUCCESS) {
+            free(decode_data.text);
+            metadata->offset = decode_data.offset;
+            return ret;
+        }
         chr = decode_len(&decode_data);
         if (decode_data.status != CL_SUCCESS) {
             free(decode_data.text);
@@ -768,10 +951,11 @@ static cl_error_t decode_f(arj_metadata_t *metadata)
             count++;
             if (++out_ptr >= DDICSIZ) {
                 out_ptr = 0;
-                if (write_text(metadata->ofd, decode_data.text, DDICSIZ) != CL_SUCCESS) {
+                if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, DDICSIZ,
+                                          "ARJ member output could not be written completely")) != CL_SUCCESS) {
                     free(decode_data.text);
                     metadata->offset = decode_data.offset;
-                    return CL_EWRITE;
+                    return ret;
                 }
             }
         } else {
@@ -800,10 +984,11 @@ static cl_error_t decode_f(arj_metadata_t *metadata)
                 decode_data.text[out_ptr] = decode_data.text[i];
                 if (++out_ptr >= DDICSIZ) {
                     out_ptr = 0;
-                    if (write_text(metadata->ofd, decode_data.text, DDICSIZ) != CL_SUCCESS) {
+                    if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, DDICSIZ,
+                                              "ARJ member output could not be written completely")) != CL_SUCCESS) {
                         free(decode_data.text);
                         metadata->offset = decode_data.offset;
-                        return CL_EWRITE;
+                        return ret;
                     }
                 }
                 if (++i >= DDICSIZ) {
@@ -813,8 +998,9 @@ static cl_error_t decode_f(arj_metadata_t *metadata)
         }
     }
     if (decode_data.status == CL_SUCCESS && out_ptr != 0) {
-        if (write_text(metadata->ofd, decode_data.text, out_ptr) != CL_SUCCESS)
-            decode_data.status = CL_EWRITE;
+        if ((ret = arj_write_text(metadata, metadata->ofd, decode_data.text, out_ptr,
+                                  "ARJ member output could not be written completely")) != CL_SUCCESS)
+            decode_data.status = ret;
     }
     if (decode_data.status != CL_SUCCESS) {
         free(decode_data.text);
@@ -841,15 +1027,22 @@ static cl_error_t arj_unstore(arj_metadata_t *metadata, int ofd, uint32_t len)
         todo = (unsigned int)MIN(8192, rem);
         cl_error_t read_status;
 
+        read_status = arj_checktimelimit(metadata->ctx, "ARJ stored member copy reached the configured time limit");
+        if (read_status != CL_SUCCESS)
+            return read_status;
+
         data = unarj_need_off_once_len(metadata->map, metadata->offset, todo, &count, &read_status);
         if (!data || !count) {
             return read_status;
         }
         metadata->offset += count;
-        if (cli_writen(ofd, data, count) != count) {
-            /* File writing problem */
-            return CL_EWRITE;
-        }
+        read_status = arj_checktimelimit(metadata->ctx, "ARJ stored member output reached the configured time limit");
+        if (read_status != CL_SUCCESS)
+            return read_status;
+        read_status = arj_write_text(metadata, ofd, data, count,
+                                     "ARJ stored member output could not be written completely");
+        if (read_status != CL_SUCCESS)
+            return read_status;
         rem -= count;
     }
     return CL_SUCCESS;
@@ -860,9 +1053,15 @@ static cl_error_t is_arj_archive(arj_metadata_t *metadata)
     const char header_id[2] = {0x60, 0xea};
     const char *mark;
 
+    if (!arj_range_within_map(metadata->map, metadata->offset, sizeof(header_id))) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ signature is truncated");
+        return CL_EPARSE;
+    }
+
     mark = fmap_need_off_once(metadata->map, metadata->offset, 2);
     if (!mark) {
         cli_dbgmsg("is_arj_archive: Failed to read the two-byte ARJ header ID at offset %zu\n", metadata->offset);
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ signature could not be read completely");
         return CL_EREAD;
     }
     metadata->offset += 2;
@@ -873,16 +1072,18 @@ static cl_error_t is_arj_archive(arj_metadata_t *metadata)
     return CL_EFORMAT;
 }
 
-static bool arj_read_main_header(arj_metadata_t *metadata)
+static cl_error_t arj_read_main_header(arj_metadata_t *metadata)
 {
     uint16_t header_size, count;
+    uint16_t count_wire;
     arj_main_hdr_t main_hdr;
     const char *filename = NULL;
     const char *comment  = NULL;
     struct text_norm_state fnstate, comstate;
     unsigned char *fnnorm  = NULL;
     unsigned char *comnorm = NULL;
-    bool ret               = true;
+    cl_error_t ret         = CL_SUCCESS;
+    cl_error_t string_status;
 
     size_t filename_max_len = 0;
     size_t filename_len     = 0;
@@ -890,32 +1091,32 @@ static bool arj_read_main_header(arj_metadata_t *metadata)
     size_t comment_len      = 0;
     size_t orig_offset      = metadata->offset;
 
-    if (fmap_readn(metadata->map, &header_size, metadata->offset, 2) != 2)
-        return false;
+    ret = arj_read_fixed_range(metadata->map, &header_size, metadata->offset, sizeof(header_size));
+    if (ret != CL_SUCCESS)
+        goto done;
 
     metadata->offset += 2;
     header_size = le16_to_host(header_size);
     cli_dbgmsg("Header Size: %d\n", header_size);
     if (header_size == 0) {
         /* End of archive */
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
     if (header_size > HEADERSIZE_MAX) {
         cli_dbgmsg("arj_read_header: invalid header_size: %u\n", header_size);
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
     if (!arj_range_within_map(metadata->map, metadata->offset,
                               sizeof(header_size) + (size_t)header_size)) {
         cli_dbgmsg("arj_read_header: invalid header_size: %u, exceeds length of file.\n", header_size);
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
-    if (fmap_readn(metadata->map, &main_hdr, metadata->offset, 30) != 30) {
-        ret = false;
+    ret = arj_read_fixed_range(metadata->map, &main_hdr, metadata->offset, sizeof(main_hdr));
+    if (ret != CL_SUCCESS)
         goto done;
-    }
     metadata->offset += 30;
 
     cli_dbgmsg("ARJ Main File Header\n");
@@ -929,48 +1130,69 @@ static bool arj_read_main_header(arj_metadata_t *metadata)
 
     if (main_hdr.first_hdr_size < 30) {
         cli_dbgmsg("Format error. First Header Size < 30\n");
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
     if (main_hdr.first_hdr_size > 30) {
-        metadata->offset += main_hdr.first_hdr_size - 30;
+        if (!arj_advance_offset(metadata, main_hdr.first_hdr_size - 30)) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
     }
 
     filename_max_len = (header_size + sizeof(header_size)) - (metadata->offset - orig_offset);
     if (filename_max_len > header_size) {
         cli_dbgmsg("UNARJ: Format error. First Header Size invalid\n");
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
     if (filename_max_len > 0) {
         fnnorm   = cli_max_calloc(sizeof(unsigned char), filename_max_len + 1);
-        filename = fmap_need_offstr(metadata->map, metadata->offset, filename_max_len + 1);
-        if (!filename || !fnnorm) {
+        if (!fnnorm) {
             cli_dbgmsg("UNARJ: Unable to allocate memory for filename\n");
-            ret = false;
+            ret = CL_EMEM;
+            goto done;
+        }
+        filename = fmap_need_offstr_once_status(metadata->map, metadata->offset,
+                                                 filename_max_len, &string_status);
+        if (!filename) {
+            cli_dbgmsg("UNARJ: Unable to read filename metadata: %s\n", cl_strerror(string_status));
+            ret = string_status;
             goto done;
         }
         filename_len = CLI_STRNLEN(filename, filename_max_len);
     }
-    metadata->offset += filename_len + 1;
+    if (!arj_advance_offset(metadata, filename_len + 1)) {
+        ret = CL_EFORMAT;
+        goto done;
+    }
 
     comment_max_len = (header_size + sizeof(header_size)) - (metadata->offset - orig_offset);
     if (comment_max_len > header_size) {
         cli_dbgmsg("UNARJ: Format error. First Header Size invalid\n");
-        ret = false;
+        ret = CL_EFORMAT;
         goto done;
     }
     if (comment_max_len > 0) {
         comnorm = cli_max_calloc(sizeof(unsigned char), comment_max_len + 1);
-        comment = fmap_need_offstr(metadata->map, metadata->offset, comment_max_len + 1);
-        if (!comment || !comnorm) {
+        if (!comnorm) {
             cli_dbgmsg("UNARJ: Unable to allocate memory for comment\n");
-            ret = false;
+            ret = CL_EMEM;
+            goto done;
+        }
+        comment = fmap_need_offstr_once_status(metadata->map, metadata->offset,
+                                               comment_max_len, &string_status);
+        if (!comment) {
+            cli_dbgmsg("UNARJ: Unable to read comment metadata: %s\n", cl_strerror(string_status));
+            ret = string_status;
             goto done;
         }
         comment_len = CLI_STRNLEN(comment, comment_max_len);
     }
-    metadata->offset += comment_len + 1;
+    if (!arj_advance_offset(metadata, comment_len + 1)) {
+        ret = CL_EFORMAT;
+        goto done;
+    }
 
     text_normalize_init(&fnstate, fnnorm, filename_max_len);
     text_normalize_init(&comstate, comnorm, comment_max_len);
@@ -978,25 +1200,37 @@ static bool arj_read_main_header(arj_metadata_t *metadata)
     text_normalize_buffer(&fnstate, (const unsigned char *)filename, filename_len);
     text_normalize_buffer(&comstate, (const unsigned char *)comment, comment_len);
 
-    cli_dbgmsg("Filename: %s\n", fnnorm);
-    cli_dbgmsg("Comment: %s\n", comnorm);
+    cli_dbgmsg("Filename: %s\n", fnnorm ? (char *)fnnorm : "");
+    cli_dbgmsg("Comment: %s\n", comnorm ? (char *)comnorm : "");
 
-    metadata->offset += 4; /* crc */
+    if (!arj_advance_offset(metadata, 4U)) {
+        ret = CL_EFORMAT;
+        goto done;
+    }
     /* Skip past any extended header data */
     for (;;) {
-        const uint16_t *countp = fmap_need_off_once(metadata->map, metadata->offset, 2);
-        if (!countp) {
-            ret = false;
+        if (arj_checktimelimit(metadata->ctx, "ARJ main-header traversal reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
             goto done;
         }
-        count = cli_readint16(countp);
-        metadata->offset += 2;
+
+        ret = arj_read_fixed_range(metadata->map, &count_wire, metadata->offset, sizeof(count_wire));
+        if (ret != CL_SUCCESS)
+            goto done;
+        count = le16_to_host(count_wire);
+        if (!arj_advance_offset(metadata, sizeof(count_wire))) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
         cli_dbgmsg("Extended header size: %d\n", count);
         if (count == 0) {
             break;
         }
         /* Skip extended header + 4byte CRC */
-        metadata->offset += count + 4;
+        if (!arj_advance_offset(metadata, (size_t)count + 4U)) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
     }
 
 done:
@@ -1016,12 +1250,14 @@ done:
 static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
 {
     uint16_t header_size, count;
+    uint16_t count_wire;
     const char *filename = NULL, *comment = NULL;
     arj_file_hdr_t file_hdr;
     struct text_norm_state fnstate, comstate;
     unsigned char *fnnorm  = NULL;
     unsigned char *comnorm = NULL;
     cl_error_t ret         = CL_SUCCESS;
+    cl_error_t string_status;
 
     size_t filename_max_len = 0;
     size_t filename_len     = 0;
@@ -1029,8 +1265,9 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
     size_t comment_len      = 0;
     size_t orig_offset      = metadata->offset;
 
-    if (fmap_readn(metadata->map, &header_size, metadata->offset, 2) != 2)
-        return CL_EFORMAT;
+    ret = arj_read_fixed_range(metadata->map, &header_size, metadata->offset, sizeof(header_size));
+    if (ret != CL_SUCCESS)
+        goto done;
     header_size = le16_to_host(header_size);
     metadata->offset += 2;
 
@@ -1051,13 +1288,13 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
         ret = CL_EFORMAT;
         goto done;
     }
-    if (fmap_readn(metadata->map, &file_hdr, metadata->offset, 30) != 30) {
-        ret = CL_EFORMAT;
+    ret = arj_read_fixed_range(metadata->map, &file_hdr, metadata->offset, sizeof(file_hdr));
+    if (ret != CL_SUCCESS)
         goto done;
-    }
     metadata->offset += 30;
     file_hdr.comp_size = le32_to_host(file_hdr.comp_size);
     file_hdr.orig_size = le32_to_host(file_hdr.orig_size);
+    file_hdr.orig_crc  = le32_to_host(file_hdr.orig_crc);
 
     cli_dbgmsg("ARJ File Header\n");
     cli_dbgmsg("First Header Size: %d\n", file_hdr.first_hdr_size);
@@ -1079,7 +1316,10 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
 
     /* Note: this skips past any extended file start position data (multi-volume) */
     if (file_hdr.first_hdr_size > 30) {
-        metadata->offset += file_hdr.first_hdr_size - 30;
+        if (!arj_advance_offset(metadata, file_hdr.first_hdr_size - 30)) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
     }
 
     filename_max_len = (header_size + sizeof(header_size)) - (metadata->offset - orig_offset);
@@ -1095,15 +1335,19 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
             ret = CL_EMEM;
             goto done;
         }
-        filename = fmap_need_offstr(metadata->map, metadata->offset, filename_max_len + 1);
+        filename = fmap_need_offstr_once_status(metadata->map, metadata->offset,
+                                                 filename_max_len, &string_status);
         if (!filename) {
-            cli_dbgmsg("UNARJ: Filename is out of file\n");
-            ret = CL_EFORMAT;
+            cli_dbgmsg("UNARJ: Unable to read filename metadata: %s\n", cl_strerror(string_status));
+            ret = string_status;
             goto done;
         }
         filename_len = CLI_STRNLEN(filename, filename_max_len);
     }
-    metadata->offset += filename_len + 1;
+    if (!arj_advance_offset(metadata, filename_len + 1)) {
+        ret = CL_EFORMAT;
+        goto done;
+    }
 
     comment_max_len = (header_size + sizeof(header_size)) - (metadata->offset - orig_offset);
     if (comment_max_len > header_size) {
@@ -1118,15 +1362,19 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
             ret = CL_EMEM;
             goto done;
         }
-        comment = fmap_need_offstr(metadata->map, metadata->offset, comment_max_len + 1);
+        comment = fmap_need_offstr_once_status(metadata->map, metadata->offset,
+                                               comment_max_len, &string_status);
         if (!comment) {
-            cli_dbgmsg("UNARJ: comment is out of file\n");
-            ret = CL_EFORMAT;
+            cli_dbgmsg("UNARJ: Unable to read comment metadata: %s\n", cl_strerror(string_status));
+            ret = string_status;
             goto done;
         }
         comment_len += CLI_STRNLEN(comment, comment_max_len);
     }
-    metadata->offset += comment_len + 1;
+    if (!arj_advance_offset(metadata, comment_len + 1)) {
+        ret = CL_EFORMAT;
+        goto done;
+    }
 
     text_normalize_init(&fnstate, fnnorm, filename_max_len);
     text_normalize_init(&comstate, comnorm, comment_max_len);
@@ -1134,34 +1382,66 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
     text_normalize_buffer(&fnstate, (const unsigned char *)filename, filename_len);
     text_normalize_buffer(&comstate, (const unsigned char *)comment, comment_len);
 
-    cli_dbgmsg("Filename: %s\n", fnnorm);
-    cli_dbgmsg("Comment: %s\n", comnorm);
+    cli_dbgmsg("Filename: %s\n", fnnorm ? (char *)fnnorm : "");
+    cli_dbgmsg("Comment: %s\n", comnorm ? (char *)comnorm : "");
     metadata->filename = CLI_STRNDUP(filename, filename_len);
 
     /* Skip CRC */
-    metadata->offset += 4;
+    if (!arj_advance_offset(metadata, 4U)) {
+        ret = CL_EFORMAT;
+        if (metadata->filename) {
+            free(metadata->filename);
+            metadata->filename = NULL;
+        }
+        goto done;
+    }
 
     /* Skip past any extended header data */
     for (;;) {
-        const uint16_t *countp = fmap_need_off_once(metadata->map, metadata->offset, 2);
-        if (!countp) {
-            if (metadata->filename)
+        if (arj_checktimelimit(metadata->ctx, "ARJ file-header traversal reached the configured time limit") != CL_SUCCESS) {
+            ret = CL_ETIMEOUT;
+            if (metadata->filename) {
                 free(metadata->filename);
-            metadata->filename = NULL;
-            ret                = CL_EFORMAT;
+                metadata->filename = NULL;
+            }
             goto done;
         }
-        count = cli_readint16(countp);
-        metadata->offset += 2;
+
+        ret = arj_read_fixed_range(metadata->map, &count_wire, metadata->offset, sizeof(count_wire));
+        if (ret != CL_SUCCESS) {
+            if (metadata->filename) {
+                free(metadata->filename);
+                metadata->filename = NULL;
+            }
+            goto done;
+        }
+        count = le16_to_host(count_wire);
+        if (!arj_advance_offset(metadata, sizeof(count_wire))) {
+            ret = CL_EFORMAT;
+            if (metadata->filename) {
+                free(metadata->filename);
+                metadata->filename = NULL;
+            }
+            goto done;
+        }
         cli_dbgmsg("Extended header size: %d\n", count);
         if (count == 0) {
             break;
         }
         /* Skip extended header + 4byte CRC */
-        metadata->offset += count + 4;
+        if (!arj_advance_offset(metadata, (size_t)count + 4U)) {
+            ret = CL_EFORMAT;
+            if (metadata->filename) {
+                free(metadata->filename);
+                metadata->filename = NULL;
+            }
+            goto done;
+        }
     }
     metadata->comp_size = file_hdr.comp_size;
     metadata->orig_size = file_hdr.orig_size;
+    metadata->orig_crc  = file_hdr.orig_crc;
+    metadata->crc       = 0;
     metadata->method    = file_hdr.method;
     metadata->encrypted = ((file_hdr.flags & GARBLE_FLAG) != 0) ? true : false;
     metadata->ofd       = -1;
@@ -1189,6 +1469,11 @@ cl_error_t cli_unarj_open(fmap_t *map, const char *dirname, arj_metadata_t *meta
     cl_error_t ret;
 
     UNUSEDPARAM(dirname);
+    if (metadata == NULL || map == NULL)
+        return CL_ENULLARG;
+    ret = arj_checktimelimit(metadata->ctx, "ARJ inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
     cli_dbgmsg("in cli_unarj_open\n");
     metadata->map    = map;
     metadata->offset = 0;
@@ -1197,9 +1482,12 @@ cl_error_t cli_unarj_open(fmap_t *map, const char *dirname, arj_metadata_t *meta
         cli_dbgmsg("cli_unarj_open: is_arj_archive check failed\n");
         return ret;
     }
-    if (!arj_read_main_header(metadata)) {
+    ret = arj_read_main_header(metadata);
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("cli_unarj_open: Failed to read main header\n");
-        return CL_EFORMAT;
+        if (ret == CL_EREAD && metadata->ctx != NULL)
+            cli_mark_scan_incomplete(metadata->ctx, "ARJ main header could not be read completely");
+        return ret;
     }
     return CL_SUCCESS;
 }
@@ -1210,21 +1498,34 @@ cl_error_t cli_unarj_header_check(
     size_t *size)
 {
     cl_error_t status = CL_EFORMAT;
-    bool bool_ret;
     cl_error_t ret;
     arj_metadata_t metadata = {0};
     int files_found         = 0;
 
     cli_dbgmsg("in cli_unarj_header_check\n");
 
-    if (!ctx || !ctx->fmap || !size) {
+    if (ctx == NULL) {
+        status = CL_ENULLARG;
+        goto done;
+    }
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "ARJ input map is unavailable");
+        status = CL_EPARSE;
+        goto done;
+    }
+    if (size == NULL) {
         status = CL_ENULLARG;
         goto done;
     }
 
     metadata.map    = ctx->fmap;
+    metadata.ctx    = ctx;
     metadata.offset = offset;
     *size           = 0;
+
+    status = arj_checktimelimit(ctx, "ARJ inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        goto done;
 
     status = is_arj_archive(&metadata);
     if (CL_SUCCESS != status) {
@@ -1236,11 +1537,17 @@ cl_error_t cli_unarj_header_check(
 
     cli_dbgmsg("cli_unarj_header_check: is_arj_archive-check passed\n");
 
-    bool_ret = arj_read_main_header(&metadata);
-    if (false == bool_ret) {
+    status = arj_read_main_header(&metadata);
+    if (status != CL_SUCCESS) {
         cli_dbgmsg("Failed to read main header\n");
-        cli_mark_scan_incomplete(ctx, "ARJ main header is malformed or truncated");
-        status = CL_EPARSE;
+        if (status == CL_ETIMEOUT)
+            goto done;
+        if (status == CL_EREAD) {
+            cli_mark_scan_incomplete(ctx, "ARJ main header could not be read completely");
+        } else {
+            cli_mark_scan_incomplete(ctx, "ARJ main header is malformed or truncated");
+            status = CL_EPARSE;
+        }
         goto done;
     }
 
@@ -1281,7 +1588,10 @@ cl_error_t cli_unarj_header_check(
         *size  = metadata.offset - offset;
         cli_dbgmsg("cli_unarj_header_check: Successfully found %d files in valid ARJ archive of %zu bytes\n", files_found, *size);
     } else if (ret != CL_BREAK && ret != CL_SUCCESS) {
-        cli_mark_scan_incomplete(ctx, "ARJ archive ended before its headers were complete");
+        if (ret == CL_EREAD)
+            cli_mark_scan_incomplete(ctx, "ARJ member header could not be read completely");
+        else
+            cli_mark_scan_incomplete(ctx, "ARJ archive ended before its headers were complete");
         status = ret;
     } else {
         status = CL_EFORMAT;
@@ -1291,7 +1601,7 @@ cl_error_t cli_unarj_header_check(
 done:
     CLI_FREE_AND_SET_NULL(metadata.filename);
 
-    return status;
+    return arj_reconcile_header_status(ctx, status);
 }
 
 cl_error_t cli_unarj_prepare_file(arj_metadata_t *metadata)
@@ -1304,6 +1614,14 @@ cl_error_t cli_unarj_prepare_file(arj_metadata_t *metadata)
         cli_dbgmsg("cli_unarj_prepare_file: invalid NULL arguments\n");
         return CL_ENULLARG;
     }
+    if (metadata->map == NULL) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    ret = arj_checktimelimit(metadata->ctx, "ARJ member-header inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     /* Each file is preceded by the ARJ file marker */
     ret = is_arj_archive(metadata);
@@ -1324,10 +1642,21 @@ cl_error_t cli_unarj_extract_file(const char *dirname, arj_metadata_t *metadata)
     if (!metadata || !dirname) {
         return CL_ENULLARG;
     }
+    if (metadata->map == NULL) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    ret = arj_checktimelimit(metadata->ctx, "ARJ member extraction reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     if (metadata->encrypted) {
         cli_dbgmsg("PASSWORDed file (skipping)\n");
-        metadata->offset += metadata->comp_size;
+        if (!arj_advance_offset(metadata, metadata->comp_size)) {
+            cli_mark_scan_incomplete(metadata->ctx, "ARJ encrypted member is truncated or outside the input map");
+            return CL_EFORMAT;
+        }
         cli_dbgmsg("Target offset: %lu\n", (unsigned long int)metadata->offset);
         return CL_SUCCESS;
     }
@@ -1336,6 +1665,7 @@ cl_error_t cli_unarj_extract_file(const char *dirname, arj_metadata_t *metadata)
     cli_dbgmsg("Filename: %s\n", filename);
     metadata->ofd = open(filename, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600);
     if (metadata->ofd < 0) {
+        cli_mark_scan_incomplete(metadata->ctx, "ARJ temporary output could not be opened");
         return CL_EOPEN;
     }
     switch (metadata->method) {

@@ -42,6 +42,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <limits.h>
 
 #ifdef CL_THREAD_SAFE
 #include <pthread.h>
@@ -76,7 +77,7 @@ static unsigned char base64(char c);
 static unsigned char uudecode(char c);
 #endif
 static const char *messageGetArgument(const message *m, size_t arg);
-static void *messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy)(void *), void (*setFilename)(void *, const char *, const char *), int (*addData)(void *, const unsigned char *, size_t), void *(*exportText)(text *, void *, int), void (*setCTX)(void *, cli_ctx *), int destroy_text);
+static void *messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy)(void *), void (*setFilename)(void *, const char *, const char *), int (*addData)(void *, const unsigned char *, size_t), void *(*exportText)(text *, void *, int), void (*setCTX)(void *, cli_ctx *), cl_error_t (*getStatus)(const void *), int destroy_text);
 static int usefulArg(const char *arg);
 static void messageDedup(message *m);
 static char *rfc2231(const char *in);
@@ -84,11 +85,53 @@ static int simil(const char *str1, const char *str2);
 static void messageSetSpoolBuildContext(fileblob *fb, cli_ctx *ctx);
 static int messageCopyBodySpool(message *m, fileblob *out);
 
+cl_error_t cli_message_table_size(size_t count, size_t element_size, size_t *bytes)
+{
+    if (bytes == NULL || element_size == 0)
+        return CL_EARG;
+
+    if (count > SIZE_MAX / element_size ||
+        count > (size_t)CLI_MAX_ALLOCATION / element_size)
+        return CL_ERESOURCE;
+
+    *bytes = count * element_size;
+    return CL_SUCCESS;
+}
+
+static size_t messageMaterializedEntryBytes(size_t line_bytes, bool has_line)
+{
+    size_t total = line_bytes;
+
+    /* Account for the linked-list node and the ref-count byte prepended by
+     * lineCreate(). Without these fixed costs, a message made of many short
+     * lines could exceed the intended resident-memory bound while remaining
+     * below the payload-only quota. */
+    if (total > MESSAGE_MAX_MATERIALIZED_BYTES - sizeof(text))
+        return MESSAGE_MAX_MATERIALIZED_BYTES + 1;
+    total += sizeof(text);
+
+    if (has_line) {
+        if (total > MESSAGE_MAX_MATERIALIZED_BYTES - sizeof(line_t))
+            return MESSAGE_MAX_MATERIALIZED_BYTES + 1;
+        total += sizeof(line_t);
+    }
+
+    return total;
+}
+
 static size_t messageLineMaterializedBytes(const line_t *line)
 {
     const char *data = lineGetData(line);
+    const size_t line_bytes = data ? strlen(data) + 1 : 1;
 
-    return data ? strlen(data) + 1 : 1;
+    return messageMaterializedEntryBytes(line_bytes, line != NULL);
+}
+
+static size_t messageStringMaterializedBytes(const char *data)
+{
+    const size_t line_bytes = data ? strlen(data) + 1 : 1;
+
+    return messageMaterializedEntryBytes(line_bytes, data != NULL && *data != '\0');
 }
 
 static void messageMarkMaterializationFailure(message *m, const char *reason)
@@ -98,6 +141,75 @@ static void messageMarkMaterializationFailure(message *m, const char *reason)
 
     m->isTruncated = 1;
     cli_mark_scan_incomplete(m->ctx, reason);
+}
+
+static cl_error_t messageFileblobStatus(const fileblob *fb)
+{
+    if (fb == NULL)
+        return CL_ERESOURCE;
+    if (!fb->isIncomplete)
+        return (fb->fp != NULL && fb->fullname != NULL) ? CL_SUCCESS : CL_ERESOURCE;
+    return fb->incomplete_status != CL_SUCCESS ? fb->incomplete_status : CL_ERESOURCE;
+}
+
+static cl_error_t messageExportStatus(const void *output)
+{
+    return messageFileblobStatus((const fileblob *)output);
+}
+
+static void messageRecordFileblobFailure(message *m, const fileblob *fb,
+                                         const char *reason)
+{
+    cl_error_t status;
+
+    if (m == NULL)
+        return;
+
+    status = messageFileblobStatus(fb);
+    if (m->materialization_status == CL_SUCCESS)
+        m->materialization_status = status;
+    messageMarkMaterializationFailure(m, reason);
+}
+
+static void messageRecordMaterializationStatus(message *m, cl_error_t status,
+                                               const char *reason)
+{
+    if (m == NULL)
+        return;
+
+    if (status == CL_SUCCESS)
+        status = CL_ERESOURCE;
+    if (m->materialization_status == CL_SUCCESS)
+        m->materialization_status = status;
+    messageMarkMaterializationFailure(m, reason);
+}
+
+/* Header metadata selects the body decoder and MIME boundaries. Losing a
+ * header value on an allocation or table-admission failure must therefore be
+ * fail-visible just like losing body materialization. */
+static void messageMarkHeaderFailure(message *m, const char *reason)
+{
+    if (m == NULL)
+        return;
+
+    m->isTruncated = 1;
+    cli_mark_scan_incomplete(m->ctx, reason);
+}
+
+static int messageCheckDeadline(message *m)
+{
+    cl_error_t status;
+
+    if (m == NULL || m->ctx == NULL)
+        return 0;
+
+    status = cli_checktimelimit(m->ctx);
+    if (status == CL_SUCCESS)
+        return 0;
+
+    messageRecordMaterializationStatus(
+        m, status, "MIME body processing reached the configured time limit");
+    return 1;
 }
 
 static int messageReserveMaterializedBytes(message *m, size_t bytes, const char *caller)
@@ -228,16 +340,15 @@ int messageBeginBodySpool(message *m)
 
     dir = m->ctx->this_layer_tmpdir ? m->ctx->this_layer_tmpdir : m->ctx->engine->tmpdir;
     if (dir == NULL || *dir == '\0') {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body spool has no usable temporary directory");
-        m->isTruncated = 1;
+        messageRecordMaterializationStatus(
+            m, CL_ECREAT, "MIME body spool has no usable temporary directory");
         return -1;
     }
 
     fb = fileblobCreate();
     if (fb == NULL) {
-        cli_mark_scan_incomplete(m->ctx, "MIME body spool could not be allocated");
-        m->isTruncated = 1;
+        messageRecordMaterializationStatus(m, CL_EMEM,
+                                           "MIME body spool could not be allocated");
         return -1;
     }
 
@@ -248,8 +359,8 @@ int messageBeginBodySpool(message *m)
     messageSetSpoolBuildContext(fb, m->ctx);
 
     if (fb->isIncomplete || fb->fp == NULL || fb->fullname == NULL) {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body spool could not be created or opened");
+        messageRecordFileblobFailure(m, fb,
+                                     "MIME body spool could not be created or opened");
         fileblobDestroy(fb);
         m->isTruncated = 1;
         return -1;
@@ -264,23 +375,33 @@ int messageHasBodySpool(const message *m)
     return (m != NULL && m->body_spool != NULL) ? 1 : 0;
 }
 
-static int messageAddSpoolLine(message *m, const char *data)
+static int messageAddSpoolBytes(message *m, const unsigned char *data, size_t len)
 {
-    const unsigned char *line = (const unsigned char *)(data ? data : "");
-    size_t len                = data ? strlen(data) : 0;
+    const unsigned char *line = data ? data : (const unsigned char *)"";
 
-    if (m == NULL || m->body_spool == NULL)
+    if (m == NULL || m->body_spool == NULL || (len != 0 && data == NULL))
         return -1;
+
+    if (messageCheckDeadline(m)) {
+        m->isTruncated = 1;
+        return -1;
+    }
 
     if ((len && fileblobAddData(m->body_spool, line, len) < 0) ||
         fileblobAddData(m->body_spool, (const unsigned char *)"\n", 1) < 0) {
         m->isTruncated = 1;
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body temporary spool write was incomplete");
+        messageRecordFileblobFailure(m, m->body_spool,
+                                     "MIME body temporary spool write was incomplete");
         return -1;
     }
 
     return 1;
+}
+
+static int messageAddSpoolLine(message *m, const char *data)
+{
+    return messageAddSpoolBytes(m, (const unsigned char *)(data ? data : ""),
+                                data ? strlen(data) : 0);
 }
 
 /* Reserve bytes while the spool is being built, but defer the authoritative
@@ -390,6 +511,8 @@ int messageSetMimeType(message *mess, const char *type)
 #ifdef CL_THREAD_SAFE
             pthread_mutex_unlock(&mime_mutex);
 #endif
+            messageMarkHeaderFailure(mess,
+                                     "MIME type table could not be allocated");
             return 0;
         }
 
@@ -400,6 +523,8 @@ int messageSetMimeType(message *mess, const char *type)
 #ifdef CL_THREAD_SAFE
                 pthread_mutex_unlock(&mime_mutex);
 #endif
+                messageMarkHeaderFailure(mess,
+                                         "MIME type table could not be initialized");
                 return 0;
             }
     }
@@ -490,6 +615,8 @@ void messageSetMimeSubtype(message *m, const char *subtype)
         free(m->mimeSubtype);
 
     m->mimeSubtype = cli_safer_strdup(subtype);
+    if (m->mimeSubtype == NULL)
+        messageMarkHeaderFailure(m, "MIME subtype could not be allocated");
 }
 
 const char *
@@ -524,6 +651,9 @@ void messageSetDispositionType(message *m, const char *disptype)
         m->mimeDispositionType = cli_safer_strdup(disptype);
         if (m->mimeDispositionType)
             strstrip(m->mimeDispositionType);
+        else
+            messageMarkHeaderFailure(m,
+                                     "MIME disposition type could not be allocated");
     } else
         m->mimeDispositionType = NULL;
 }
@@ -566,6 +696,12 @@ void messageAddArgument(message *m, const char *arg)
     if (!usefulArg(arg))
         return;
 
+    if (m->numberOfArguments == SIZE_MAX) {
+        messageMarkHeaderFailure(m,
+                                 "MIME argument table exceeded its native representation");
+        return;
+    }
+
     for (offset = 0; offset < m->numberOfArguments; offset++)
         if (m->mimeArguments[offset] == NULL)
             break;
@@ -574,20 +710,30 @@ void messageAddArgument(message *m, const char *arg)
 
     if (offset == m->numberOfArguments) {
         char **q;
+        size_t next_count;
+        size_t table_size;
 
-        m->numberOfArguments++;
-        q = (char **)cli_max_realloc(m->mimeArguments, m->numberOfArguments * sizeof(char *));
+        next_count = m->numberOfArguments + 1;
+        if (cli_message_table_size(next_count, sizeof(char *), &table_size) != CL_SUCCESS) {
+            messageMarkHeaderFailure(m,
+                                     "MIME argument table exceeded its bounded allocation");
+            return;
+        }
+
+        q = (char **)cli_max_realloc(m->mimeArguments, table_size);
         if (q == NULL) {
-            m->numberOfArguments--;
+            messageMarkHeaderFailure(m, "MIME argument table could not be allocated");
             return;
         }
         m->mimeArguments = q;
+        m->numberOfArguments = next_count;
     }
 
     p = m->mimeArguments[offset] = rfc2231(arg);
     if (!p) {
         /* problem inside rfc2231() */
         cli_dbgmsg("messageAddArgument, error from rfc2231()\n");
+        messageMarkHeaderFailure(m, "MIME argument could not be materialized");
         return;
     }
 
@@ -706,8 +852,10 @@ void messageAddArguments(message *m, const char *s)
              */
             kcopy = cli_safer_strdup(key);
 
-            if (kcopy == NULL)
+            if (kcopy == NULL) {
+                messageMarkHeaderFailure(m, "MIME argument key could not be allocated");
                 return;
+            }
 
             ptr = strchr(kcopy, '=');
             if (ptr == NULL) {
@@ -738,6 +886,7 @@ void messageAddArguments(message *m, const char *s)
 
             if (!data) {
                 cli_dbgmsg("Can't parse header \"%s\" - if you believe this file contains a missed virus, report it to bugs@clamav.net\n", s);
+                messageMarkHeaderFailure(m, "MIME argument value could not be allocated");
                 free(kcopy);
                 return;
             }
@@ -765,6 +914,7 @@ void messageAddArguments(message *m, const char *s)
                 cli_strlcat(field, data, datasz);
             } else {
                 free(kcopy);
+                messageMarkHeaderFailure(m, "MIME quoted argument could not be allocated");
             }
             free(data);
         } else {
@@ -782,13 +932,14 @@ void messageAddArguments(message *m, const char *s)
             while ((*string != '\0') && !isspace(*string))
                 string++;
 
-            len   = (size_t)string - (size_t)key + 1;
+            len   = (size_t)(string - key) + 1;
             field = cli_max_malloc(len);
 
             if (field) {
                 memcpy(field, key, len - 1);
                 field[len - 1] = '\0';
-            }
+            } else
+                messageMarkHeaderFailure(m, "MIME argument field could not be allocated");
         }
         if (field) {
             messageAddArgument(m, field);
@@ -992,6 +1143,15 @@ void messageSetEncoding(message *m, const char *enctype)
             if (sim == 100) {
                 int j;
                 encoding_type *et;
+                size_t next_count;
+                size_t table_size;
+
+                if (m->numberOfEncTypes < 0 || m->numberOfEncTypes == INT_MAX) {
+                    cli_errmsg("messageSetEncoding: encoding type table count is saturated\n");
+                    messageMarkHeaderFailure(m,
+                                             "MIME encoding table count is saturated");
+                    break;
+                }
 
                 for (j = 0; j < m->numberOfEncTypes; j++)
                     if (m->encodingTypes[j] == e->type)
@@ -1003,12 +1163,23 @@ void messageSetEncoding(message *m, const char *enctype)
                     break;
                 }
 
-                et = (encoding_type *)cli_max_realloc(m->encodingTypes, (m->numberOfEncTypes + 1) * sizeof(encoding_type));
-                if (et == NULL)
+                next_count = (size_t)m->numberOfEncTypes + 1;
+                if (cli_message_table_size(next_count, sizeof(encoding_type), &table_size) != CL_SUCCESS) {
+                    messageMarkHeaderFailure(m,
+                                             "MIME encoding table exceeded its bounded allocation");
                     break;
+                }
 
-                m->encodingTypes                        = et;
-                m->encodingTypes[m->numberOfEncTypes++] = e->type;
+                et = (encoding_type *)cli_max_realloc(m->encodingTypes, table_size);
+                if (et == NULL) {
+                    messageMarkHeaderFailure(m,
+                                             "MIME encoding table could not be allocated");
+                    break;
+                }
+
+                m->encodingTypes                = et;
+                m->encodingTypes[m->numberOfEncTypes] = e->type;
+                m->numberOfEncTypes++;
 
                 cli_dbgmsg("Encoding type %d is \"%s\"\n", m->numberOfEncTypes, type);
                 break;
@@ -1138,7 +1309,14 @@ int messageAddStr(message *m, const char *data)
     if (m->body_spool)
         return messageAddSpoolLine(m, data);
 
-    stored_bytes = (data != NULL) ? strlen(data) + 1 : 1;
+    /* Do not charge a blank line that is intentionally deduplicated below.
+     * Charging before this check made repeated separators consume quota even
+     * though no text node was retained. */
+    if (data == NULL && m->body_first != NULL && m->body_last != NULL &&
+        m->body_last->t_line == NULL && messageGetMimeType(m) != TEXT)
+        return 1;
+
+    stored_bytes = messageStringMaterializedBytes(data);
     if (!messageReserveMaterializedBytes(m, stored_bytes, "messageAddStr"))
         return -1;
 
@@ -1148,16 +1326,6 @@ int messageAddStr(message *m, const char *data)
         if (m->body_last == NULL) {
             cli_errmsg("Internal email parser error: message 'body_last' pointer should not be NULL if 'body_first' is set.\n");
         } else {
-            if ((data == NULL) && (m->body_last->t_line == NULL))
-                /*
-                 * Although this would save time and RAM, some
-                 * phish signatures have been built which need the
-                 * blank lines
-                 */
-                if (messageGetMimeType(m) != TEXT)
-                    /* don't save two blank lines in succession */
-                    return 1;
-
             m->body_last->t_next = (text *)malloc(sizeof(text));
             if (m->body_last->t_next == NULL) {
                 messageDedup(m);
@@ -1207,6 +1375,51 @@ int messageAddStr(message *m, const char *data)
         m->body_last->t_line = NULL;
 
     return 1;
+}
+
+/* Add one body line without treating its payload as a C string. The
+ * disk-backed representation is the authoritative path for raw MIME bodies;
+ * the legacy text list cannot represent embedded NUL bytes safely. A single
+ * LF is appended to retain the existing line-oriented spool format. */
+int messageAddBytes(message *m, const unsigned char *data, size_t len)
+{
+    char *copy;
+    int rc;
+
+    if (m == NULL || (len != 0 && data == NULL)) {
+        cli_errmsg("messageAddBytes: invalid arguments\n");
+        return -1;
+    }
+
+    if (m->body_spool)
+        return messageAddSpoolBytes(m, data, len);
+
+    if (len == 0)
+        return messageAddStr(m, NULL);
+
+    if (memchr(data, '\0', len) != NULL) {
+        messageMarkMaterializationFailure(
+            m, "MIME body with embedded NUL could not be materialized safely");
+        return -1;
+    }
+
+    if (len == SIZE_MAX) {
+        messageMarkMaterializationFailure(
+            m, "MIME body line length exceeded native representation");
+        return -1;
+    }
+
+    copy = (char *)malloc(len + 1);
+    if (copy == NULL) {
+        messageMarkMaterializationFailure(
+            m, "MIME body line could not be materialized completely");
+        return -1;
+    }
+    memcpy(copy, data, len);
+    copy[len] = '\0';
+    rc        = messageAddStr(m, copy);
+    free(copy);
+    return rc;
 }
 
 /*
@@ -1354,7 +1567,7 @@ messageGetBody(message *m)
  * last item that was exported. That's sufficient for now.
  */
 static void *
-messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy)(void *), void (*setFilename)(void *, const char *, const char *), int (*addData)(void *, const unsigned char *, size_t), void *(*exportText)(text *, void *, int), void (*setCTX)(void *, cli_ctx *), int destroy_text)
+messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy)(void *), void (*setFilename)(void *, const char *, const char *), int (*addData)(void *, const unsigned char *, size_t), void *(*exportText)(text *, void *, int), void (*setCTX)(void *, cli_ctx *), cl_error_t (*getStatus)(const void *), int destroy_text)
 {
     void *ret;
     text *t_line;
@@ -1370,18 +1583,40 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
         return NULL;
     }
 
-    if (messageGetBody(m) == NULL)
-        return NULL;
-
     ret = (*create)();
 
-    if (ret == NULL)
+    if (ret == NULL) {
+        messageRecordMaterializationStatus(m, CL_EMEM,
+                                           "MIME export output could not be allocated");
         return NULL;
+    }
 
     /* Set the scan context before the fast-copy path can return. Without
      * this, plain message bodies bypass the authoritative fileblob scan. */
     if (setCTX && m->ctx)
         (*setCTX)(ret, m->ctx);
+
+    /* A recognized MIME attachment may have no body lines at all. Preserve
+     * it as an empty export so the owning scan path can apply logical-child
+     * MaxFiles admission and cache taint instead of silently dropping it. */
+    if (messageGetBody(m) == NULL) {
+        cli_dbgmsg("messageExport: exporting empty logical attachment for scan admission\n");
+        filename = messageGetFilename(m);
+        (*setFilename)(ret, dir, (filename && *filename) ? filename : "attachment");
+
+        if (getStatus && getStatus(ret) != CL_SUCCESS) {
+            messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                         "MIME decoded message output could not be created");
+            if (filename)
+                free(filename);
+            (*destroy)(ret);
+            return NULL;
+        }
+
+        if (filename)
+            free(filename);
+        return ret;
+    }
 
     cli_dbgmsg("messageExport: numberOfEncTypes == %d\n", m->numberOfEncTypes);
 
@@ -1423,12 +1658,27 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
 
         (*setFilename)(ret, dir, (filename && *filename) ? filename : "attachment");
 
+        if (getStatus && getStatus(ret) != CL_SUCCESS) {
+            messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                         "MIME decoded message output could not be created");
+            if (filename)
+                free((char *)filename);
+            (*destroy)(ret);
+            return NULL;
+        }
+
         if (filename)
             free((char *)filename);
 
         if (m->numberOfEncTypes == 0) {
             void *exported = exportText(messageGetBody(m), ret, destroy_text);
             if (exported == NULL) {
+                if (getStatus && getStatus(ret) != CL_SUCCESS)
+                    messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                                 "MIME decoded message could not be materialized completely");
+                else
+                    messageMarkMaterializationFailure(m,
+                                                      "MIME decoded message could not be materialized completely");
                 (*destroy)(ret);
                 return NULL;
             }
@@ -1446,11 +1696,15 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
             newret = (*create)();
             if (newret == NULL) {
                 cli_warnmsg("messageExport: unable to create output for all decoding algorithms\n");
+                messageRecordMaterializationStatus(
+                    m, CL_EMEM, "MIME export output could not be allocated");
                 (*destroy)(ret);
                 return NULL;
             }
             (*destroy)(ret);
             ret = newret;
+            if (setCTX && m->ctx)
+                (*setCTX)(ret, m->ctx);
         }
         cli_dbgmsg("messageExport: enctype %d is %d\n", i, (int)enctype);
         /*
@@ -1475,6 +1729,14 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
             }
 
             (*setFilename)(ret, dir, (filename && *filename) ? filename : "attachment");
+            if (getStatus && getStatus(ret) != CL_SUCCESS) {
+                messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                             "MIME decoded message output could not be created");
+                if (filename)
+                    free((char *)filename);
+                (*destroy)(ret);
+                return NULL;
+            }
             if (filename) {
                 free((char *)filename);
                 filename = NULL;
@@ -1510,6 +1772,14 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
                 messageSetEncoding(m, "base64");
 
             (*setFilename)(ret, dir, (filename && *filename) ? filename : "attachment");
+            if (getStatus && getStatus(ret) != CL_SUCCESS) {
+                messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                             "MIME decoded message output could not be created");
+                if (filename)
+                    free((char *)filename);
+                (*destroy)(ret);
+                return NULL;
+            }
 
             t_line = messageGetBody(m);
         }
@@ -1535,6 +1805,12 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
                 /* last one */
                 void *exported = exportText(t_line, ret, destroy_text);
                 if (exported == NULL) {
+                    if (getStatus && getStatus(ret) != CL_SUCCESS)
+                        messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                                     "MIME decoded message could not be materialized completely");
+                    else
+                        messageMarkMaterializationFailure(m,
+                                                          "MIME decoded message could not be materialized completely");
                     (*destroy)(ret);
                     return NULL;
                 }
@@ -1542,6 +1818,12 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
                 break;
             }
             if (exportText(t_line, ret, 0) == NULL) {
+                if (getStatus && getStatus(ret) != CL_SUCCESS)
+                    messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                                 "MIME decoded message could not be materialized completely");
+                else
+                    messageMarkMaterializationFailure(m,
+                                                      "MIME decoded message could not be materialized completely");
                 (*destroy)(ret);
                 return NULL;
             }
@@ -1574,6 +1856,9 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
                 data = bigbuf = (unsigned char *)cli_max_malloc(datasize);
                 if (NULL == data) {
                     cli_dbgmsg("Failed to allocate data buffer of size %zu\n", datasize);
+                    messageMarkMaterializationFailure(m,
+                                                      "MIME decoded line buffer could not be allocated");
+                    export_failed = 1;
                     break;
                 }
             } else {
@@ -1587,12 +1872,20 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
                 if (data == bigbuf) {
                     free(data);
                 }
+                messageMarkMaterializationFailure(m,
+                                                  "MIME decoded line could not be decoded completely");
                 export_failed = 1;
                 break;
             }
 
             if (uptr != data) {
                 if ((*addData)(ret, data, (size_t)(uptr - data)) < 0) {
+                    if (getStatus && getStatus(ret) != CL_SUCCESS)
+                        messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                                     "MIME decoded message could not be materialized completely");
+                    else
+                        messageMarkMaterializationFailure(m,
+                                                          "MIME decoded message could not be materialized completely");
                     export_failed = 1;
                 } else {
                     size += (size_t)(uptr - data);
@@ -1640,6 +1933,12 @@ messageExport(message *m, const char *dir, void *(*create)(void), void (*destroy
             if (ptr) {
                 if ((*addData)(ret, data, (size_t)(ptr - data)) < 0) {
                     cli_warnmsg("messageExport: trailing decoded data could not be materialized\n");
+                    if (getStatus && getStatus(ret) != CL_SUCCESS)
+                        messageRecordFileblobFailure(m, (const fileblob *)ret,
+                                                     "MIME decoded message could not be materialized completely");
+                    else
+                        messageMarkMaterializationFailure(m,
+                                                          "MIME decoded message could not be materialized completely");
                     (*destroy)(ret);
                     return NULL;
                 }
@@ -1677,13 +1976,26 @@ int messageSavePartial(message *m, const char *dir, const char *md5id, unsigned 
 
     if (m && m->body_spool) {
         fb = fileblobCreate();
-        if (!fb)
+        if (!fb) {
+            messageRecordMaterializationStatus(
+                m, CL_EMEM, "MIME partial message spool could not be allocated");
             return CL_EMEM;
+        }
 
         fileblobSetCTX(fb, m->ctx);
         fileblobPartialSet(fb, fullname, NULL);
         messageSetSpoolBuildContext(fb, m->ctx);
-        if (fb->isIncomplete || fb->fp == NULL || messageCopyBodySpool(m, fb) < 0) {
+        if (fb->isIncomplete || fb->fp == NULL || fb->fullname == NULL ||
+            messageCopyBodySpool(m, fb) < 0) {
+            if (fb->isIncomplete || fb->fp == NULL || fb->fullname == NULL)
+                messageRecordFileblobFailure(m, fb,
+                                             "MIME partial message spool could not be materialized completely");
+            cli_mark_scan_incomplete(m->ctx, "MIME partial message spool could not be materialized completely");
+            if (m->materialization_status != CL_SUCCESS) {
+                const cl_error_t status = m->materialization_status;
+                fileblobDestructiveDestroy(fb);
+                return status;
+            }
             fileblobDestructiveDestroy(fb);
             return CL_EFORMAT;
         }
@@ -1698,9 +2010,14 @@ int messageSavePartial(message *m, const char *dir, const char *md5id, unsigned 
                        (int (*)(void *, const unsigned char *, size_t))fileblobAddData,
                        (void *(*)(text *, void *, int))textToFileblob,
                        (void (*)(void *, cli_ctx *))fileblobSetCTX,
+                       messageExportStatus,
                        0);
-    if (!fb)
+    if (!fb) {
+        cli_mark_scan_incomplete(m ? m->ctx : NULL, "MIME partial message spool could not be materialized completely");
+        if (m && m->materialization_status != CL_SUCCESS)
+            return m->materialization_status;
         return CL_EFORMAT;
+    }
     fileblobDestroy(fb);
     return CL_SUCCESS;
 }
@@ -1723,8 +2040,8 @@ static int messageCopyBodySpool(message *m, fileblob *out)
 
     source = m->body_spool;
     if (source->isIncomplete || source->fp == NULL || source->fullname == NULL) {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body spool is not a complete scan source");
+        messageRecordFileblobFailure(m, source,
+                                     "MIME body spool is not a complete scan source");
         return -1;
     }
 
@@ -1732,22 +2049,44 @@ static int messageCopyBodySpool(message *m, fileblob *out)
         m->encodingTypes[0] == NOENCODING ||
         m->encodingTypes[0] == BINARY ||
         m->encodingTypes[0] == EIGHTBIT) {
-        if (fflush(source->fp) != 0 || (input = fopen(source->fullname, "rb")) == NULL)
+        if (fflush(source->fp) != 0) {
+            messageRecordMaterializationStatus(
+                m, CL_EWRITE, "MIME body source spool could not be flushed");
             goto copy_fail;
+        }
+        input = fopen(source->fullname, "rb");
+        if (input == NULL) {
+            messageRecordMaterializationStatus(
+                m, CL_EOPEN, "MIME body source spool could not be opened");
+            goto copy_fail;
+        }
 
         while (!feof(input)) {
-            size_t n = fread(line, 1, sizeof(line), input);
+            size_t n;
+
+            if (messageCheckDeadline(m)) {
+                failed = 1;
+                break;
+            }
+            n = fread(line, 1, sizeof(line), input);
             if (n != 0 && fileblobAddData(out, (const unsigned char *)line, n) < 0) {
+                messageRecordFileblobFailure(m, out,
+                                             "MIME body could not be copied completely from its spool");
                 failed = 1;
                 break;
             }
             if (ferror(input)) {
+                messageRecordMaterializationStatus(
+                    m, CL_EREAD, "MIME body source spool could not be read completely");
                 failed = 1;
                 break;
             }
         }
-        if (fclose(input) != 0)
+        if (fclose(input) != 0) {
+            messageRecordMaterializationStatus(
+                m, CL_EREAD, "MIME body source spool could not be closed after reading");
             failed = 1;
+        }
         input = NULL;
         if (failed)
             goto copy_fail;
@@ -1756,14 +2095,23 @@ static int messageCopyBodySpool(message *m, fileblob *out)
 
     if (m->numberOfEncTypes != 1 ||
         (m->encodingTypes[0] != BASE64 && m->encodingTypes[0] != QUOTEDPRINTABLE)) {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body uses an encoding without a streaming decoder");
+        messageRecordMaterializationStatus(
+            m, CL_EPARSE, "MIME body uses an encoding without a streaming decoder");
         return -1;
     }
 
     enctype   = m->encodingTypes[0];
-    if (fflush(source->fp) != 0 || (input = fopen(source->fullname, "rb")) == NULL)
+    if (fflush(source->fp) != 0) {
+        messageRecordMaterializationStatus(
+            m, CL_EWRITE, "MIME body source spool could not be flushed");
         goto copy_fail;
+    }
+    input = fopen(source->fullname, "rb");
+    if (input == NULL) {
+        messageRecordMaterializationStatus(
+            m, CL_EOPEN, "MIME body source spool could not be opened");
+        goto copy_fail;
+    }
 
     m->base64chars = 0;
     while (fgets(line, sizeof(line), input) != NULL) {
@@ -1771,31 +2119,55 @@ static int messageCopyBodySpool(message *m, fileblob *out)
         unsigned char *end;
         size_t line_len = strlen(line);
 
+        if (messageCheckDeadline(m)) {
+            failed = 1;
+            break;
+        }
+
         if (line_len == sizeof(line) - 1 && line[line_len - 1] != '\n' && !feof(input)) {
-            cli_mark_scan_incomplete(m->ctx,
-                                     "MIME encoded body line exceeded the streaming decoder buffer");
+            messageRecordMaterializationStatus(
+                m, CL_EPARSE,
+                "MIME encoded body line exceeded the streaming decoder buffer");
             failed = 1;
             break;
         }
 
         cli_chomp(line);
         end = decodeLine(m, enctype, line, decoded, sizeof(decoded));
-        if (end == NULL || (end != decoded && fileblobAddData(out, decoded,
-                                                              (size_t)(end - decoded)) < 0)) {
+        if (end == NULL) {
+            messageRecordMaterializationStatus(
+                m, CL_EPARSE, "MIME encoded body could not be decoded completely");
+            failed = 1;
+            break;
+        }
+        if (end != decoded && fileblobAddData(out, decoded,
+                                              (size_t)(end - decoded)) < 0) {
+            if (end != NULL)
+                messageRecordFileblobFailure(m, out,
+                                             "MIME body could not be copied completely from its spool");
             failed = 1;
             break;
         }
     }
-    if (!failed && ferror(input))
+    if (!failed && ferror(input)) {
+        messageRecordMaterializationStatus(
+            m, CL_EREAD, "MIME body source spool could not be read completely");
         failed = 1;
+    }
     if (!failed && m->base64chars) {
         unsigned char decoded[4];
         unsigned char *end = base64Flush(m, decoded);
-        if (end && fileblobAddData(out, decoded, (size_t)(end - decoded)) < 0)
+        if (end && fileblobAddData(out, decoded, (size_t)(end - decoded)) < 0) {
+            messageRecordFileblobFailure(m, out,
+                                         "MIME body could not be copied completely from its spool");
             failed = 1;
+        }
     }
-    if (fclose(input) != 0)
+    if (fclose(input) != 0) {
+        messageRecordMaterializationStatus(
+            m, CL_EREAD, "MIME body source spool could not be closed after reading");
         failed = 1;
+    }
     input = NULL;
 
     if (failed)
@@ -1804,11 +2176,14 @@ static int messageCopyBodySpool(message *m, fileblob *out)
     return 0;
 
 copy_fail:
-    if (input)
-        fclose(input);
+    if (input) {
+        if (fclose(input) != 0)
+            messageRecordMaterializationStatus(
+                m, CL_EREAD, "MIME body source spool could not be closed after reading");
+    }
     m->base64chars = 0;
-    cli_mark_scan_incomplete(m->ctx,
-                             "MIME body could not be copied completely from its spool");
+    messageRecordMaterializationStatus(
+        m, CL_EPARSE, "MIME body could not be copied completely from its spool");
     return -1;
 }
 
@@ -1831,8 +2206,8 @@ static fileblob *messageExportBodySpool(message *m, const char *dir, int destroy
 
     source = m->body_spool;
     if (source->isIncomplete || source->fp == NULL || source->fullname == NULL) {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body spool is not a complete scan source");
+        messageRecordFileblobFailure(m, source,
+                                     "MIME body spool is not a complete scan source");
         return NULL;
     }
 
@@ -1848,12 +2223,18 @@ static fileblob *messageExportBodySpool(message *m, const char *dir, int destroy
     spool_dir = dir;
     if (spool_dir == NULL || *spool_dir == '\0')
         spool_dir = m->ctx ? m->ctx->this_layer_tmpdir : NULL;
-    if (spool_dir == NULL || *spool_dir == '\0')
+    if (spool_dir == NULL || *spool_dir == '\0') {
+        messageRecordMaterializationStatus(
+            m, CL_ECREAT, "MIME body export has no usable temporary directory");
         goto fail;
+    }
 
     out = fileblobCreate();
-    if (out == NULL)
+    if (out == NULL) {
+        messageRecordMaterializationStatus(
+            m, CL_EMEM, "MIME body export output could not be allocated");
         goto fail;
+    }
     filename = messageGetFilename(m);
     fileblobSetFilename(out, spool_dir,
                         (filename && *filename) ? filename : "mailbody");
@@ -1877,11 +2258,23 @@ static fileblob *messageExportBodySpool(message *m, const char *dir, int destroy
 fail:
     if (filename)
         free(filename);
-    if (out)
+    if (out && (out->isIncomplete || out->fp == NULL || out->fullname == NULL)) {
+        messageRecordFileblobFailure(m, out,
+                                     "MIME body could not be exported completely from its spool");
+    }
+    if (out) {
         fileblobDestructiveDestroy(out);
+    }
     cli_mark_scan_incomplete(m->ctx,
                              "MIME body could not be exported completely from its spool");
     return NULL;
+}
+
+cl_error_t messageGetMaterializationStatus(const message *m)
+{
+    if (m == NULL)
+        return CL_EARG;
+    return m->materialization_status;
 }
 
 /*
@@ -1904,6 +2297,7 @@ messageToFileblob(message *m, const char *dir, int destroy)
                        (int (*)(void *, const unsigned char *, size_t))fileblobAddData,
                        (void *(*)(text *, void *, int))textToFileblob,
                        (void (*)(void *, cli_ctx *))fileblobSetCTX,
+                       messageExportStatus,
                        destroy);
     if (destroy && m->body_first) {
         textDestroy(m->body_first);
@@ -1924,8 +2318,9 @@ messageToBlob(message *m, int destroy)
     cli_dbgmsg("messageToBlob\n");
 
     if (m && m->body_spool) {
-        cli_mark_scan_incomplete(m->ctx,
-                                 "MIME body requires a disk-backed export rather than blob materialization");
+        messageRecordMaterializationStatus(
+            m, CL_EPARSE,
+            "MIME body requires a disk-backed export rather than blob materialization");
         return NULL;
     }
 
@@ -1936,6 +2331,7 @@ messageToBlob(message *m, int destroy)
                       (int (*)(void *, const unsigned char *, size_t))blobAddData,
                       (void *(*)(text *, void *, int))textToBlob,
                       (void (*)(void *, cli_ctx *))NULL,
+                      NULL,
                       destroy);
 
     if (destroy && m->body_first) {
@@ -1980,6 +2376,8 @@ messageToText(message *m)
             }
 
             if (last == NULL) {
+                messageMarkMaterializationFailure(m,
+                                                  "MIME text output node could not be allocated");
                 if (first)
                     textDestroy(first);
                 return NULL;
@@ -1988,6 +2386,13 @@ messageToText(message *m)
                 last->t_line = lineLink(t_line->t_line);
             else
                 last->t_line = NULL; /* empty line */
+            if (t_line->t_line && last->t_line == NULL) {
+                messageMarkMaterializationFailure(m,
+                                                  "MIME text line could not be linked");
+                last->t_next = NULL;
+                textDestroy(first);
+                return NULL;
+            }
         }
         if (last)
             last->t_next = NULL;
@@ -2020,6 +2425,8 @@ messageToText(message *m)
                     }
 
                     if (last == NULL) {
+                        messageMarkMaterializationFailure(m,
+                                                          "MIME text output node could not be allocated");
                         if (first) {
                             textDestroy(first);
                         }
@@ -2029,6 +2436,13 @@ messageToText(message *m)
                         last->t_line = lineLink(t_line->t_line);
                     else
                         last->t_line = NULL; /* empty line */
+                    if (t_line->t_line && last->t_line == NULL) {
+                        messageMarkMaterializationFailure(m,
+                                                          "MIME text line could not be linked");
+                        last->t_next = NULL;
+                        textDestroy(first);
+                        return NULL;
+                    }
                 }
                 continue;
             case UUENCODE:
@@ -2074,17 +2488,36 @@ messageToText(message *m)
 
             if ((line != NULL) && (strlen(line) > sizeof(data))) {
                 cli_errmsg("Internal email parser error: line size greater than size of receiving data buffer\n");
-                break;
+                messageMarkMaterializationFailure(m,
+                                                  "MIME decoded line exceeded its bounded output buffer");
+                if (last)
+                    last->t_next = NULL;
+                if (first)
+                    textDestroy(first);
+                return NULL;
             }
 
             uptr = decodeLine(m, enctype, line, data, sizeof(data));
 
-            if (uptr == NULL)
-                break;
+            if (uptr == NULL) {
+                messageMarkMaterializationFailure(m,
+                                                  "MIME decoded line could not be decoded completely");
+                if (last)
+                    last->t_next = NULL;
+                if (first)
+                    textDestroy(first);
+                return NULL;
+            }
 
             if ((size_t)(uptr - data) > sizeof(data)) {
                 cli_errmsg("Internal email parser error: line size greater than size of receiving data buffer\n");
-                break;
+                messageMarkMaterializationFailure(m,
+                                                  "MIME decoded line exceeded its bounded output buffer");
+                if (last)
+                    last->t_next = NULL;
+                if (first)
+                    textDestroy(first);
+                return NULL;
             }
 
             if (first == NULL)
@@ -2094,8 +2527,13 @@ messageToText(message *m)
                 last         = last->t_next;
             }
 
-            if (last == NULL)
-                break;
+            if (last == NULL) {
+                messageMarkMaterializationFailure(m,
+                                                  "MIME text output node could not be allocated");
+                if (first)
+                    textDestroy(first);
+                return NULL;
+            }
 
             /*
              * If the decoded line is the same as the encoded
@@ -2116,6 +2554,15 @@ messageToText(message *m)
             } else
                 last->t_line = lineCreate((char *)data);
 
+            if (last->t_line == NULL && data[0] != '\n' && data[0] != '\0') {
+                messageMarkMaterializationFailure(m,
+                                                  "MIME decoded text line could not be allocated");
+                last->t_next = NULL;
+                if (first)
+                    textDestroy(first);
+                return NULL;
+            }
+
             if (line && enctype == BASE64)
                 if (strchr(line, '='))
                     break;
@@ -2132,8 +2579,22 @@ messageToText(message *m)
                     last         = last->t_next;
                 }
 
-                if (last != NULL)
-                    last->t_line = lineCreate((char *)data);
+                if (last == NULL) {
+                    messageMarkMaterializationFailure(m,
+                                                      "MIME text output node could not be allocated");
+                    if (first)
+                        textDestroy(first);
+                    return NULL;
+                }
+                last->t_line = lineCreate((char *)data);
+                if (last->t_line == NULL) {
+                    messageMarkMaterializationFailure(m,
+                                                      "MIME decoded text line could not be allocated");
+                    last->t_next = NULL;
+                    if (first)
+                        textDestroy(first);
+                    return NULL;
+                }
             }
             m->base64chars = 0;
         }

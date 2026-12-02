@@ -27,6 +27,7 @@
 #include <sys/time.h>
 #endif
 #include <stdlib.h>
+#include <stdint.h>
 
 // libclamav
 #include "clamav.h"
@@ -43,6 +44,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -249,12 +251,39 @@ static uint32_t deadbeefcounts[64] = {
     0xdeadbeef,
     0xdeadbeef,
 };
+
+static int parse_uint64_arg(const char *text, uint64_t *value)
+{
+    char *end = NULL;
+    unsigned long long parsed;
+    const unsigned char *cursor;
+
+    if (!text || !*text)
+        return 0;
+
+    for (cursor = (const unsigned char *)text; *cursor; cursor++) {
+        if (*cursor < '0' || *cursor > '9')
+            return 0;
+    }
+
+    errno  = 0;
+    parsed = strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0')
+        return 0;
+
+    *value = (uint64_t)parsed;
+    return 1;
+}
+
 int main(int argc, char *argv[])
 {
     FILE *f;
     struct cli_bc *bc;
     struct cli_bc_ctx *ctx;
     int rc, dbgargc, bc_stats = 0;
+    int exit_status = 0;
+    uint64_t parsed_arg;
+    uint64_t match_offsets64[64];
     struct optstruct *opts;
     const struct optstruct *opt;
     unsigned funcid = 0, i;
@@ -421,18 +450,35 @@ int main(int argc, char *argv[])
                                        tracehook_ptr);
 
         if (opts->filename[1]) {
-            funcid = atoi(opts->filename[1]);
+            if (!parse_uint64_arg(opts->filename[1], &parsed_arg) || parsed_arg > UINT_MAX) {
+                fprintf(stderr, "Invalid bytecode function id '%s'\n", opts->filename[1]);
+                optfree(opts);
+                exit(5);
+            }
+            funcid = (unsigned)parsed_arg;
         }
-        cli_bytecode_context_setfuncid(ctx, bc, funcid);
+        rc = cli_bytecode_context_setfuncid(ctx, bc, funcid);
+        if (rc != CL_SUCCESS) {
+            fprintf(stderr, "Unable to select bytecode function %u: %s\n", funcid, cl_strerror(rc));
+            optfree(opts);
+            exit(5);
+        }
         if (debug_flag)
             printf("[clambc] Running bytecode function :%u\n", funcid);
 
         if (opts->filename[1]) {
             i = 2;
             while (opts->filename[i]) {
-                rc = cli_bytecode_context_setparam_int(ctx, i - 2, atoi(opts->filename[i]));
+                if (!parse_uint64_arg(opts->filename[i], &parsed_arg)) {
+                    fprintf(stderr, "Invalid bytecode parameter %u '%s'\n", i - 2, opts->filename[i]);
+                    optfree(opts);
+                    exit(5);
+                }
+                rc = cli_bytecode_context_setparam_int(ctx, i - 2, parsed_arg);
                 if (rc != CL_SUCCESS) {
                     fprintf(stderr, "Unable to set param %u: %s\n", i - 2, cl_strerror(rc));
+                    optfree(opts);
+                    exit(5);
                 }
                 i++;
             }
@@ -466,8 +512,11 @@ int main(int argc, char *argv[])
         }
 
         /* for testing */
-        ctx->hooks.match_counts  = deadbeefcounts;
-        ctx->hooks.match_offsets = deadbeefcounts;
+        for (i = 0; i < 64; i++)
+            match_offsets64[i] = deadbeefcounts[i];
+        ctx->hooks.match_counts    = deadbeefcounts;
+        ctx->hooks.match_offsets   = deadbeefcounts;
+        ctx->hooks.match_offsets64 = match_offsets64;
 
         /*
          * Run the bytecode.
@@ -475,6 +524,7 @@ int main(int argc, char *argv[])
         rc = cli_bytecode_run(&bcs, bc, ctx);
         if (rc != CL_SUCCESS) {
             fprintf(stderr, "Unable to run bytecode: %s\n", cl_strerror(rc));
+            exit_status = 1;
         } else {
             uint64_t v;
             if (debug_flag)
@@ -502,5 +552,5 @@ int main(int argc, char *argv[])
     if (debug_flag)
         printf("[clambc] Exiting\n");
 
-    return 0;
+    return exit_status;
 }

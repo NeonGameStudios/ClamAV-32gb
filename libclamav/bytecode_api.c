@@ -31,9 +31,11 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+#include <stdint.h>
 
 #include <json.h>
 #include <bzlib.h>
@@ -73,13 +75,38 @@ static void cli_bcapi_mark_map_read_error(struct cli_bc_ctx *ctx, const char *re
     cli_mark_scan_incomplete(cctx, reason);
 }
 
+static void cli_bcapi_mark_coordinate_error(struct cli_bc_ctx *ctx, const char *reason)
+{
+    cli_ctx *cctx;
+
+    if (!ctx || !ctx->ctx)
+        return;
+
+    cctx = (cli_ctx *)ctx->ctx;
+    cli_mark_scan_incomplete(cctx, reason);
+}
+
 static void cli_bcapi_note_cleanup_failure(cli_ctx *cctx, cl_error_t *status,
                                            cl_error_t failure, const char *reason)
 {
     if (cctx)
         cli_mark_scan_incomplete(cctx, reason);
-    if (status && (*status == CL_SUCCESS || *status == CL_VERIFIED || *status == CL_BREAK))
-        *status = failure;
+    if (status)
+        *status = cli_merge_cleanup_status(*status, failure);
+}
+
+static int cli_bcapi_table_size(unsigned current, size_t element_size,
+                                unsigned *next, size_t *bytes)
+{
+    if (!element_size || current == UINT_MAX)
+        return -1;
+
+    *next = current + 1;
+    if ((size_t)*next > SIZE_MAX / element_size)
+        return -1;
+
+    *bytes = (size_t)*next * element_size;
+    return 0;
 }
 
 struct bc_lzma {
@@ -109,12 +136,25 @@ uint32_t cli_bcapi_test2(struct cli_bc_ctx *ctx, uint32_t a)
 int32_t cli_bcapi_read(struct cli_bc_ctx *ctx, uint8_t *data, int32_t size)
 {
     size_t n;
+    if (!ctx)
+        return -1;
     if (!ctx->fmap) {
         API_MISUSE();
         return -1;
     }
     if (size < 0) {
         cli_warnmsg("bytecode: negative read size: %d\n", size);
+        API_MISUSE();
+        return -1;
+    }
+    if (size > 0 && !data) {
+        cli_dbgmsg("bcapi_read: non-empty read requires a destination buffer\n");
+        API_MISUSE();
+        return -1;
+    }
+    if (ctx->off < 0 || (uint64_t)ctx->off > (uint64_t)SIZE_MAX ||
+        (uint64_t)size > (uint64_t)SIZE_MAX - (uint64_t)ctx->off) {
+        cli_dbgmsg("bcapi_read: offset or requested range is not representable\n");
         API_MISUSE();
         return -1;
     }
@@ -138,7 +178,14 @@ int64_t cli_bcapi_read64(struct cli_bc_ctx *ctx, uint8_t *data, uint32_t size)
 {
     size_t n;
 
+    if (!ctx)
+        return -1;
     if (!ctx->fmap || ctx->off < 0 || (uint64_t)ctx->off > (uint64_t)SIZE_MAX) {
+        API_MISUSE();
+        return -1;
+    }
+    if (size != 0 && !data) {
+        cli_dbgmsg("bcapi_read64: non-empty read requires a destination buffer\n");
         API_MISUSE();
         return -1;
     }
@@ -164,41 +211,62 @@ int64_t cli_bcapi_read64(struct cli_bc_ctx *ctx, uint8_t *data, uint32_t size)
 
 int32_t cli_bcapi_seek(struct cli_bc_ctx *ctx, int32_t pos, uint32_t whence)
 {
-    off_t off;
-    if (!ctx->fmap) {
+    int64_t base;
+    int64_t off;
+
+    if (!ctx || !ctx->fmap) {
         cli_dbgmsg("bcapi_seek: no fmap\n");
-        API_MISUSE();
+        if (ctx)
+            API_MISUSE();
         return -1;
     }
     switch (whence) {
         case 0:
-            off = pos;
+            base = 0;
             break;
         case 1:
-            off = ctx->off + pos;
+            if (ctx->off < 0)
+                return -1;
+            base = (int64_t)ctx->off;
             break;
         case 2:
-            off = ctx->file_size + pos;
+            base = ctx->file_size;
             break;
         default:
             API_MISUSE();
             cli_dbgmsg("bcapi_seek: invalid whence value\n");
             return -1;
     }
-    if (off < 0 || off > ctx->file_size) {
+    if (pos < 0) {
+        int64_t magnitude = (int64_t)(-(pos + 1)) + 1;
+        if (base < magnitude)
+            return -1;
+        off = base - magnitude;
+    } else {
+        if (base > INT64_MAX - (int64_t)pos)
+            return -1;
+        off = base + pos;
+    }
+    if (off < 0 || (uint64_t)off > (uint64_t)ctx->file_size) {
         cli_dbgmsg("bcapi_seek: out of file: %lld (max %d)\n",
                    (long long)off, ctx->file_size);
         return -1;
     }
+    if ((uint64_t)off > (uint64_t)INT32_MAX) {
+        cli_bcapi_mark_coordinate_error(ctx, "Bytecode v1 seek result requires 64-bit file coordinates");
+        return -1;
+    }
     cli_event_int(EV, BCEV_OFFSET, off);
-    ctx->off = off;
-    return off;
+    ctx->off = (off_t)off;
+    return (int32_t)off;
 }
 
 int64_t cli_bcapi_seek64(struct cli_bc_ctx *ctx, int64_t pos, uint32_t whence)
 {
     uint64_t base, target;
 
+    if (!ctx)
+        return -1;
     if (!ctx->fmap || ctx->off < 0) {
         API_MISUSE();
         return -1;
@@ -240,14 +308,20 @@ int64_t cli_bcapi_seek64(struct cli_bc_ctx *ctx, int64_t pos, uint32_t whence)
 
 uint32_t cli_bcapi_debug_print_str(struct cli_bc_ctx *ctx, const uint8_t *str, uint32_t len)
 {
-    UNUSEDPARAM(len);
-    cli_event_fastdata(EV, BCEV_DBG_STR, str, strlen((const char *)str));
-    cli_dbgmsg("bytecode debug: %s\n", str);
+    int print_len;
+
+    if (!ctx || !str || !len)
+        return -1;
+    print_len = len > (uint32_t)INT_MAX ? INT_MAX : (int)len;
+    cli_event_fastdata(EV, BCEV_DBG_STR, str, len);
+    cli_dbgmsg("bytecode debug: %.*s\n", print_len, str);
     return 0;
 }
 
 uint32_t cli_bcapi_debug_print_uint(struct cli_bc_ctx *ctx, uint32_t a)
 {
+    if (!ctx)
+        return -1;
     cli_event_int(EV, BCEV_DBG_INT, a);
     // cli_dbgmsg("bytecode debug: %d\n", a);
     // return 0;
@@ -262,7 +336,8 @@ uint32_t cli_bcapi_debug_print_uint(struct cli_bc_ctx *ctx, uint32_t a)
  * executing */
 uint32_t cli_bcapi_setvirusname(struct cli_bc_ctx *ctx, const uint8_t *name, uint32_t len)
 {
-    UNUSEDPARAM(len);
+    if (!ctx || (len && !name))
+        return -1;
     ctx->virname = (const char *)name;
     return 0;
 }
@@ -273,7 +348,10 @@ uint32_t cli_bcapi_disasm_x86(struct cli_bc_ctx *ctx, struct DISASM_RESULT *res,
     const unsigned char *buf;
     const unsigned char *next;
     UNUSEDPARAM(len);
-    if (!res || !ctx->fmap || (size_t)(ctx->off) >= ctx->fmap->len) {
+    if (!ctx || !res || !ctx->fmap || ctx->off < 0 ||
+        (uint64_t)ctx->off >= (uint64_t)ctx->fmap->len) {
+        if (!ctx)
+            return -1;
         API_MISUSE();
         return -1;
     }
@@ -302,10 +380,20 @@ uint32_t cli_bcapi_disasm_x86(struct cli_bc_ctx *ctx, struct DISASM_RESULT *res,
 int32_t cli_bcapi_write(struct cli_bc_ctx *ctx, uint8_t *data, int32_t len)
 {
     char err[128];
+    size_t materialized;
+    size_t unmaterialized;
     size_t res;
     uint64_t write_len;
 
-    cli_ctx *cctx = (cli_ctx *)ctx->ctx;
+    cli_ctx *cctx;
+
+    if (!ctx || (len > 0 && !data))
+        return -1;
+    cctx = (cli_ctx *)ctx->ctx;
+    if (ctx->output_failed) {
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode temporary output was already incomplete");
+        return -1;
+    }
     if (len < 0) {
         cli_warnmsg("Bytecode API: called with negative length!\n");
         API_MISUSE();
@@ -320,14 +408,17 @@ int32_t cli_bcapi_write(struct cli_bc_ctx *ctx, uint8_t *data, int32_t len)
         ctx->tempfile = cli_gentemp_with_prefix(cctx ? cctx->this_layer_tmpdir : NULL, "bcapi_write");
         if (!ctx->tempfile) {
             cli_dbgmsg("Bytecode API: Unable to allocate memory for tempfile\n");
+            cli_bcapi_mark_map_read_error(ctx, "Bytecode temporary output could not be allocated");
             cli_event_error_oom(EV, 0);
             return -1;
         }
         ctx->outfd = open(ctx->tempfile, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
         if (ctx->outfd == -1) {
             cli_warnmsg("Bytecode API: Can't create file %s: %s\n", ctx->tempfile, cli_strerror(errno, err, sizeof(err)));
+            cli_bcapi_mark_map_read_error(ctx, "Bytecode temporary output could not be opened");
             cli_event_error_str(EV, "cli_bcapi_write: Can't create temporary file");
             free(ctx->tempfile);
+            ctx->tempfile = NULL;
             return -1;
         }
         cli_dbgmsg("bytecode opened new tempfile: %s\n", ctx->tempfile);
@@ -339,21 +430,57 @@ int32_t cli_bcapi_write(struct cli_bc_ctx *ctx, uint8_t *data, int32_t len)
     if (cctx && write_len) {
         if (cli_scan_reserve_temporary(cctx, write_len) != CL_SUCCESS)
             return -1;
+        if (cli_checktimelimit(cctx) != CL_SUCCESS) {
+            cli_scan_release_temporary(cctx, write_len);
+            cli_mark_scan_incomplete(cctx, "Bytecode temporary output reached the configured time limit");
+            return -1;
+        }
         if (UINT64_MAX - ctx->temporary_reserved < write_len) {
             cli_scan_release_temporary(cctx, write_len);
             cli_bcapi_mark_map_read_error(ctx, "Bytecode temporary output accounting overflowed");
             return -1;
         }
         ctx->temporary_reserved += write_len;
+        if (cli_checktimelimit(cctx) != CL_SUCCESS) {
+            cli_scan_release_temporary(cctx, write_len);
+            ctx->temporary_reserved -= write_len;
+            cli_mark_scan_incomplete(cctx, "Bytecode temporary output reached the configured time limit");
+            return -1;
+        }
     }
     res = cli_writen(ctx->outfd, data, (size_t)len);
-    if (res > 0) ctx->written += res;
-    if (res == (size_t)-1) {
-        cli_warnmsg("Bytecode API: write failed: %s\n", cli_strerror(errno, err, sizeof(err)));
+    if (res != (size_t)len) {
+        if (res == (size_t)-1)
+            cli_warnmsg("Bytecode API: write failed: %s\n", cli_strerror(errno, err, sizeof(err)));
+        else
+            cli_warnmsg("Bytecode API: short write: %zu of " STDu64 " bytes\n", res, write_len);
         cli_event_error_str(EV, "cli_bcapi_write: write failed");
-        if (cctx)
+
+        /* cli_writen() returns the prefix which reached the file for a
+         * short write. Keep that prefix charged to the shared temporary
+         * budget until the context owns and cleans up the output. Releasing
+         * the full request here would make materialized bytes invisible to
+         * resource accounting while the temporary file still contains them. */
+        materialized = res == (size_t)-1 || res > (size_t)len ? 0 : res;
+        unmaterialized = (size_t)write_len - materialized;
+        if (cctx) {
+            if (unmaterialized) {
+                if (ctx->temporary_reserved < unmaterialized) {
+                    cli_bcapi_mark_map_read_error(ctx, "Bytecode temporary output accounting underflowed");
+                } else {
+                    cli_scan_release_temporary(cctx, unmaterialized);
+                    ctx->temporary_reserved -= unmaterialized;
+                }
+            }
             cli_mark_scan_incomplete(cctx, "Bytecode temporary output could not be written completely");
+        }
+        if (materialized) {
+            ctx->written += (uint64_t)materialized;
+        }
+        ctx->output_failed = 1;
+        return -1;
     }
+    ctx->written += write_len;
     return (int32_t)res;
 }
 
@@ -363,6 +490,8 @@ void cli_bytecode_context_set_trace(struct cli_bc_ctx *ctx, unsigned level,
                                     bc_dbg_callback_trace_val trace_val,
                                     bc_dbg_callback_trace_ptr trace_ptr)
 {
+    if (!ctx)
+        return;
     ctx->trace       = trace;
     ctx->trace_op    = trace_op;
     ctx->trace_val   = trace_val;
@@ -372,6 +501,8 @@ void cli_bytecode_context_set_trace(struct cli_bc_ctx *ctx, unsigned level,
 
 uint32_t cli_bcapi_trace_scope(struct cli_bc_ctx *ctx, const uint8_t *scope, uint32_t scopeid)
 {
+    if (!ctx)
+        return -1;
     if (LIKELY(!ctx->trace_level))
         return 0;
     if (ctx->scope != (const char *)scope) {
@@ -387,6 +518,8 @@ uint32_t cli_bcapi_trace_scope(struct cli_bc_ctx *ctx, const uint8_t *scope, uin
 
 uint32_t cli_bcapi_trace_directory(struct cli_bc_ctx *ctx, const uint8_t *dir, uint32_t dummy)
 {
+    if (!ctx)
+        return -1;
     UNUSEDPARAM(dummy);
     if (LIKELY(!ctx->trace_level))
         return 0;
@@ -396,6 +529,8 @@ uint32_t cli_bcapi_trace_directory(struct cli_bc_ctx *ctx, const uint8_t *dir, u
 
 uint32_t cli_bcapi_trace_source(struct cli_bc_ctx *ctx, const uint8_t *file, uint32_t line)
 {
+    if (!ctx)
+        return -1;
     if (LIKELY(ctx->trace_level < trace_line))
         return 0;
     if (ctx->file != (const char *)file || ctx->line != line) {
@@ -408,8 +543,12 @@ uint32_t cli_bcapi_trace_source(struct cli_bc_ctx *ctx, const uint8_t *file, uin
 
 uint32_t cli_bcapi_trace_op(struct cli_bc_ctx *ctx, const uint8_t *op, uint32_t col)
 {
+    if (!ctx)
+        return -1;
     if (LIKELY(ctx->trace_level < trace_col))
         return 0;
+    if (!ctx->trace)
+        return -1;
     if (ctx->trace_level & 0xc0) {
         ctx->col = col;
         /* func/scope changed and they needed param/location event */
@@ -433,8 +572,12 @@ uint32_t cli_bcapi_trace_op(struct cli_bc_ctx *ctx, const uint8_t *op, uint32_t 
 
 uint32_t cli_bcapi_trace_value(struct cli_bc_ctx *ctx, const uint8_t *name, uint32_t value)
 {
+    if (!ctx)
+        return -1;
     if (LIKELY(ctx->trace_level < trace_val))
         return 0;
+    if (!ctx->trace)
+        return -1;
     if (ctx->trace_level & 0x80) {
         if ((ctx->trace_level & 0x7f) < trace_param)
             return 0;
@@ -447,9 +590,13 @@ uint32_t cli_bcapi_trace_value(struct cli_bc_ctx *ctx, const uint8_t *name, uint
 
 uint32_t cli_bcapi_trace_ptr(struct cli_bc_ctx *ctx, const uint8_t *ptr, uint32_t dummy)
 {
+    if (!ctx)
+        return -1;
     UNUSEDPARAM(dummy);
     if (LIKELY(ctx->trace_level < trace_val))
         return 0;
+    if (!ctx->trace)
+        return -1;
     if (ctx->trace_level & 0x80) {
         if ((ctx->trace_level & 0x7f) < trace_param)
             return 0;
@@ -464,7 +611,13 @@ uint32_t cli_bcapi_pe_rawaddr(struct cli_bc_ctx *ctx, uint32_t rva)
 {
     uint32_t ret;
     unsigned err                      = 0;
-    const struct cli_pe_hook_data *pe = ctx->hooks.pedata;
+    const struct cli_pe_hook_data *pe;
+
+    if (!ctx || !ctx->hooks.pedata)
+        return PE_INVALID_RVA;
+    pe = ctx->hooks.pedata;
+    if (!ctx->sections && pe->nsections)
+        return PE_INVALID_RVA;
 
     ret = cli_rawaddr(rva, ctx->sections, pe->nsections, &err,
                       ctx->file_size, pe->hdr_size);
@@ -504,11 +657,14 @@ static inline const char *cli_memmem(const char *haystack, unsigned hlen,
 static int64_t cli_bcapi_file_find_limit_common(struct cli_bc_ctx *ctx, const uint8_t *data,
                                                 uint32_t len, uint64_t limit)
 {
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
     uint64_t off;
     size_t n;
 
-    if (!map || !len || !limit || ctx->off < 0) {
+    if (!ctx)
+        return -1;
+    map = ctx->fmap;
+    if (!map || !data || !len || !limit || ctx->off < 0) {
         cli_dbgmsg("bcapi_file_find preconditions not met\n");
         API_MISUSE();
         return -1;
@@ -541,24 +697,40 @@ static int64_t cli_bcapi_file_find_limit_common(struct cli_bc_ctx *ctx, const ui
         if (n < len)
             return -1;
         p = cli_memmem(buf, n, data, len);
-        if (p)
-            return (int64_t)(off + (uint64_t)(p - buf));
-        if ((uint64_t)n > limit - off)
+        if (p) {
+            uint64_t result = off + (uint64_t)(p - buf);
+
+            if (result > (uint64_t)INT64_MAX) {
+                cli_bcapi_mark_coordinate_error(ctx, "Bytecode v2 file-find result exceeds the signed 64-bit ABI");
+                return -1;
+            }
+            return (int64_t)result;
+        }
+        if ((uint64_t)n > limit - off || n <= (size_t)(len - 1))
             return -1;
-        off += n;
+        /* Keep the final len - 1 bytes in the next search window. Without
+         * this overlap, a signature split across two fmap reads is missed. */
+        off += n - (size_t)(len - 1);
     }
 }
 
 int32_t cli_bcapi_file_find(struct cli_bc_ctx *ctx, const uint8_t *data, uint32_t len)
 {
-    int64_t result = cli_bcapi_file_find_limit_common(ctx, data, len, ctx->fmap ? ctx->fmap->len : 0);
-    if (result > INT32_MAX)
+    int64_t result;
+    if (!ctx)
         return -1;
+    result = cli_bcapi_file_find_limit_common(ctx, data, len, ctx->fmap ? ctx->fmap->len : 0);
+    if (result > INT32_MAX) {
+        cli_bcapi_mark_coordinate_error(ctx, "Bytecode v1 file-find result requires 64-bit matcher offsets");
+        return -1;
+    }
     return (int32_t)result;
 }
 
 int64_t cli_bcapi_file_find64(struct cli_bc_ctx *ctx, const uint8_t *data, uint32_t len)
 {
+    if (!ctx)
+        return -1;
     return cli_bcapi_file_find_limit_common(ctx, data, len, ctx->fmap ? ctx->fmap->len : 0);
 }
 
@@ -568,13 +740,17 @@ int32_t cli_bcapi_file_find_limit(struct cli_bc_ctx *ctx, const uint8_t *data, u
     if (limit <= 0)
         return -1;
     result = cli_bcapi_file_find_limit_common(ctx, data, len, (uint32_t)limit);
-    if (result > INT32_MAX)
+    if (result > INT32_MAX) {
+        cli_bcapi_mark_coordinate_error(ctx, "Bytecode v1 file-find result requires 64-bit matcher offsets");
         return -1;
+    }
     return (int32_t)result;
 }
 
 int64_t cli_bcapi_file_find_limit64(struct cli_bc_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t limit)
 {
+    if (!ctx)
+        return -1;
     return cli_bcapi_file_find_limit_common(ctx, data, len, limit);
 }
 
@@ -582,6 +758,8 @@ int32_t cli_bcapi_file_byteat64(struct cli_bc_ctx *ctx, uint64_t off)
 {
     unsigned char c;
     size_t n;
+    if (!ctx)
+        return -1;
     if (!ctx->fmap || off > (uint64_t)SIZE_MAX) {
         cli_dbgmsg("bcapi_file_byteat64: invalid map or offset\n");
         return -1;
@@ -604,6 +782,9 @@ int32_t cli_bcapi_file_byteat(struct cli_bc_ctx *ctx, uint32_t off)
 uint8_t *cli_bcapi_malloc(struct cli_bc_ctx *ctx, uint32_t size)
 {
     void *v;
+
+    if (!ctx)
+        return NULL;
 #if USE_MPOOL
     if (!ctx->mpool) {
         ctx->mpool = mpool_create();
@@ -622,9 +803,33 @@ uint8_t *cli_bcapi_malloc(struct cli_bc_ctx *ctx, uint32_t size)
         v = MPOOL_MALLOC(ctx->mpool, size);
     }
 #else
-    /* TODO: implement using a list of pointers we allocated! */
-    cli_errmsg("cli_bcapi_malloc not implemented for systems without mmap yet!\n");
-    v = cli_max_malloc(size);
+    void **new_mallocs;
+
+    if (0 == size || size > CLI_MAX_ALLOCATION) {
+        cli_warnmsg("cli_bcapi_malloc(): File or section is too large to scan (" STDu32 " bytes). For your safety, ClamAV limits how much memory an operation can allocate to %d bytes\n",
+                    size, CLI_MAX_ALLOCATION);
+        v = NULL;
+    } else {
+        v = cli_max_malloc(size);
+        if (v != NULL) {
+            if (ctx->nmallocs == SIZE_MAX ||
+                ctx->nmallocs + 1 > SIZE_MAX / sizeof(*ctx->mallocs)) {
+                free(v);
+                v = NULL;
+            } else {
+                new_mallocs = cli_max_realloc(ctx->mallocs,
+                                              (ctx->nmallocs + 1) * sizeof(*ctx->mallocs));
+                if (new_mallocs == NULL) {
+                    free(v);
+                    v = NULL;
+                } else {
+                    ctx->mallocs                = new_mallocs;
+                    ctx->mallocs[ctx->nmallocs] = v;
+                    ctx->nmallocs++;
+                }
+            }
+        }
+    }
 #endif
     if (!v)
         cli_event_error_oom(EV, size);
@@ -633,6 +838,8 @@ uint8_t *cli_bcapi_malloc(struct cli_bc_ctx *ctx, uint32_t size)
 
 int32_t cli_bcapi_get_pe_section(struct cli_bc_ctx *ctx, struct cli_exe_section *section, uint32_t num)
 {
+    if (!ctx || !section || !ctx->hooks.pedata || !ctx->sections)
+        return -1;
     if (num < ctx->hooks.pedata->nsections) {
         memcpy(section, &ctx->sections[num], sizeof(struct cli_exe_section));
         return 0;
@@ -644,11 +851,14 @@ int32_t cli_bcapi_fill_buffer(struct cli_bc_ctx *ctx, uint8_t *buf,
                               uint32_t buflen, uint32_t filled,
                               uint32_t pos, uint32_t fill)
 {
-    int32_t res, remaining, tofill;
+    int32_t res;
+    uint32_t remaining, tofill;
     UNUSEDPARAM(fill);
-    if (!buf || !buflen || buflen > CLI_MAX_ALLOCATION || filled > buflen) {
+    if (!ctx || !buf || !buflen || buflen > CLI_MAX_ALLOCATION ||
+        filled > buflen || pos > filled) {
         cli_dbgmsg("fill_buffer1\n");
-        API_MISUSE();
+        if (ctx)
+            API_MISUSE();
         return -1;
     }
     if (ctx->off >= ctx->file_size) {
@@ -683,17 +893,32 @@ int32_t cli_bcapi_fill_buffer(struct cli_bc_ctx *ctx, uint8_t *buf,
 int32_t cli_bcapi_extract_new(struct cli_bc_ctx *ctx, int32_t id)
 {
     cli_ctx *cctx;
-    int res = -1;
+    cl_error_t res;
     bool discard_output;
+
+    if (!ctx)
+        return CL_ENULLARG;
+    cctx = (cli_ctx *)ctx->ctx;
+    if (ctx->output_failed) {
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode extracted output was incomplete");
+        return CL_EWRITE;
+    }
 
     cli_event_count(EV, BCEV_EXTRACTED);
     cli_dbgmsg("previous tempfile had " STDu64 " bytes\n", ctx->written);
     if (!ctx->written)
         return 0;
-    if (ctx->ctx && cli_updatelimits(ctx->ctx, ctx->written))
-        return -1;
+    if (ctx->ctx) {
+        /* The reserved descriptor handoff below enters cli_magic_scan(),
+         * which charges this extracted member exactly once as a child layer.
+         * Do not pre-charge it here: doing so consumed MaxScanSize and
+         * MaxFiles before the same member was admitted by the child scanner. */
+        res = CL_SUCCESS;
+    } else {
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode extracted output has no scan context");
+        return CL_ENULLARG;
+    }
     ctx->written = 0;
-    cctx = (cli_ctx *)ctx->ctx;
     if (lseek(ctx->outfd, 0, SEEK_SET) == -1) {
         cli_dbgmsg("bytecode: call to lseek() has failed\n");
         if (cctx)
@@ -748,7 +973,7 @@ int32_t cli_bcapi_read_number(struct cli_bc_ctx *ctx, uint32_t radix)
     int32_t result;
     uint64_t off;
 
-    if ((radix != 10 && radix != 16) || !ctx->fmap)
+    if (!ctx || (radix != 10 && radix != 16) || !ctx->fmap)
         return -1;
     cli_event_int(EV, BCEV_OFFSET, ctx->off);
     while (ctx->off >= 0 && (uint64_t)ctx->off < ctx->fmap->len) {
@@ -784,21 +1009,36 @@ int32_t cli_bcapi_read_number(struct cli_bc_ctx *ctx, uint32_t radix)
 
 int32_t cli_bcapi_hashset_new(struct cli_bc_ctx *ctx)
 {
-    unsigned n            = ctx->nhashsets + 1;
-    struct cli_hashset *s = cli_max_realloc(ctx->hashsets, sizeof(*ctx->hashsets) * n);
+    unsigned n;
+    size_t table_size;
+    struct cli_hashset *s;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nhashsets, sizeof(*ctx->hashsets), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
+    s = cli_max_realloc(ctx->hashsets, table_size);
     if (!s) {
         cli_event_error_oom(EV, 0);
         return -1;
     }
-    ctx->hashsets  = s;
+    ctx->hashsets = s;
+    s             = &s[n - 1];
+    if (cli_hashset_init(s, 16, 80) != CL_SUCCESS) {
+        memset(s, 0, sizeof(*s));
+        return -1;
+    }
     ctx->nhashsets = n;
-    s              = &s[n - 1];
-    cli_hashset_init(s, 16, 80);
     return n - 1;
 }
 
 static struct cli_hashset *get_hashset(struct cli_bc_ctx *ctx, int32_t id)
 {
+    if (!ctx)
+        return NULL;
     if (id < 0 || (unsigned int)id >= ctx->nhashsets || !ctx->hashsets) {
         API_MISUSE();
         return NULL;
@@ -860,74 +1100,96 @@ int32_t cli_bcapi_buffer_pipe_new(struct cli_bc_ctx *ctx, uint32_t size)
 {
     unsigned char *data;
     struct bc_buffer *b;
-    unsigned n = ctx->nbuffers + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nbuffers, sizeof(*ctx->buffers), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
 
     data = cli_max_calloc(1, size);
     if (!data)
         return -1;
-    b = cli_max_realloc(ctx->buffers, sizeof(*ctx->buffers) * n);
+    b = cli_max_realloc(ctx->buffers, table_size);
     if (!b) {
         free(data);
         return -1;
     }
-    ctx->buffers  = b;
-    ctx->nbuffers = n;
-    b             = &b[n - 1];
-
+    ctx->buffers = b;
+    b            = &b[n - 1];
+    /* New slots must not inherit stale fmap ownership from the heap. */
+    memset(b, 0, sizeof(*b));
     b->data         = data;
     b->size         = size;
-    b->write_cursor = b->read_cursor = 0;
+    ctx->nbuffers   = n;
     return n - 1;
 }
 
 int32_t cli_bcapi_buffer_pipe_new_fromfile(struct cli_bc_ctx *ctx, uint32_t at)
 {
     struct bc_buffer *b;
-    unsigned n = ctx->nbuffers + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nbuffers, sizeof(*ctx->buffers), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
 
     if (at >= ctx->file_size)
         return -1;
 
-    b = cli_max_realloc(ctx->buffers, sizeof(*ctx->buffers) * n);
+    b = cli_max_realloc(ctx->buffers, table_size);
     if (!b) {
         return -1;
     }
-    ctx->buffers  = b;
-    ctx->nbuffers = n;
-    b             = &b[n - 1];
-
+    ctx->buffers = b;
+    b            = &b[n - 1];
+    memset(b, 0, sizeof(*b));
     /* NULL data means read from file at pos read_cursor */
-    b->data         = NULL;
-    b->size         = 0;
-    b->read_cursor  = at;
-    b->write_cursor = 0;
+    b->read_cursor = at;
+    ctx->nbuffers  = n;
     return n - 1;
 }
 
 int32_t cli_bcapi_buffer_pipe_new_fromfile64(struct cli_bc_ctx *ctx, uint64_t at)
 {
     struct bc_buffer *b;
-    unsigned n = ctx->nbuffers + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nbuffers, sizeof(*ctx->buffers), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
 
     if (at >= ctx->file_size64 || at > (uint64_t)SIZE_MAX)
         return -1;
 
-    b = cli_max_realloc(ctx->buffers, sizeof(*ctx->buffers) * n);
+    b = cli_max_realloc(ctx->buffers, table_size);
     if (!b)
         return -1;
-    ctx->buffers    = b;
-    ctx->nbuffers   = n;
-    b               = &b[n - 1];
-    b->data         = NULL;
-    b->size         = 0;
-    b->read_cursor  = at;
-    b->write_cursor = 0;
+    ctx->buffers = b;
+    b            = &b[n - 1];
+    memset(b, 0, sizeof(*b));
+    b->read_cursor = at;
+    ctx->nbuffers  = n;
     return n - 1;
 }
 
 static struct bc_buffer *get_buffer(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (!ctx->buffers || id < 0 || (unsigned int)id >= ctx->nbuffers) {
+    if (!ctx || !ctx->buffers || id < 0 || (unsigned int)id >= ctx->nbuffers) {
         cli_dbgmsg("bytecode api: invalid buffer id %u\n", id);
         return NULL;
     }
@@ -957,14 +1219,55 @@ uint64_t cli_bcapi_buffer_pipe_read_avail64(struct cli_bc_ctx *ctx, int32_t id)
     return ctx->file_size64 - b->read_cursor;
 }
 
+static void cli_bcapi_buffer_pipe_release_map_read(struct bc_buffer *b)
+{
+    if (b == NULL || !b->map_read_locked)
+        return;
+
+    if (b->map_read_fmap != NULL && b->map_read_offset <= (uint64_t)SIZE_MAX)
+        fmap_unneed_off(b->map_read_fmap, (size_t)b->map_read_offset, b->map_read_length);
+
+    b->map_read_fmap   = NULL;
+    b->map_read_offset = 0;
+    b->map_read_length = 0;
+    b->map_read_locked = 0;
+}
+
 const uint8_t *cli_bcapi_buffer_pipe_read_get(struct cli_bc_ctx *ctx, int32_t id, uint32_t size)
 {
     struct bc_buffer *b = get_buffer(ctx, id);
+    const uint8_t *result;
+
     if (!b || size > cli_bcapi_buffer_pipe_read_avail(ctx, id) || !size)
         return NULL;
     if (b->data)
         return b->data + b->read_cursor;
-    return fmap_need_off(ctx->fmap, b->read_cursor, size);
+
+    /* A bytecode consumer owns the returned pointer until the matching
+     * read_stopped() call. Release a previous window before replacing it so
+     * an API consumer that retries a read cannot retain locked fmap pages. */
+    cli_bcapi_buffer_pipe_release_map_read(b);
+    if (ctx->fmap == NULL || b->read_cursor > (uint64_t)SIZE_MAX)
+        return NULL;
+
+    if (b->read_cursor > (uint64_t)ctx->fmap->len ||
+        (uint64_t)size > (uint64_t)ctx->fmap->len - b->read_cursor) {
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode buffer-pipe input range is outside the input map");
+        return NULL;
+    }
+
+    result = fmap_need_off(ctx->fmap, (size_t)b->read_cursor, size);
+    if (result == NULL) {
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode buffer-pipe input could not be read completely");
+        return NULL;
+    }
+    if (result != NULL) {
+        b->map_read_fmap   = ctx->fmap;
+        b->map_read_offset = b->read_cursor;
+        b->map_read_length = size;
+        b->map_read_locked = 1;
+    }
+    return result;
 }
 
 int32_t cli_bcapi_buffer_pipe_read_stopped(struct cli_bc_ctx *ctx, int32_t id, uint32_t amount)
@@ -984,6 +1287,14 @@ int32_t cli_bcapi_buffer_pipe_read_stopped(struct cli_bc_ctx *ctx, int32_t id, u
             b->read_cursor = b->write_cursor = 0;
         return 0;
     }
+
+    if (b->read_cursor > ctx->file_size64 || (uint64_t)amount > ctx->file_size64 - b->read_cursor) {
+        cli_bcapi_buffer_pipe_release_map_read(b);
+        b->read_cursor = ctx->file_size64;
+        return -1;
+    }
+
+    cli_bcapi_buffer_pipe_release_map_read(b);
     b->read_cursor += amount;
     return 0;
 }
@@ -1027,6 +1338,7 @@ int32_t cli_bcapi_buffer_pipe_done(struct cli_bc_ctx *ctx, int32_t id)
     struct bc_buffer *b = get_buffer(ctx, id);
     if (!b)
         return -1;
+    cli_bcapi_buffer_pipe_release_map_read(b);
     free(b->data);
     b->data = NULL;
     return -0;
@@ -1037,17 +1349,25 @@ int32_t cli_bcapi_inflate_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to,
     int ret;
     z_stream stream;
     struct bc_inflate *b;
-    unsigned n = ctx->ninflates + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->ninflates, sizeof(*ctx->inflates), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
     if (!get_buffer(ctx, from) || !get_buffer(ctx, to)) {
         cli_dbgmsg("bytecode api: inflate_init: invalid buffers!\n");
         return -1;
     }
-    b = cli_max_realloc(ctx->inflates, sizeof(*ctx->inflates) * n);
+    b = cli_max_realloc(ctx->inflates, table_size);
     if (!b) {
         return -1;
     }
-    ctx->inflates  = b;
-    ctx->ninflates = n;
+    ctx->inflates = b;
     b              = &b[n - 1];
 
     b->from     = from;
@@ -1058,26 +1378,31 @@ int32_t cli_bcapi_inflate_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to,
     switch (ret) {
         case Z_MEM_ERROR:
             cli_dbgmsg("bytecode api: inflateInit2: out of memory!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case Z_VERSION_ERROR:
             cli_dbgmsg("bytecode api: inflateinit2: zlib version error!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case Z_STREAM_ERROR:
             cli_dbgmsg("bytecode api: inflateinit2: zlib stream error!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case Z_OK:
             break;
         default:
             cli_dbgmsg("bytecode api: inflateInit2: unknown error %d\n", ret);
+            memset(b, 0, sizeof(*b));
             return -1;
     }
 
+    ctx->ninflates = n;
     return n - 1;
 }
 
 static struct bc_inflate *get_inflate(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (id < 0 || (unsigned int)id >= ctx->ninflates || !ctx->inflates)
+    if (!ctx || id < 0 || (unsigned int)id >= ctx->ninflates || !ctx->inflates)
         return NULL;
     return &ctx->inflates[id];
 }
@@ -1159,8 +1484,17 @@ int32_t cli_bcapi_lzma_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to)
 {
     int ret;
     struct bc_lzma *b;
-    unsigned n = ctx->nlzmas + 1;
+    unsigned n;
+    size_t table_size;
     unsigned avail_in_orig;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nlzmas, sizeof(*ctx->lzmas), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
 
     if (!get_buffer(ctx, from) || !get_buffer(ctx, to)) {
         cli_dbgmsg("bytecode api: lzma_init: invalid buffers!\n");
@@ -1173,12 +1507,11 @@ int32_t cli_bcapi_lzma_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to)
         return -1;
     }
 
-    b = cli_max_realloc(ctx->lzmas, sizeof(*ctx->lzmas) * n);
+    b = cli_max_realloc(ctx->lzmas, table_size);
     if (!b) {
         return -1;
     }
-    ctx->lzmas  = b;
-    ctx->nlzmas = n;
+    ctx->lzmas = b;
     b           = &b[n - 1];
 
     b->from = from;
@@ -1190,19 +1523,28 @@ int32_t cli_bcapi_lzma_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to)
     b->stream.next_in = (void *)cli_bcapi_buffer_pipe_read_get(ctx, b->from,
                                                                b->stream.avail_in);
 
+    if (!b->stream.next_in) {
+        cli_bcapi_buffer_pipe_read_stopped(ctx, b->from, 0);
+        memset(b, 0, sizeof(*b));
+        return -1;
+    }
+
     if ((ret = cli_LzmaInit(&b->stream, 0)) != LZMA_RESULT_OK) {
         cli_dbgmsg("bytecode api: LzmaInit: Failed to initialize LZMA decompressor: %d!\n", ret);
         cli_bcapi_buffer_pipe_read_stopped(ctx, b->from, avail_in_orig - b->stream.avail_in);
+        cli_LzmaShutdown(&b->stream);
+        memset(b, 0, sizeof(*b));
         return ret;
     }
 
     cli_bcapi_buffer_pipe_read_stopped(ctx, b->from, avail_in_orig - b->stream.avail_in);
+    ctx->nlzmas = n;
     return n - 1;
 }
 
 static struct bc_lzma *get_lzma(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (id < 0 || (unsigned int)id >= ctx->nlzmas || !ctx->lzmas)
+    if (!ctx || id < 0 || (unsigned int)id >= ctx->nlzmas || !ctx->lzmas)
         return NULL;
     return &ctx->lzmas[id];
 }
@@ -1255,17 +1597,25 @@ int32_t cli_bcapi_bzip2_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to)
 {
     int ret;
     struct bc_bzip2 *b;
-    unsigned n = ctx->nbzip2s + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->nbzip2s, sizeof(*ctx->bzip2s), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
     if (!get_buffer(ctx, from) || !get_buffer(ctx, to)) {
         cli_dbgmsg("bytecode api: bzip2_init: invalid buffers!\n");
         return -1;
     }
-    b = cli_max_realloc(ctx->bzip2s, sizeof(*ctx->bzip2s) * n);
+    b = cli_max_realloc(ctx->bzip2s, table_size);
     if (!b) {
         return -1;
     }
-    ctx->bzip2s  = b;
-    ctx->nbzip2s = n;
+    ctx->bzip2s = b;
     b            = &b[n - 1];
 
     b->from = from;
@@ -1275,26 +1625,31 @@ int32_t cli_bcapi_bzip2_init(struct cli_bc_ctx *ctx, int32_t from, int32_t to)
     switch (ret) {
         case BZ_CONFIG_ERROR:
             cli_dbgmsg("bytecode api: BZ2_bzDecompressInit: Library has been mis-compiled!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case BZ_PARAM_ERROR:
             cli_dbgmsg("bytecode api: BZ2_bzDecompressInit: Invalid arguments!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case BZ_MEM_ERROR:
             cli_dbgmsg("bytecode api: BZ2_bzDecompressInit: Insufficient memory available!\n");
+            memset(b, 0, sizeof(*b));
             return -1;
         case BZ_OK:
             break;
         default:
             cli_dbgmsg("bytecode api: BZ2_bzDecompressInit: unknown error %d\n", ret);
+            memset(b, 0, sizeof(*b));
             return -1;
     }
 
+    ctx->nbzip2s = n;
     return n - 1;
 }
 
 static struct bc_bzip2 *get_bzip2(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (id < 0 || (unsigned int)id >= ctx->nbzip2s || !ctx->bzip2s)
+    if (!ctx || id < 0 || (unsigned int)id >= ctx->nbzip2s || !ctx->bzip2s)
         return NULL;
     return &ctx->bzip2s[id];
 }
@@ -1337,12 +1692,16 @@ int32_t cli_bcapi_bzip2_process(struct cli_bc_ctx *ctx, int32_t id)
 
 int32_t cli_bcapi_bzip2_done(struct cli_bc_ctx *ctx, int32_t id)
 {
+    int ret;
     struct bc_bzip2 *b = get_bzip2(ctx, id);
     if (!b || b->from == -1 || b->to == -1)
         return -1;
-    BZ2_bzDecompressEnd(&b->stream);
+    ret = BZ2_bzDecompressEnd(&b->stream);
+    if (ret != BZ_OK)
+        cli_mark_scan_incomplete((cli_ctx *)ctx->ctx,
+                                 "Bytecode BZIP2 decompressor could not be finalized");
     b->from = b->to = -1;
-    return 0;
+    return ret;
 }
 
 int32_t cli_bcapi_bytecode_rt_error(struct cli_bc_ctx *ctx, int32_t id)
@@ -1358,7 +1717,16 @@ int32_t cli_bcapi_jsnorm_init(struct cli_bc_ctx *ctx, int32_t from)
 {
     struct parser_state *state;
     struct bc_jsnorm *b;
-    unsigned n = ctx->njsnorms + 1;
+    unsigned n;
+    size_t table_size;
+
+    if (!ctx)
+        return -1;
+
+    if (cli_bcapi_table_size(ctx->njsnorms, sizeof(*ctx->jsnorms), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
     if (!get_buffer(ctx, from)) {
         cli_dbgmsg("bytecode api: jsnorm_init: invalid buffers!\n");
         return -1;
@@ -1366,33 +1734,41 @@ int32_t cli_bcapi_jsnorm_init(struct cli_bc_ctx *ctx, int32_t from)
     state = cli_js_init();
     if (!state)
         return -1;
-    b = cli_max_realloc(ctx->jsnorms, sizeof(*ctx->jsnorms) * n);
+    b = cli_max_realloc(ctx->jsnorms, table_size);
     if (!b) {
         cli_js_destroy(state);
         return -1;
     }
-    ctx->jsnorms  = b;
-    ctx->njsnorms = n;
+    ctx->jsnorms = b;
     b             = &b[n - 1];
     b->from       = from;
     b->state      = state;
     if (!ctx->jsnormdir) {
         cli_ctx *cctx  = (cli_ctx *)ctx->ctx;
-        ctx->jsnormdir = cli_gentemp_with_prefix(cctx ? cctx->engine->tmpdir : NULL, "normalized-js");
-        if (ctx->jsnormdir) {
-            if (mkdir(ctx->jsnormdir, 0700)) {
-                cli_dbgmsg("js: can't create temp dir %s\n", ctx->jsnormdir);
-                free(ctx->jsnormdir);
-                return CL_ETMPDIR;
-            }
+        ctx->jsnormdir = cli_gentemp_with_prefix(cctx && cctx->engine ? cctx->engine->tmpdir : NULL, "normalized-js");
+        if (!ctx->jsnormdir) {
+            cli_bcapi_mark_map_read_error(ctx, "Bytecode normalized JavaScript directory could not be allocated");
+            cli_js_destroy(b->state);
+            memset(b, 0, sizeof(*b));
+            return -1;
+        }
+        if (mkdir(ctx->jsnormdir, 0700)) {
+            cli_dbgmsg("js: can't create temp dir %s\n", ctx->jsnormdir);
+            cli_bcapi_mark_map_read_error(ctx, "Bytecode normalized JavaScript directory could not be created");
+            free(ctx->jsnormdir);
+            ctx->jsnormdir = NULL;
+            cli_js_destroy(b->state);
+            memset(b, 0, sizeof(*b));
+            return CL_ETMPDIR;
         }
     }
+    ctx->njsnorms = n;
     return n - 1;
 }
 
 static struct bc_jsnorm *get_jsnorm(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (id < 0 || (unsigned int)id >= ctx->njsnorms || !ctx->jsnorms)
+    if (!ctx || id < 0 || (unsigned int)id >= ctx->njsnorms || !ctx->jsnorms)
         return NULL;
     return &ctx->jsnorms[id];
 }
@@ -1401,8 +1777,13 @@ int32_t cli_bcapi_jsnorm_process(struct cli_bc_ctx *ctx, int32_t id)
 {
     unsigned avail;
     const unsigned char *in;
-    cli_ctx *cctx       = ctx->ctx;
-    struct bc_jsnorm *b = get_jsnorm(ctx, id);
+    cli_ctx *cctx;
+    struct bc_jsnorm *b;
+
+    if (!ctx)
+        return -1;
+    cctx = ctx->ctx;
+    b    = get_jsnorm(ctx, id);
     if (!b || b->from == -1 || !b->state)
         return -1;
 
@@ -1414,8 +1795,10 @@ int32_t cli_bcapi_jsnorm_process(struct cli_bc_ctx *ctx, int32_t id)
         cli_bcapi_mark_map_read_error(ctx, "JavaScript normalization input accounting overflowed");
         return -1;
     }
-    if (cctx && cli_checklimits("bytecode js api", cctx, ctx->jsnormwritten + avail, 0, 0))
+    if (cctx && cli_checklimits("bytecode js api", cctx, ctx->jsnormwritten + avail, 0, 0)) {
+        (void)cli_bcapi_buffer_pipe_read_stopped(ctx, b->from, avail);
         return -1;
+    }
     cli_bcapi_buffer_pipe_read_stopped(ctx, b->from, avail);
     cli_js_process_buffer(b->state, (char *)in, avail);
     ctx->jsnormwritten += avail;
@@ -1505,7 +1888,9 @@ int32_t cli_bcapi_memstr(struct cli_bc_ctx *ctx, const uint8_t *h, int32_t hs,
                          const uint8_t *n, int32_t ns)
 {
     const uint8_t *s;
-    if (!h || !n || hs < 0 || ns < 0) {
+    if (!ctx || !h || !n || hs < 0 || ns < 0) {
+        if (!ctx)
+            return -1;
         API_MISUSE();
         return -1;
     }
@@ -1533,42 +1918,50 @@ int32_t cli_bcapi_hex2ui(struct cli_bc_ctx *ctx, uint32_t ah, uint32_t bh)
 
 int32_t cli_bcapi_atoi(struct cli_bc_ctx *ctx, const uint8_t *str, int32_t len)
 {
-    int32_t number     = 0;
-    const uint8_t *end = str + len;
+    int32_t number = 0;
+    const uint8_t *end;
     UNUSEDPARAM(ctx);
 
-    while (isspace(*str) && str < end) str++;
+    if (!str || len <= 0)
+        return -1;
+    end = str + len;
+    while (str < end && isspace((unsigned char)*str))
+        str++;
     if (str == end)
         return -1; /* all spaces */
-    if (*str == '+') str++;
+    if (*str == '+')
+        str++;
     if (str == end)
         return -1; /* all spaces and +*/
     if (*str == '-')
         return -1; /* only positive numbers */
-    if (!isdigit(*str))
+    if (!isdigit((unsigned char)*str))
         return -1;
-    while (isdigit(*str) && str < end) {
-        number = number * 10 + (*str - '0');
+    while (str < end && isdigit((unsigned char)*str)) {
+        int digit = *str - '0';
+        if (number > (INT32_MAX - digit) / 10)
+            return -1;
+        number = number * 10 + digit;
+        str++;
     }
     return number;
 }
 
 uint32_t cli_bcapi_debug_print_str_start(struct cli_bc_ctx *ctx, const uint8_t *s, uint32_t len)
 {
-    UNUSEDPARAM(ctx);
+    int print_len;
 
-    if (!s || len <= 0)
+    if (!ctx || !s || len == 0)
         return -1;
+    print_len = len > (uint32_t)INT_MAX ? INT_MAX : (int)len;
     cli_event_fastdata(EV, BCEV_DBG_STR, s, len);
-    cli_dbgmsg("bytecode debug: %.*s", len, s);
+    cli_dbgmsg("bytecode debug: %.*s", print_len, s);
     return 0;
 }
 
 uint32_t cli_bcapi_debug_print_str_nonl(struct cli_bc_ctx *ctx, const uint8_t *s, uint32_t len)
 {
-    UNUSEDPARAM(ctx);
-
-    if (!s || len <= 0)
+    if (!ctx || !s || len == 0)
         return -1;
     if (!cli_debug_flag)
         return 0;
@@ -1603,23 +1996,35 @@ uint32_t cli_bcapi_entropy_buffer(struct cli_bc_ctx *ctx, uint8_t *s, int32_t le
 
 int32_t cli_bcapi_map_new(struct cli_bc_ctx *ctx, int32_t keysize, int32_t valuesize)
 {
-    unsigned n = ctx->nmaps + 1;
+    unsigned n;
+    size_t table_size;
     struct cli_map *s;
-    if (!keysize)
+
+    if (!ctx)
         return -1;
-    s = cli_max_realloc(ctx->maps, sizeof(*ctx->maps) * n);
+
+    if (cli_bcapi_table_size(ctx->nmaps, sizeof(*ctx->maps), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
+    if (keysize <= 0 || valuesize < 0)
+        return -1;
+    s = cli_max_realloc(ctx->maps, table_size);
     if (!s)
         return -1;
-    ctx->maps  = s;
-    ctx->nmaps = n;
+    ctx->maps = s;
     s          = &s[n - 1];
-    (void)cli_map_init(s, keysize, valuesize, 16);
+    if (cli_map_init(s, keysize, valuesize, 16) != CL_SUCCESS) {
+        memset(s, 0, sizeof(*s));
+        return -1;
+    }
+    ctx->nmaps = n;
     return n - 1;
 }
 
 static struct cli_map *get_hashtab(struct cli_bc_ctx *ctx, int32_t id)
 {
-    if (id < 0 || (unsigned int)id >= ctx->nmaps || !ctx->maps)
+    if (!ctx || id < 0 || (unsigned int)id >= ctx->nmaps || !ctx->maps)
         return NULL;
     return &ctx->maps[id];
 }
@@ -1756,8 +2161,15 @@ uint32_t cli_bcapi_engine_dconf_level(struct cli_bc_ctx *ctx)
 
 uint32_t cli_bcapi_engine_scan_options(struct cli_bc_ctx *ctx)
 {
-    cli_ctx *cctx    = (cli_ctx *)ctx->ctx;
-    uint32_t options = CL_SCAN_RAW;
+    cli_ctx *cctx;
+    uint32_t options = 0;
+
+    if (ctx == NULL || ctx->ctx == NULL)
+        return 0;
+    cctx = (cli_ctx *)ctx->ctx;
+    if (cctx->options == NULL)
+        return 0;
+    options = CL_SCAN_RAW;
 
     if (cctx->options->general & CL_SCAN_GENERAL_ALLMATCHES)
         options |= CL_SCAN_ALLMATCHES;
@@ -1824,11 +2236,28 @@ uint32_t cli_bcapi_engine_scan_options(struct cli_bc_ctx *ctx)
     return options;
 }
 
+static bool cli_bcapi_option_name_equal(const uint8_t *option_name, uint32_t name_len,
+                                        const char *expected)
+{
+    size_t i;
+    size_t expected_len = strlen(expected);
+
+    if ((size_t)name_len != expected_len)
+        return false;
+    for (i = 0; i < expected_len; i++) {
+        uint8_t actual = option_name[i];
+
+        if (actual >= 'A' && actual <= 'Z')
+            actual = (uint8_t)(actual + ('a' - 'A'));
+        if (actual != (uint8_t)expected[i])
+            return false;
+    }
+    return true;
+}
+
 uint32_t cli_bcapi_engine_scan_options_ex(struct cli_bc_ctx *ctx, const uint8_t *option_name, uint32_t name_len)
 {
-    uint32_t i          = 0;
-    uint32_t result     = 0;
-    char *option_name_l = NULL;
+    uint32_t result = 0;
 
     if (ctx == NULL || option_name == NULL || name_len == 0) {
         cli_warnmsg("engine_scan_options_ex: Invalid arguments!\n");
@@ -1841,108 +2270,84 @@ uint32_t cli_bcapi_engine_scan_options_ex(struct cli_bc_ctx *ctx, const uint8_t 
         goto done;
     }
 
-    option_name_l = malloc(name_len + 1);
-    if (NULL == option_name_l) {
-        cli_warnmsg("Failed to allocate memory for option name.\n");
-        goto done;
-    }
-
-    for (i = 0; i < name_len; i++) {
-        option_name_l[0] = tolower(option_name[i]);
-    }
-    option_name_l[name_len] = '\0';
-
-    if (strncmp(option_name_l, "general", MIN(name_len, sizeof("general")))) {
-        if (cli_memstr(option_name_l, name_len, "allmatch", sizeof("allmatch"))) {
-            result = (cctx->options->general & CL_SCAN_GENERAL_ALLMATCHES) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "collect metadata", sizeof("collect metadata"))) {
-            result = (cctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "heuristics", sizeof("heuristics"))) {
-            result = (cctx->options->general & CL_SCAN_GENERAL_HEURISTICS) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "precedence", sizeof("precedence"))) {
-            result = (cctx->options->general & CL_SCAN_GENERAL_HEURISTIC_PRECEDENCE) ? 1 : 0;
-        }
-        /* else unknown option */
-    } else if (strncmp(option_name_l, "parse", MIN(name_len, sizeof("parse")))) {
-        if (cli_memstr(option_name_l, name_len, "archive", sizeof("archive"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_ARCHIVE) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "elf", sizeof("elf"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_ELF) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "pdf", sizeof("pdf"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_PDF) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "swf", sizeof("swf"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_SWF) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "hwp3", sizeof("hwp3"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_HWP3) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "xmldocs", sizeof("xmldocs"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_XMLDOCS) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "mail", sizeof("mail"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_MAIL) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "ole2", sizeof("ole2"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_OLE2) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "html", sizeof("html"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_HTML) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "pe", sizeof("pe"))) {
-            result = (cctx->options->parse & CL_SCAN_PARSE_PE) ? 1 : 0;
-        }
-        /* else unknown option */
-    } else if (strncmp(option_name_l, "heuristic", MIN(name_len, sizeof("heuristic")))) {
-        if (cli_memstr(option_name_l, name_len, "broken", sizeof("broken"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_BROKEN) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "exceeds max", sizeof("exceeds max"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "phishing ssl mismatch", sizeof("phishing ssl mismatch"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_PHISHING_SSL_MISMATCH) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "phishing cloak", sizeof("phishing cloak"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_PHISHING_CLOAK) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "macros", sizeof("macros"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_MACROS) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "encrypted archive", sizeof("encrypted archive"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_ENCRYPTED_ARCHIVE) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "encrypted doc", sizeof("encrypted doc"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_ENCRYPTED_DOC) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "partition intersection", sizeof("partition intersection"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_PARTITION_INTXN) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "structured", sizeof("structured"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "structured ssn normal", sizeof("structured ssn normal"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_SSN_NORMAL) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "structured ssn stripped", sizeof("structured ssn stripped"))) {
-            result = (cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_SSN_STRIPPED) ? 1 : 0;
-        }
-        /* else unknown option */
-    } else if (strncmp(option_name_l, "mail", MIN(name_len, sizeof("mail")))) {
-        if (cli_memstr(option_name_l, name_len, "partial message", sizeof("partial message"))) {
-            result = (cctx->options->mail & CL_SCAN_MAIL_PARTIAL_MESSAGE) ? 1 : 0;
-        }
-        /* else unknown option */
-    } else if (strncmp(option_name_l, "dev", MIN(name_len, sizeof("dev")))) {
-        if (cli_memstr(option_name_l, name_len, "collect sha", sizeof("collect sha"))) {
-            result = (cctx->options->dev & CL_SCAN_DEV_COLLECT_SHA) ? 1 : 0;
-        } else if (cli_memstr(option_name_l, name_len, "collect performance info", sizeof("collect performance info"))) {
-            result = (cctx->options->dev & CL_SCAN_DEV_COLLECT_PERFORMANCE_INFO) ? 1 : 0;
-        }
-        /* else unknown option */
-    }
-    /* else unknown option */
+#define OPTION_IS(name) cli_bcapi_option_name_equal(option_name, name_len, (name))
+    if (OPTION_IS("general allmatch"))
+        result = !!(cctx->options->general & CL_SCAN_GENERAL_ALLMATCHES);
+    else if (OPTION_IS("general collect metadata"))
+        result = !!(cctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA);
+    else if (OPTION_IS("general heuristics"))
+        result = !!(cctx->options->general & CL_SCAN_GENERAL_HEURISTICS);
+    else if (OPTION_IS("heuristic precedence"))
+        result = !!(cctx->options->general & CL_SCAN_GENERAL_HEURISTIC_PRECEDENCE);
+    else if (OPTION_IS("parse archive"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_ARCHIVE);
+    else if (OPTION_IS("parse elf"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_ELF);
+    else if (OPTION_IS("parse pdf"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_PDF);
+    else if (OPTION_IS("parse swf"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_SWF);
+    else if (OPTION_IS("parse hwp3"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_HWP3);
+    else if (OPTION_IS("parse xmldocs"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_XMLDOCS);
+    else if (OPTION_IS("parse mail"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_MAIL);
+    else if (OPTION_IS("parse ole2"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_OLE2);
+    else if (OPTION_IS("parse html"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_HTML);
+    else if (OPTION_IS("parse pe"))
+        result = !!(cctx->options->parse & CL_SCAN_PARSE_PE);
+    else if (OPTION_IS("heuristic broken"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_BROKEN);
+    else if (OPTION_IS("heuristic exceeds max"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX);
+    else if (OPTION_IS("heuristic phishing ssl mismatch"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_PHISHING_SSL_MISMATCH);
+    else if (OPTION_IS("heuristic phishing cloak"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_PHISHING_CLOAK);
+    else if (OPTION_IS("heuristic macros"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_MACROS);
+    else if (OPTION_IS("heuristic encrypted archive"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_ENCRYPTED_ARCHIVE);
+    else if (OPTION_IS("heuristic encrypted doc"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_ENCRYPTED_DOC);
+    else if (OPTION_IS("heuristic partition intersection"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_PARTITION_INTXN);
+    else if (OPTION_IS("heuristic structured"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED);
+    else if (OPTION_IS("heuristic structured ssn normal"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_SSN_NORMAL);
+    else if (OPTION_IS("heuristic structured ssn stripped"))
+        result = !!(cctx->options->heuristic & CL_SCAN_HEURISTIC_STRUCTURED_SSN_STRIPPED);
+    else if (OPTION_IS("mail partial message"))
+        result = !!(cctx->options->mail & CL_SCAN_MAIL_PARTIAL_MESSAGE);
+    else if (OPTION_IS("dev collect sha"))
+        result = !!(cctx->options->dev & CL_SCAN_DEV_COLLECT_SHA);
+    else if (OPTION_IS("dev collect performance info"))
+        result = !!(cctx->options->dev & CL_SCAN_DEV_COLLECT_PERFORMANCE_INFO);
+#undef OPTION_IS
 
 done:
-
-    if (NULL != option_name_l)
-        free(option_name_l);
-
     return result;
 }
 
 uint32_t cli_bcapi_engine_db_options(struct cli_bc_ctx *ctx)
 {
-    cli_ctx *cctx = (cli_ctx *)ctx->ctx;
+    cli_ctx *cctx;
+
+    if (ctx == NULL || ctx->ctx == NULL)
+        return 0;
+    cctx = (cli_ctx *)ctx->ctx;
+    if (cctx->engine == NULL)
+        return 0;
     return cctx->engine->dboptions;
 }
 
 int32_t cli_bcapi_extract_set_container(struct cli_bc_ctx *ctx, uint32_t ftype)
 {
-    if (ftype > CL_TYPE_IGNORED)
+    if (!ctx || ftype > CL_TYPE_IGNORED)
         return -1;
     ctx->containertype = ftype;
     return 0;
@@ -1951,6 +2356,9 @@ int32_t cli_bcapi_extract_set_container(struct cli_bc_ctx *ctx, uint32_t ftype)
 int32_t cli_bcapi_input_switch(struct cli_bc_ctx *ctx, int32_t extracted_file)
 {
     fmap_t *map;
+
+    if (!ctx)
+        return -1;
     if (0 == extracted_file) {
         /*
          * Set input back to original fmap.
@@ -2003,7 +2411,9 @@ int32_t cli_bcapi_input_switch(struct cli_bc_ctx *ctx, int32_t extracted_file)
 
 uint32_t cli_bcapi_get_environment(struct cli_bc_ctx *ctx, struct cli_environment *env, uint32_t len)
 {
-    if (len > sizeof(*env)) {
+    if (!ctx || !env || len > sizeof(*env) || (len && !ctx->env)) {
+        if (!ctx)
+            return -1;
         cli_dbgmsg("cli_bcapi_get_environment len %u > %lu\n", len, (unsigned long)sizeof(*env));
         return -1;
     }
@@ -2014,6 +2424,8 @@ uint32_t cli_bcapi_get_environment(struct cli_bc_ctx *ctx, struct cli_environmen
 uint32_t cli_bcapi_disable_bytecode_if(struct cli_bc_ctx *ctx, const int8_t *reason, uint32_t len, uint32_t cond)
 {
     UNUSEDPARAM(len);
+    if (!ctx || !ctx->bc || (cond && !reason))
+        return -1;
     if (ctx->bc->kind != BC_STARTUP) {
         cli_dbgmsg("Bytecode must be BC_STARTUP to call disable_bytecode_if\n");
         return -1;
@@ -2031,6 +2443,8 @@ uint32_t cli_bcapi_disable_bytecode_if(struct cli_bc_ctx *ctx, const int8_t *rea
 uint32_t cli_bcapi_disable_jit_if(struct cli_bc_ctx *ctx, const int8_t *reason, uint32_t len, uint32_t cond)
 {
     UNUSEDPARAM(len);
+    if (!ctx || !ctx->bc || (cond && !reason))
+        return -1;
     if (ctx->bc->kind != BC_STARTUP) {
         cli_dbgmsg("Bytecode must be BC_STARTUP to call disable_jit_if\n");
         return -1;
@@ -2052,6 +2466,8 @@ int32_t cli_bcapi_version_compare(struct cli_bc_ctx *ctx, const uint8_t *lhs, ui
     unsigned i = 0, j = 0;
     unsigned long li = 0, ri = 0;
     UNUSEDPARAM(ctx);
+    if ((lhs_len && !lhs) || (rhs_len && !rhs))
+        return -1;
     do {
         while (i < lhs_len && j < rhs_len && lhs[i] == rhs[j] &&
                !isdigit(lhs[i]) && !isdigit(rhs[j])) {
@@ -2089,6 +2505,8 @@ static int check_bits(uint32_t query, uint32_t value, uint8_t shift, uint8_t mas
 
 uint32_t cli_bcapi_check_platform(struct cli_bc_ctx *ctx, uint32_t a, uint32_t b, uint32_t c)
 {
+    if (!ctx || !ctx->env)
+        return 0;
     unsigned ret =
         check_bits(a, ctx->env->platform_id_a, 24, 0xff) &&
         check_bits(a, ctx->env->platform_id_a, 20, 0xf) &&
@@ -2112,21 +2530,21 @@ uint32_t cli_bcapi_check_platform(struct cli_bc_ctx *ctx, uint32_t a, uint32_t b
 
 int32_t cli_bcapi_pdf_get_obj_num(struct cli_bc_ctx *ctx)
 {
-    if (!ctx->pdf_phase)
+    if (!ctx || !ctx->pdf_phase)
         return -1;
     return ctx->pdf_nobjs;
 }
 
 int32_t cli_bcapi_pdf_get_flags(struct cli_bc_ctx *ctx)
 {
-    if (!ctx->pdf_phase)
+    if (!ctx || !ctx->pdf_phase || !ctx->pdf_flags)
         return -1;
     return *ctx->pdf_flags;
 }
 
 int32_t cli_bcapi_pdf_set_flags(struct cli_bc_ctx *ctx, int32_t flags)
 {
-    if (!ctx->pdf_phase)
+    if (!ctx || !ctx->pdf_phase || !ctx->pdf_flags)
         return -1;
     cli_dbgmsg("cli_pdf: bytecode set_flags %08x -> %08x\n",
                *ctx->pdf_flags,
@@ -2138,10 +2556,10 @@ int32_t cli_bcapi_pdf_set_flags(struct cli_bc_ctx *ctx, int32_t flags)
 int32_t cli_bcapi_pdf_lookupobj(struct cli_bc_ctx *ctx, uint32_t objid)
 {
     unsigned i;
-    if (!ctx->pdf_phase)
+    if (!ctx || !ctx->pdf_phase || !ctx->pdf_objs)
         return -1;
     for (i = 0; i < ctx->pdf_nobjs; i++) {
-        if (ctx->pdf_objs[i]->id == objid)
+        if (ctx->pdf_objs[i] && ctx->pdf_objs[i]->id == objid)
             return i;
     }
     return -1;
@@ -2149,23 +2567,27 @@ int32_t cli_bcapi_pdf_lookupobj(struct cli_bc_ctx *ctx, uint32_t objid)
 
 uint64_t cli_bcapi_pdf_getobjsize64(struct cli_bc_ctx *ctx, int32_t objidx)
 {
-    if (!ctx->pdf_phase ||
+    uint32_t next_idx;
+
+    if (!ctx || !ctx->pdf_phase || objidx < 0 || !ctx->pdf_objs ||
         (uint32_t)objidx >= ctx->pdf_nobjs ||
-        ctx->pdf_phase == PDF_PHASE_POSTDUMP /* map is obj itself, no access to pdf anymore */
-    )
+        ctx->pdf_phase == PDF_PHASE_POSTDUMP ||
+        !ctx->pdf_objs[objidx]) /* map is obj itself, no access to pdf anymore */
         return 0;
 
-    if ((uint32_t)(objidx + 1) == ctx->pdf_nobjs) {
+    next_idx = (uint32_t)objidx + 1U;
+    if (next_idx == ctx->pdf_nobjs) {
         if (ctx->pdf_objs[objidx]->start > ctx->pdf_size)
             return 0;
         return ctx->pdf_size - ctx->pdf_objs[objidx]->start;
     }
 
-    if (ctx->pdf_objs[objidx + 1]->start < ctx->pdf_objs[objidx]->start ||
-        ctx->pdf_objs[objidx + 1]->start - ctx->pdf_objs[objidx]->start < 4)
+    if (next_idx >= ctx->pdf_nobjs || !ctx->pdf_objs[next_idx] ||
+        ctx->pdf_objs[next_idx]->start < ctx->pdf_objs[objidx]->start ||
+        ctx->pdf_objs[next_idx]->start - ctx->pdf_objs[objidx]->start < 4)
         return 0;
 
-    return ctx->pdf_objs[objidx + 1]->start - ctx->pdf_objs[objidx]->start - 4;
+    return ctx->pdf_objs[next_idx]->start - ctx->pdf_objs[objidx]->start - 4;
 }
 
 uint32_t cli_bcapi_pdf_getobjsize(struct cli_bc_ctx *ctx, int32_t objidx)
@@ -2178,31 +2600,41 @@ uint32_t cli_bcapi_pdf_getobjsize(struct cli_bc_ctx *ctx, int32_t objidx)
 const uint8_t *cli_bcapi_pdf_getobj(struct cli_bc_ctx *ctx, int32_t objidx, uint32_t amount)
 {
     uint32_t size = cli_bcapi_pdf_getobjsize(ctx, objidx);
-    if (amount > size)
+    const uint8_t *object;
+
+    if (!ctx || !ctx->pdf_phase || ctx->pdf_phase == PDF_PHASE_POSTDUMP ||
+        objidx < 0 || !ctx->pdf_objs || (uint32_t)objidx >= ctx->pdf_nobjs ||
+        !ctx->pdf_objs[objidx] || !ctx->fmap || amount > size)
         return NULL;
-    return fmap_need_off(ctx->fmap, ctx->pdf_objs[objidx]->start, amount);
+    /* The ABI has no matching release call for this borrowed pointer. Keep
+     * the access bounded and unlocked; the bytecode hook consumes it during
+     * the call and cannot safely retain a page lock across hooks. */
+    object = fmap_need_off_once(ctx->fmap, ctx->pdf_objs[objidx]->start, amount);
+    if (object == NULL)
+        cli_bcapi_mark_map_read_error(ctx, "Bytecode PDF object could not be read completely");
+    return object;
 }
 
 int32_t cli_bcapi_pdf_getobjid(struct cli_bc_ctx *ctx, int32_t objidx)
 {
-    if (!ctx->pdf_phase ||
-        (uint32_t)objidx >= ctx->pdf_nobjs)
+    if (!ctx || !ctx->pdf_phase || objidx < 0 || !ctx->pdf_objs ||
+        (uint32_t)objidx >= ctx->pdf_nobjs || !ctx->pdf_objs[objidx])
         return -1;
     return ctx->pdf_objs[objidx]->id;
 }
 
 int32_t cli_bcapi_pdf_getobjflags(struct cli_bc_ctx *ctx, int32_t objidx)
 {
-    if (!ctx->pdf_phase ||
-        (uint32_t)objidx >= ctx->pdf_nobjs)
+    if (!ctx || !ctx->pdf_phase || objidx < 0 || !ctx->pdf_objs ||
+        (uint32_t)objidx >= ctx->pdf_nobjs || !ctx->pdf_objs[objidx])
         return -1;
     return ctx->pdf_objs[objidx]->flags;
 }
 
 int32_t cli_bcapi_pdf_setobjflags(struct cli_bc_ctx *ctx, int32_t objidx, int32_t flags)
 {
-    if (!ctx->pdf_phase ||
-        (uint32_t)objidx >= ctx->pdf_nobjs)
+    if (!ctx || !ctx->pdf_phase || objidx < 0 || !ctx->pdf_objs ||
+        (uint32_t)objidx >= ctx->pdf_nobjs || !ctx->pdf_objs[objidx])
         return -1;
     cli_dbgmsg("cli_pdf: bytecode setobjflags %08x -> %08x\n",
                ctx->pdf_objs[objidx]->flags,
@@ -2215,13 +2647,17 @@ int32_t cli_bcapi_pdf_get_offset(struct cli_bc_ctx *ctx, int32_t objidx)
 {
     uint64_t offset = cli_bcapi_pdf_get_offset64(ctx, objidx);
 
-    return offset > INT32_MAX ? -1 : (int32_t)offset;
+    if (offset > INT32_MAX) {
+        cli_bcapi_mark_coordinate_error(ctx, "Bytecode v1 PDF offset requires 64-bit coordinates");
+        return -1;
+    }
+    return (int32_t)offset;
 }
 
 uint64_t cli_bcapi_pdf_get_offset64(struct cli_bc_ctx *ctx, int32_t objidx)
 {
-    if (!ctx->pdf_phase ||
-        (uint32_t)objidx >= ctx->pdf_nobjs)
+    if (!ctx || !ctx->pdf_phase || objidx < 0 || !ctx->pdf_objs ||
+        (uint32_t)objidx >= ctx->pdf_nobjs || !ctx->pdf_objs[objidx])
         return UINT64_MAX;
     if (ctx->pdf_startoff < 0 ||
         (uint64_t)ctx->pdf_startoff > UINT64_MAX - ctx->pdf_objs[objidx]->start)
@@ -2231,32 +2667,40 @@ uint64_t cli_bcapi_pdf_get_offset64(struct cli_bc_ctx *ctx, int32_t objidx)
 
 int32_t cli_bcapi_pdf_get_phase(struct cli_bc_ctx *ctx)
 {
+    if (!ctx)
+        return -1;
     return ctx->pdf_phase;
 }
 
 int32_t cli_bcapi_pdf_get_dumpedobjid(struct cli_bc_ctx *ctx)
 {
-    if (ctx->pdf_phase != PDF_PHASE_POSTDUMP)
+    if (!ctx || ctx->pdf_phase != PDF_PHASE_POSTDUMP)
         return -1;
     return ctx->pdf_dumpedid;
 }
 
 int32_t cli_bcapi_running_on_jit(struct cli_bc_ctx *ctx)
 {
+    if (!ctx)
+        return 0;
     ctx->no_diff = 1;
     return ctx->on_jit;
 }
 
 int32_t cli_bcapi_get_file_reliability(struct cli_bc_ctx *ctx)
 {
+    if (!ctx)
+        return 3;
     cli_ctx *cctx = (cli_ctx *)ctx->ctx;
     return cctx ? cctx->corrupted_input : 3;
 }
 
 int32_t cli_bcapi_json_is_active(struct cli_bc_ctx *ctx)
 {
+    if (!ctx)
+        return 0;
     cli_ctx *cctx = (cli_ctx *)ctx->ctx;
-    if (cctx->metadata_json != NULL) {
+    if (cctx && cctx->metadata_json != NULL) {
         return 1;
     }
     return 0;
@@ -2264,11 +2708,17 @@ int32_t cli_bcapi_json_is_active(struct cli_bc_ctx *ctx)
 
 static int32_t cli_bcapi_json_objs_init(struct cli_bc_ctx *ctx)
 {
-    unsigned n = ctx->njsonobjs + 1;
+    unsigned n;
+    size_t table_size;
     json_object **j, **jobjs = (json_object **)(ctx->jsonobjs);
     cli_ctx *cctx = (cli_ctx *)ctx->ctx;
 
-    j = cli_max_realloc(jobjs, sizeof(json_object *) * n);
+    if (cli_bcapi_table_size(ctx->njsonobjs, sizeof(json_object *), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
+
+    j = cli_max_realloc(jobjs, table_size);
     if (!j) { /* memory allocation failure */
         cli_event_error_oom(EV, 0);
         return -1;
@@ -2292,6 +2742,7 @@ static int32_t cli_bcapi_json_objs_init(struct cli_bc_ctx *ctx)
 int32_t cli_bcapi_json_get_object(struct cli_bc_ctx *ctx, const int8_t *name, int32_t name_len, int32_t objid)
 {
     unsigned n;
+    size_t name_size, table_size;
     json_object **j, *jobj, **jobjs;
     char *namep;
 
@@ -2307,22 +2758,33 @@ int32_t cli_bcapi_json_get_object(struct cli_bc_ctx *ctx, const int8_t *name, in
         return -1;
     }
 
-    n    = ctx->njsonobjs + 1;
+    if (cli_bcapi_table_size(ctx->njsonobjs, sizeof(json_object *), &n, &table_size) != 0) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
+
     jobj = jobjs[objid];
     if (!jobj) /* shouldn't be possible */
         return -1;
-    namep = (char *)cli_max_malloc(sizeof(char) * (name_len + 1));
+
+    name_size = (size_t)name_len;
+    if (name_size > (size_t)CLI_MAX_ALLOCATION - 1) {
+        cli_event_error_oom(EV, 0);
+        return -1;
+    }
+
+    namep = (char *)cli_max_malloc(name_size + 1);
     if (!namep)
         return -1;
-    strncpy(namep, (char *)name, name_len);
-    namep[name_len] = '\0';
+    strncpy(namep, (char *)name, name_size);
+    namep[name_size] = '\0';
 
     if (!json_object_object_get_ex(jobj, namep, &jobj)) { /* object not found */
         free(namep);
         return 0;
     }
 
-    j = cli_max_realloc(jobjs, sizeof(json_object *) * n);
+    j = cli_max_realloc(jobjs, table_size);
     if (!j) { /* memory allocation failure */
         free(namep);
         cli_event_error_oom(EV, 0);
@@ -2348,6 +2810,8 @@ int32_t cli_bcapi_json_get_type(struct cli_bc_ctx *ctx, int32_t objid)
         cli_dbgmsg("bytecode api[json_get_type]: invalid json objid requested\n");
         return -1;
     }
+    if (!jobjs[objid])
+        return -1;
 
     type = json_object_get_type(jobjs[objid]);
     switch (type) {
@@ -2383,6 +2847,8 @@ int32_t cli_bcapi_json_get_array_length(struct cli_bc_ctx *ctx, int32_t objid)
         cli_dbgmsg("bytecode api[json_array_get_length]: invalid json objid requested\n");
         return -1;
     }
+    if (!jobjs[objid])
+        return -1;
 
     type = json_object_get_type(jobjs[objid]);
     if (type != json_type_array) {
@@ -2396,6 +2862,7 @@ int32_t cli_bcapi_json_get_array_idx(struct cli_bc_ctx *ctx, int32_t idx, int32_
 {
     enum json_type type;
     unsigned n;
+    size_t table_size;
     int length;
     json_object **j, *jarr = NULL, *jobj = NULL, **jobjs;
 
@@ -2417,14 +2884,17 @@ int32_t cli_bcapi_json_get_array_idx(struct cli_bc_ctx *ctx, int32_t idx, int32_
 
     length = json_object_array_length(jarr);
     if (idx >= 0 && idx < length) {
-        n = ctx->njsonobjs + 1;
+        if (cli_bcapi_table_size(ctx->njsonobjs, sizeof(json_object *), &n, &table_size) != 0) {
+            cli_event_error_oom(EV, 0);
+            return -1;
+        }
 
         jobj = json_object_array_get_idx(jarr, idx);
         if (!jobj) { /* object not found */
             return 0;
         }
 
-        j = cli_max_realloc(jobjs, sizeof(json_object *) * n);
+        j = cli_max_realloc(jobjs, table_size);
         if (!j) { /* memory allocation failure */
             cli_event_error_oom(EV, 0);
             return -1;
@@ -2465,7 +2935,9 @@ int32_t cli_bcapi_json_get_string_length(struct cli_bc_ctx *ctx, int32_t objid)
 
     // len = json_object_get_string_len(jobj); /* not in JSON <0.10 */
     jstr = json_object_get_string(jobj);
-    len  = strlen(jstr);
+    if (!jstr || strlen(jstr) > INT32_MAX)
+        return -1;
+    len = (int32_t)strlen(jstr);
 
     return len;
 }
@@ -2478,6 +2950,8 @@ int32_t cli_bcapi_json_get_string(struct cli_bc_ctx *ctx, int8_t *str, int32_t s
     const char *jstr;
 
     INIT_JSON_OBJS(ctx);
+    if (!str || str_len <= 0)
+        return -1;
     jobjs = (json_object **)(ctx->jsonobjs);
     if (objid < 0 || (unsigned int)objid >= ctx->njsonobjs) {
         cli_dbgmsg("bytecode api[json_get_string]: invalid json objid requested\n");
@@ -2495,7 +2969,9 @@ int32_t cli_bcapi_json_get_string(struct cli_bc_ctx *ctx, int8_t *str, int32_t s
 
     // len = json_object_get_string_len(jobj); /* not in JSON <0.10 */
     jstr = json_object_get_string(jobj);
-    len  = strlen(jstr);
+    if (!jstr || strlen(jstr) > INT32_MAX)
+        return -1;
+    len = (int32_t)strlen(jstr);
 
     if (len + 1 > str_len) {
         /* limit on str-len */
@@ -2522,6 +2998,8 @@ int32_t cli_bcapi_json_get_boolean(struct cli_bc_ctx *ctx, int32_t objid)
     }
 
     jobj = jobjs[objid];
+    if (!jobj)
+        return -1;
     return json_object_get_boolean(jobj);
 }
 
@@ -2537,5 +3015,7 @@ int32_t cli_bcapi_json_get_int(struct cli_bc_ctx *ctx, int32_t objid)
     }
 
     jobj = jobjs[objid];
+    if (!jobj)
+        return -1;
     return json_object_get_int(jobj);
 }

@@ -33,6 +33,9 @@ extern "C" {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Glob pattern error: {0}")]
+    GlobPatternError(#[from] glob::PatternError),
+
     #[error("Glob error: {0}")]
     GlobError(#[from] glob::GlobError),
 
@@ -121,6 +124,10 @@ pub const HEURISTICS_LIMITS_EXCEEDED_MAX_SCAN_SIZE: &[u8] =
     b"Heuristics.Limits.Exceeded.MaxScanSize\0";
 pub const HEURISTICS_LIMITS_EXCEEDED_MAX_FILES: &[u8] = b"Heuristics.Limits.Exceeded.MaxFiles\0";
 
+fn archive_metadata_filepos(filepos: usize) -> Option<u32> {
+    u32::try_from(filepos).ok()
+}
+
 /// Append an exceeds-max heuristic alert or metadata entry.
 ///
 /// The C evidence store retains the original `virname` pointer, so the alert
@@ -162,6 +169,23 @@ pub unsafe fn scan_archive_metadata(
     filepos: usize,
     res1: i32,
 ) -> sys::cl_error_t {
+    let filepos = match archive_metadata_filepos(filepos) {
+        Some(filepos) => filepos,
+        None => {
+            /* The legacy metadata callback exposes the member index as a
+             * 32-bit value. Do not silently wrap a large Rust-side index and
+             * publish metadata for the wrong member. */
+            unsafe {
+                sys::cli_mark_scan_incomplete(
+                    ctx,
+                    b"archive metadata member index exceeds the 32-bit callback range\0"
+                        .as_ptr()
+                        .cast(),
+                );
+            }
+            return sys::cl_error_t_CL_ERESOURCE;
+        }
+    };
     let module_name = match std::ffi::CString::new(filename) {
         Ok(name) => name,
         Err(_) => {
@@ -177,9 +201,62 @@ pub unsafe fn scan_archive_metadata(
             filesize_compressed,
             filesize_original,
             i32::from(is_encrypted),
-            filepos as u32,
+            filepos,
             res1,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{archive_metadata_filepos, glob_rm, mkdir_w32, FFIError};
+    use std::ffi::CString;
+
+    #[test]
+    fn archive_metadata_filepos_rejects_narrowing() {
+        assert_eq!(archive_metadata_filepos(0), Some(0));
+        assert_eq!(archive_metadata_filepos(u32::MAX as usize), Some(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(archive_metadata_filepos(u32::MAX as usize + 1), None);
+    }
+
+    #[test]
+    fn glob_pattern_errors_are_fail_visible() {
+        let pattern = CString::new("[unterminated").unwrap();
+        let mut error: *mut FFIError = std::ptr::null_mut();
+
+        let result = unsafe { glob_rm(pattern.as_ptr(), &mut error) };
+
+        assert!(!result);
+        assert!(!error.is_null());
+        unsafe { crate::ffi_util::ffierror_free(error) };
+    }
+
+    #[test]
+    fn glob_null_error_output_is_fail_visible() {
+        let pattern = CString::new("[unterminated").unwrap();
+
+        let result = unsafe { glob_rm(pattern.as_ptr(), std::ptr::null_mut()) };
+
+        assert!(!result);
+    }
+
+    #[test]
+    fn mkdir_null_path_is_fail_visible() {
+        let mut error: *mut FFIError = std::ptr::null_mut();
+
+        let result = unsafe { mkdir_w32(std::ptr::null(), &mut error) };
+
+        assert!(!result);
+        assert!(!error.is_null());
+        unsafe { crate::ffi_util::ffierror_free(error) };
+    }
+
+    #[test]
+    fn mkdir_null_error_output_is_fail_visible() {
+        let result = unsafe { mkdir_w32(std::ptr::null(), std::ptr::null_mut()) };
+
+        assert!(!result);
     }
 }
 
@@ -190,9 +267,19 @@ pub unsafe fn scan_archive_metadata(
 /// No parameters may be NULL.
 #[export_name = "glob_rm"]
 pub unsafe extern "C" fn glob_rm(glob_str: *const c_char, err: *mut *mut FFIError) -> bool {
-    let glob_str = validate_str_param!(glob_str);
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
 
-    for entry in glob(glob_str).expect("Failed to read glob pattern") {
+    let glob_str = validate_str_param!(glob_str, err = err);
+
+    let paths = match glob(glob_str) {
+        Ok(paths) => paths,
+        Err(e) => return ffi_error!(err = err, e),
+    };
+
+    for entry in paths {
         match entry {
             Ok(path) => {
                 debug!("Deleting: {path:?}");
@@ -217,7 +304,12 @@ pub unsafe extern "C" fn glob_rm(glob_str: *const c_char, err: *mut *mut FFIErro
 /// No parameters may be NULL.
 #[export_name = "mkdir_w32"]
 pub unsafe extern "C" fn mkdir_w32(path: *const c_char, err: *mut *mut FFIError) -> bool {
-    let path = validate_str_param!(path);
+    if err.is_null() {
+        warn!("err is NULL");
+        return false;
+    }
+
+    let path = validate_str_param!(path, err = err);
 
     if let Err(e) = std::fs::create_dir_all(&path) {
         warn!("Failed to create directory: {path:?}");

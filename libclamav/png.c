@@ -95,6 +95,17 @@ static cl_error_t png_read_error(cli_ctx *ctx, const char *reason)
     return CL_EREAD;
 }
 
+static size_t png_readn(fmap_t *map, void *dst, uint64_t offset, size_t length)
+{
+    /* A fixed PNG chunk field that extends past EOF is malformed input, not
+     * an operational callback failure. Preserve CL_EREAD only when the
+     * complete requested range is available to the fmap callback. */
+    if (map == NULL || offset > (uint64_t)map->len ||
+        length > map->len - (size_t)offset)
+        return 0;
+    return fmap_readn(map, dst, (size_t)offset, length);
+}
+
 cl_error_t cli_parsepng(cli_ctx *ctx)
 {
     cl_error_t status = CL_SUCCESS;
@@ -106,9 +117,13 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
     uint32_t chunk_data_length_u32 = 0;
     bool have_IEND                 = false;
     bool have_PLTE                 = false;
+    bool have_IHDR                 = false;
+    bool have_IDAT                 = false;
 
     uint64_t width  = 0;
     uint64_t height = 0;
+    uint32_t width_raw;
+    uint32_t height_raw;
 
     uint32_t sample_depth = 0, bit_depth = 0, interlace_method = 0;
     uint64_t num_palette_entries = 0;
@@ -124,13 +139,25 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
 
     if (NULL == ctx) {
         cli_dbgmsg("PNG: passed context was NULL\n");
-        status = CL_EARG;
+        status = CL_ENULLARG;
         goto done;
     }
     map = ctx->fmap;
 
+    if (map == NULL) {
+        status      = png_parse_error(ctx, "PNG input map is unavailable");
+        parse_error = true;
+        goto done;
+    }
+
     while (1) {
-        bytes_read = fmap_readn(map, (void *)&chunk_data_length_u32, offset, PNG_CHUNK_LENGTH_SIZE);
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PNG chunk traversal reached the configured time limit");
+            goto scan_overlay;
+        }
+
+        bytes_read = png_readn(map, (void *)&chunk_data_length_u32, offset, PNG_CHUNK_LENGTH_SIZE);
         if (bytes_read == (size_t)-1) {
             cli_dbgmsg("PNG: read failure while reading chunk length\n");
             status = png_read_error(ctx, "PNG chunk length could not be read completely");
@@ -142,7 +169,7 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
         chunk_data_length = be32_to_host(chunk_data_length_u32);
         offset += PNG_CHUNK_LENGTH_SIZE;
 
-        bytes_read = fmap_readn(map, chunk_type, offset, PNG_CHUNK_TYPE_SIZE);
+        bytes_read = png_readn(map, chunk_type, offset, PNG_CHUNK_TYPE_SIZE);
         if (bytes_read != PNG_CHUNK_TYPE_SIZE) {
             cli_dbgmsg("PNG: EOF while reading chunk type\n");
             status = (bytes_read == (size_t)-1)
@@ -156,6 +183,34 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
         /* GRR:  add 4-character EBCDIC conversion here (chunk_type) */
 
         chunk_type[4] = '\0';
+
+        if (((chunk_type[0] < 'A' || chunk_type[0] > 'Z') &&
+             (chunk_type[0] < 'a' || chunk_type[0] > 'z')) ||
+            ((chunk_type[1] < 'A' || chunk_type[1] > 'Z') &&
+             (chunk_type[1] < 'a' || chunk_type[1] > 'z')) ||
+            ((chunk_type[2] < 'A' || chunk_type[2] > 'Z') &&
+             (chunk_type[2] < 'a' || chunk_type[2] > 'z')) ||
+            ((chunk_type[3] < 'A' || chunk_type[3] > 'Z') &&
+             (chunk_type[3] < 'a' || chunk_type[3] > 'z'))) {
+            cli_dbgmsg("PNG: invalid chunk type bytes\n");
+            status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.InvalidChunkType");
+            parse_error = true;
+            goto scan_overlay;
+        }
+
+        if (!have_IHDR && strcmp(chunk_type, "IHDR") != 0) {
+            cli_dbgmsg("PNG: IHDR is not the first chunk\n");
+            status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.IHDRNotFirst");
+            parse_error = true;
+            goto scan_overlay;
+        }
+
+        if (strcmp(chunk_type, "IHDR") == 0 && have_IHDR) {
+            cli_dbgmsg("PNG: duplicate IHDR chunk\n");
+            status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.DuplicateIHDR");
+            parse_error = true;
+            goto scan_overlay;
+        }
 
         cli_dbgmsg("Chunk Type: %s, Data Length: " STDu64 " bytes\n", chunk_type, chunk_data_length);
 
@@ -195,8 +250,13 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
             /*------*
              | IHDR |
              *------*/
-            width  = be32_to_host(*(uint32_t *)ptr);
-            height = be32_to_host(*(uint32_t *)(ptr + 4));
+            /* The fmap base may be unaligned for nested or memory-backed
+             * inputs. Copy the fixed-width fields before endian conversion
+             * instead of forming a potentially misaligned uint32_t pointer. */
+            memcpy(&width_raw, ptr, sizeof(width_raw));
+            memcpy(&height_raw, ptr + 4, sizeof(height_raw));
+            width  = be32_to_host(width_raw);
+            height = be32_to_host(height_raw);
             if (width == 0 || height == 0 || width > (uint64_t)0x7fffffff || height > (uint64_t)0x7fffffff) {
                 cli_dbgmsg("PNG: invalid image dimensions: width = " STDu64 ", height = " STDu64 "\n", width, height);
                 status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.InvalidDimensions");
@@ -246,7 +306,30 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
                 case 6:
                     sample_depth = bit_depth * 4; /* RGBA */
                     break;
+                case 0:
+                case 3:
+                    break;
+                default:
+                    cli_dbgmsg("PNG: invalid color type (%u)\n", color_type);
+                    status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.InvalidIHDR");
+                    parse_error = true;
+                    goto scan_overlay;
             }
+
+            if ((color_type == 0 && bit_depth != 1 && bit_depth != 2 && bit_depth != 4 &&
+                 bit_depth != 8 && bit_depth != 16) ||
+                (color_type == 2 && bit_depth != 8 && bit_depth != 16) ||
+                (color_type == 3 && bit_depth != 1 && bit_depth != 2 && bit_depth != 4 &&
+                 bit_depth != 8) ||
+                (color_type == 4 && bit_depth != 8 && bit_depth != 16) ||
+                (color_type == 6 && bit_depth != 8 && bit_depth != 16) ||
+                compression_method != 0 || filter_method != 0 || interlace_method > 1) {
+                cli_dbgmsg("PNG: invalid IHDR fields\n");
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.InvalidIHDR");
+                parse_error = true;
+                goto scan_overlay;
+            }
+            have_IHDR = true;
             cli_dbgmsg("  Width:                 " STDu64 "\n", width);
             cli_dbgmsg("  Height:                " STDu64 "\n", height);
             cli_dbgmsg("  Bit Depth:             " STDu32 " (Sample Depth: " STDu32 ")\n", bit_depth, sample_depth);
@@ -259,27 +342,47 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
              | PLTE |
              *------*/
             if (have_PLTE) {
-                cli_dbgmsg("PNG: More than one PTLE chunk found in a PNG file, which is not valid\n");
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.DuplicatePLTE");
+                parse_error = true;
+                goto scan_overlay;
             }
 
-            if (!(chunk_data_length > sizeof(png_palette_entry) * 256 || chunk_data_length % 3 != 0)) {
-                num_palette_entries = chunk_data_length / 3;
+            if (have_IDAT) {
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.PLTEAfterIDAT");
+                parse_error = true;
+                goto scan_overlay;
             }
-            if (color_type == 1) /* for MNG and tRNS */ {
-                color_type = 3;
+
+            if (chunk_data_length < sizeof(png_palette_entry) ||
+                chunk_data_length > (uint64_t)(sizeof(png_palette_entry) * 256U) ||
+                chunk_data_length % sizeof(png_palette_entry) != 0) {
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.InvalidPLTELength");
+                parse_error = true;
+                goto scan_overlay;
             }
 
             if (color_type == 0 || color_type == 4) {
-                cli_dbgmsg("PNG: PTLE chunk found in a PNG file with color type set to (%u), which is not valid\n", color_type);
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.PLTEForGrayscale");
+                parse_error = true;
+                goto scan_overlay;
             }
+
+            num_palette_entries = chunk_data_length / sizeof(png_palette_entry);
             have_PLTE = true;
 
             cli_dbgmsg("  # palette entries: " STDu64 "\n", num_palette_entries);
-        } else if (interlace_method == 0 && strcmp(chunk_type, "IDAT") == 0) {
+        } else if (strcmp(chunk_type, "IDAT") == 0) {
             /*------*
              | IDAT |
              *------*/
-            cli_dbgmsg("  IDAT chunk: image data decompression no longer performed in PNG CVE checker.\n");
+            if (color_type == 3 && !have_PLTE) {
+                status      = png_parse_error(ctx, "Heuristics.Broken.Media.PNG.IndexedImageMissingPLTE");
+                parse_error = true;
+                goto scan_overlay;
+            }
+            have_IDAT = true;
+            if (interlace_method == 0)
+                cli_dbgmsg("  IDAT chunk: image data decompression no longer performed in PNG CVE checker.\n");
         } else if (strcmp(chunk_type, "IEND") == 0) {
             /*------*
              | IEND |
@@ -306,7 +409,7 @@ cl_error_t cli_parsepng(cli_ctx *ctx)
              *------*/
         }
 
-        bytes_read = fmap_readn(map, &chunk_crc, offset, PNG_CHUNK_CRC_SIZE);
+        bytes_read = png_readn(map, &chunk_crc, offset, PNG_CHUNK_CRC_SIZE);
         if (bytes_read != PNG_CHUNK_CRC_SIZE) {
             cli_dbgmsg("PNG: EOF while reading chunk crc\n");
             status = (bytes_read == (size_t)-1)
@@ -339,12 +442,19 @@ scan_overlay:
         /* Check if there's an overlay, and scan it if one exists. */
         if (map->len > offset) {
             cli_dbgmsg("PNG: Found " STDu64 " additional data after end of PNG! Scanning as a nested file.\n", map->len - offset);
+            if (ctx->engine == NULL) {
+                cli_mark_scan_incomplete(ctx, "PNG overlay scan requires an owning engine");
+                status = CL_ENULLARG;
+                goto done;
+            }
             status = cli_magic_scan_nested_fmap_type(map, (size_t)offset, map->len - offset, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             goto done;
         }
     }
 
 done:
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
 
     if (parse_error && (status == CL_SUCCESS))
         status = CL_EPARSE;

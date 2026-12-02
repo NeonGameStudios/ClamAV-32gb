@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "clamav.h"
 #include "fmap.h"
@@ -100,10 +101,14 @@ typedef enum {
 typedef struct file_buff_tag {
     int fd;
     cli_ctx *ctx;
+    uint64_t *temporary_reserved;
+    cl_error_t error;
     bool write_error;
     unsigned char buffer[HTML_FILE_BUFF_LEN];
     uint64_t length;
 } file_buff_t;
+
+static bool htmlnorm_checktimelimit(cli_ctx *ctx, const char *reason);
 
 struct tag_contents {
     size_t pos;
@@ -179,19 +184,37 @@ static inline unsigned int rewind_tospace(const unsigned char *chunk, unsigned i
 
 /* read at most @max_len of data from @m_area or @stream, skipping NULL chars.
  * This used to be called cli_readline, but we don't stop at end-of-line anymore */
-static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int max_len)
+static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int max_len, bool *failed)
 {
     unsigned char *chunk, *start, *ptr, *end;
     unsigned int chunk_len, count;
 
+    if (max_len < 2) {
+        if (failed)
+            *failed = true;
+        if (m_area)
+            m_area->read_error = true;
+        return NULL;
+    }
+
     chunk = (unsigned char *)cli_max_malloc(max_len);
     if (!chunk) {
         cli_errmsg("readchunk: Unable to allocate memory for chunk\n");
+        if (failed)
+            *failed = true;
         return NULL;
     }
 
     /* Try to use the memory buffer first */
     if (m_area) {
+        if (m_area->length < 0 || m_area->offset < 0 || m_area->offset > m_area->length) {
+            m_area->read_error = true;
+            if (failed)
+                *failed = true;
+            free(chunk);
+            return NULL;
+        }
+
         /* maximum we can copy into the buffer,
          * we could have less than max_len bytes available */
         chunk_len = MIN(m_area->length - m_area->offset, max_len - 1);
@@ -205,6 +228,8 @@ static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int
             ptr = m_area->buffer + m_area->offset;
         if (m_area->map && !ptr) {
             m_area->read_error = true;
+            if (failed)
+                *failed = true;
             free(chunk);
             return NULL;
         }
@@ -240,6 +265,8 @@ static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int
             if (!ptr) {
                 if (m_area->map)
                     m_area->read_error = true;
+                if (failed)
+                    *failed = true;
                 cli_warnmsg("fmap inconsistency\n");
                 ptr = end;
             }
@@ -271,6 +298,8 @@ static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int
             return NULL;
         }
         chunk_len = fread(chunk, 1, max_len - 1, stream);
+        if (ferror(stream) && failed)
+            *failed = true;
         if (!chunk_len || chunk_len > max_len - 1) {
             /* EOF, or prevent overflow */
             free(chunk);
@@ -308,7 +337,12 @@ static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int
             if (count < chunk_len) {
                 chunk[count] = '\0';
                 /* seek-back to space */
-                fseek(stream, -(long)(chunk_len - count), SEEK_CUR);
+                if (fseek(stream, -(long)(chunk_len - count), SEEK_CUR) != 0) {
+                    if (failed)
+                        *failed = true;
+                    free(chunk);
+                    return NULL;
+                }
             }
         }
     }
@@ -316,13 +350,84 @@ static unsigned char *cli_readchunk(FILE *stream, m_area_t *m_area, unsigned int
     return chunk;
 }
 
+static void html_output_mark_failure(file_buff_t *fbuff, cl_error_t status, const char *reason)
+{
+    if (fbuff == NULL)
+        return;
+
+    fbuff->write_error = true;
+    if (fbuff->error == CL_SUCCESS)
+        fbuff->error = status;
+    if (fbuff->ctx)
+        cli_mark_scan_incomplete(fbuff->ctx, reason);
+}
+
+static bool html_output_checktimelimit(file_buff_t *fbuff, const char *reason)
+{
+    if (fbuff == NULL || fbuff->ctx == NULL)
+        return true;
+    if (!htmlnorm_checktimelimit(fbuff->ctx, reason)) {
+        html_output_mark_failure(fbuff, CL_ETIMEOUT, reason);
+        return false;
+    }
+    return true;
+}
+
+static bool html_output_reserve(file_buff_t *fbuff, size_t length)
+{
+    cl_error_t status;
+
+    if (fbuff == NULL || length == 0 || fbuff->temporary_reserved == NULL)
+        return true;
+    if (fbuff->ctx == NULL || UINT64_MAX - *fbuff->temporary_reserved < (uint64_t)length) {
+        html_output_mark_failure(fbuff, CL_ERESOURCE, "HTML normalized output exceeds temporary storage limits");
+        return false;
+    }
+    if (!html_output_checktimelimit(fbuff, "HTML normalized output reached the configured time limit"))
+        return false;
+
+    status = cli_scan_reserve_temporary(fbuff->ctx, (uint64_t)length);
+    if (status != CL_SUCCESS) {
+        html_output_mark_failure(fbuff, status, "HTML normalized output exceeds temporary storage limits");
+        return false;
+    }
+    *fbuff->temporary_reserved += (uint64_t)length;
+    if (!html_output_checktimelimit(fbuff, "HTML normalized output reached the configured time limit")) {
+        cli_scan_release_temporary(fbuff->ctx, (uint64_t)length);
+        *fbuff->temporary_reserved -= (uint64_t)length;
+        return false;
+    }
+    return true;
+}
+
+static void html_output_release(file_buff_t *fbuff, size_t length)
+{
+    if (fbuff == NULL || length == 0 || fbuff->temporary_reserved == NULL || fbuff->ctx == NULL)
+        return;
+    if (*fbuff->temporary_reserved < (uint64_t)length)
+        return;
+
+    cli_scan_release_temporary(fbuff->ctx, (uint64_t)length);
+    *fbuff->temporary_reserved -= (uint64_t)length;
+}
+
 static void html_output_flush(file_buff_t *fbuff)
 {
     if (fbuff && (fbuff->length > 0)) {
+        size_t length = (size_t)fbuff->length;
+
+        if (!html_output_reserve(fbuff, length)) {
+            fbuff->length = 0;
+            return;
+        }
+        if (!html_output_checktimelimit(fbuff, "HTML normalized output reached the configured time limit")) {
+            html_output_release(fbuff, length);
+            fbuff->length = 0;
+            return;
+        }
         if (cli_writen(fbuff->fd, fbuff->buffer, fbuff->length) != fbuff->length) {
-            fbuff->write_error = true;
-            if (fbuff->ctx)
-                cli_mark_scan_incomplete(fbuff->ctx, "HTML normalized output could not be written completely");
+            html_output_release(fbuff, length);
+            html_output_mark_failure(fbuff, CL_EWRITE, "HTML normalized output could not be written completely");
         }
         fbuff->length = 0;
     }
@@ -334,6 +439,8 @@ static inline void html_output_c(file_buff_t *fbuff1, unsigned char c)
         if (fbuff1->length == HTML_FILE_BUFF_LEN) {
             html_output_flush(fbuff1);
         }
+        if (fbuff1->write_error)
+            return;
         fbuff1->buffer[fbuff1->length++] = c;
     }
 }
@@ -341,15 +448,21 @@ static inline void html_output_c(file_buff_t *fbuff1, unsigned char c)
 static void html_output_str(file_buff_t *fbuff, const unsigned char *str, size_t len)
 {
     if (fbuff) {
-        if ((fbuff->length + len) >= HTML_FILE_BUFF_LEN) {
+        if (len >= HTML_FILE_BUFF_LEN - fbuff->length) {
             html_output_flush(fbuff);
         }
+        if (fbuff->write_error)
+            return;
         if (len >= HTML_FILE_BUFF_LEN) {
-            html_output_flush(fbuff);
+            if (!html_output_reserve(fbuff, len))
+                return;
+            if (!html_output_checktimelimit(fbuff, "HTML normalized output reached the configured time limit")) {
+                html_output_release(fbuff, len);
+                return;
+            }
             if (cli_writen(fbuff->fd, str, len) != len) {
-                fbuff->write_error = true;
-                if (fbuff->ctx)
-                    cli_mark_scan_incomplete(fbuff->ctx, "HTML normalized output could not be written completely");
+                html_output_release(fbuff, len);
+                html_output_mark_failure(fbuff, CL_EWRITE, "HTML normalized output could not be written completely");
             }
         } else {
             memcpy(fbuff->buffer + fbuff->length, str, len);
@@ -370,104 +483,138 @@ static char *html_tag_arg_value(tag_arguments_t *tags, const char *tag)
     return NULL;
 }
 
-static void html_tag_arg_set(tag_arguments_t *tags, const char *tag, const char *value)
+static bool html_tag_arg_set(tag_arguments_t *tags, const char *tag, const char *value)
 {
     int i;
 
+    if (!tags || !tag || !value)
+        return false;
+
     for (i = 0; i < tags->count; i++) {
         if (strcmp((const char *)tags->tag[i], tag) == 0) {
+            unsigned char *replacement = (unsigned char *)cli_safer_strdup(value);
+
+            /* Do not discard the previously published value until its
+             * replacement has been allocated. Callers can then abort the
+             * current normalized view without leaving partially updated
+             * metadata state behind. */
+            if (replacement == NULL)
+                return false;
             free(tags->value[i]);
-            tags->value[i] = (unsigned char *)cli_safer_strdup(value);
-            return;
+            tags->value[i] = replacement;
+            return true;
         }
     }
-    return;
+    return true;
 }
-void html_tag_arg_add(tag_arguments_t *tags,
+
+cl_error_t cli_html_tag_table_size(size_t count, size_t element_size, size_t *bytes)
+{
+    if (bytes == NULL || element_size == 0)
+        return CL_EARG;
+
+    if (count > SIZE_MAX / element_size ||
+        count > (size_t)CLI_MAX_ALLOCATION / element_size)
+        return CL_ERESOURCE;
+
+    *bytes = count * element_size;
+    return CL_SUCCESS;
+}
+
+bool html_tag_arg_add(tag_arguments_t *tags,
                       const char *tag, char *value)
 {
-    int len, i;
-    int tagCnt          = tags->count;
-    int valueCnt        = tags->count;
-    int contentCnt      = 0;
+    size_t value_len;
+    size_t next_count;
+    size_t tag_table_size;
+    size_t value_table_size;
+    size_t content_table_size;
     unsigned char **tmp = NULL;
+    bool tag_grown = false;
+    bool value_grown = false;
+    bool content_grown = false;
 
-    tmp = (unsigned char **)cli_max_realloc(tags->tag, (tagCnt + 1) * sizeof(char *));
-    if (!tmp) {
+    if (!tags || !tag)
+        return false;
+
+    if (tags->count < 0 || tags->count == INT_MAX)
+        return false;
+
+    if (tags->count > 0 && (!tags->tag || !tags->value ||
+                             (tags->scanContents && !tags->contents)))
+        return false;
+    if (!tags->scanContents && tags->contents)
+        return false;
+
+    next_count = (size_t)tags->count + 1U;
+    if (cli_html_tag_table_size(next_count, sizeof(char *), &tag_table_size) != CL_SUCCESS ||
+        cli_html_tag_table_size(next_count, sizeof(char *), &value_table_size) != CL_SUCCESS ||
+        (tags->scanContents &&
+         cli_html_tag_table_size(next_count, sizeof(*tags->contents), &content_table_size) != CL_SUCCESS))
+        return false;
+
+    tmp = (unsigned char **)cli_max_realloc(tags->tag, tag_table_size);
+    if (!tmp)
         goto done;
-    }
     tags->tag = tmp;
-    tagCnt++;
+    tags->tag[tags->count] = NULL;
+    tag_grown = true;
 
-    tmp = (unsigned char **)cli_max_realloc(tags->value, (valueCnt + 1) * sizeof(char *));
-    if (!tmp) {
+    tmp = (unsigned char **)cli_max_realloc(tags->value, value_table_size);
+    if (!tmp)
         goto done;
-    }
     tags->value = tmp;
-    valueCnt++;
+    tags->value[tags->count] = NULL;
+    value_grown = true;
 
     if (tags->scanContents) {
-        contentCnt = tags->count;
-        tmp        = (unsigned char **)cli_max_realloc(tags->contents, (contentCnt + 1) * sizeof(*tags->contents));
-        if (!tmp) {
+        tmp = (unsigned char **)cli_max_realloc(tags->contents, content_table_size);
+        if (!tmp)
             goto done;
-        }
-        tags->contents             = tmp;
-        tags->contents[contentCnt] = NULL;
-        contentCnt++;
+        tags->contents = tmp;
+        tags->contents[tags->count] = NULL;
+        content_grown = true;
     }
 
     tags->tag[tags->count] = (unsigned char *)cli_safer_strdup(tag);
+    if (!tags->tag[tags->count])
+        goto done;
     if (value) {
         if (*value == '"') {
             tags->value[tags->count] = (unsigned char *)cli_safer_strdup(value + 1);
             if (NULL == tags->value[tags->count]) {
                 goto done;
             }
-            len = strlen((const char *)value + 1);
-            if (len > 0) {
-                tags->value[tags->count][len - 1] = '\0';
+            value_len = strlen((const char *)value + 1);
+            if (value_len > 0) {
+                tags->value[tags->count][value_len - 1] = '\0';
             }
         } else {
             tags->value[tags->count] = (unsigned char *)cli_safer_strdup(value);
+            if (!tags->value[tags->count])
+                goto done;
         }
-    } else {
-        tags->value[tags->count] = NULL;
     }
 
     tags->count++;
-    return;
+    return true;
 
 done:
-    /* Bad error - can't do 100% recovery */
-    for (i = 0; i < tagCnt; i++) {
-        if (tags->tag) {
-            free(tags->tag[i]);
-        }
+    /* A successful realloc may have moved a table. Leave every grown table
+     * installed and preserve the old count, but release only the uncommitted
+     * entry. This keeps the published state valid for callers that choose to
+     * recover after a rejected append. */
+    if (tag_grown && tags->tag) {
+        free(tags->tag[tags->count]);
+        tags->tag[tags->count] = NULL;
     }
-    for (i = 0; i < valueCnt; i++) {
-        if (tags->value) {
-            free(tags->value[i]);
-        }
+    if (value_grown && tags->value) {
+        free(tags->value[tags->count]);
+        tags->value[tags->count] = NULL;
     }
-    for (i = 0; i < contentCnt; i++) {
-        if (tags->contents) {
-            if (tags->contents[i])
-                free(tags->contents[i]);
-        }
-    }
-    if (tags->tag) {
-        free(tags->tag);
-    }
-    if (tags->value) {
-        free(tags->value);
-    }
-    if (tags->contents)
-        free(tags->contents);
-    tags->contents = NULL;
-    tags->tag = tags->value = NULL;
-    tags->count             = 0;
-    return;
+    if (content_grown && tags->contents)
+        tags->contents[tags->count] = NULL;
+    return false;
 }
 
 static void html_output_tag(file_buff_t *fbuff, char *tag, tag_arguments_t *tags)
@@ -494,6 +641,9 @@ static void html_output_tag(file_buff_t *fbuff, char *tag, tag_arguments_t *tags
 void html_tag_arg_free(tag_arguments_t *tags)
 {
     int i;
+
+    if (!tags)
+        return;
 
     for (i = 0; i < tags->count; i++) {
         free(tags->tag[i]);
@@ -524,7 +674,7 @@ static inline void html_tag_contents_append(struct tag_contents *cont, const uns
 {
     size_t i;
     uint32_t mbchar = 0;
-    if (!begin || !end)
+    if (!cont || !begin || !end)
         return;
     for (i = cont->pos; i < MAX_TAG_CONTENTS_LENGTH && (begin < end); i++) {
         uint8_t c = *begin++;
@@ -559,24 +709,31 @@ static inline void html_tag_contents_append(struct tag_contents *cont, const uns
     cont->pos = i;
 }
 
-static inline void html_tag_contents_done(tag_arguments_t *tags, int idx, struct tag_contents *cont)
+static inline bool html_tag_contents_done(tag_arguments_t *tags, int idx, struct tag_contents *cont)
 {
     unsigned char *p;
+
+    if (!tags || !cont || !tags->contents || idx <= 0 || idx > tags->count ||
+        cont->pos >= sizeof(cont->contents))
+        return false;
+
     cont->contents[cont->pos++] = '\0';
     p                           = cli_max_malloc(cont->pos);
     if (!p) {
         cli_errmsg("html_tag_contents_done: Unable to allocate memory for p\n");
-        return;
+        return false;
     }
     memcpy(p, cont->contents, cont->pos);
     tags->contents[idx - 1] = p;
     cont->pos               = 0;
+    return true;
 }
 
 struct screnc_state {
     uint32_t length;
     uint32_t sum;
     uint8_t table_pos;
+    bool trailer_valid;
 };
 
 /* inplace decoding, so that we can normalize it later */
@@ -635,6 +792,7 @@ static void screnc_decode(unsigned char *ptr, struct screnc_state *s)
     }
     if (!s->length) {
         size_t remaining;
+        s->trailer_valid = false;
         if (strlen((const char *)ptr) >= 12) {
             uint64_t expected;
             expected = base64_chars[ptr[0]] < 0 ? 0 : base64_chars[ptr[0]] << 2;
@@ -648,12 +806,11 @@ static void screnc_decode(unsigned char *ptr, struct screnc_state *s)
             ptr += 8;
             if (s->sum != expected) {
                 cli_dbgmsg("screnc_decode: checksum mismatch: %u != %" PRIu64 "\n", s->sum, expected);
+            } else if (strncmp((const char *)ptr, "^#~@", 4) != 0) {
+                cli_dbgmsg("screnc_decode: terminator not found\n");
             } else {
-                if (strncmp((const char *)ptr, "^#~@", 4) != 0) {
-                    cli_dbgmsg("screnc_decode: terminator not found\n");
-                } else {
-                    cli_dbgmsg("screnc_decode: OK\n");
-                }
+                s->trailer_valid = true;
+                cli_dbgmsg("screnc_decode: OK\n");
             }
             ptr += 4;
         }
@@ -666,7 +823,8 @@ static void screnc_decode(unsigned char *ptr, struct screnc_state *s)
 }
 
 static cl_error_t js_process(cli_ctx *ctx, struct parser_state *js_state, const unsigned char *js_begin, const unsigned char *js_end,
-                             const unsigned char *line, const unsigned char *ptr, tag_type in_tag, const char *dirname)
+                             const unsigned char *line, const unsigned char *ptr, tag_type in_tag, const char *dirname,
+                             uint64_t *temporary_reserved)
 {
     if (!js_begin)
         js_begin = line;
@@ -680,7 +838,7 @@ static cl_error_t js_process(cli_ctx *ctx, struct parser_state *js_state, const 
     if (in_tag == TAG_DONT_EXTRACT) {
         /*  we found a /script, normalize script now */
         cli_js_parse_done(js_state);
-        cl_error_t ret = cli_js_output_ctx(js_state, dirname, ctx);
+        cl_error_t ret = cli_js_output_ctx_with_quota(js_state, dirname, ctx, temporary_reserved);
         cli_js_destroy(js_state);
         return ret;
     }
@@ -689,49 +847,66 @@ static cl_error_t js_process(cli_ctx *ctx, struct parser_state *js_state, const 
 
 bool html_insert_form_data(const char *const value, form_data_t *tags)
 {
-    bool bRet  = false;
-    size_t cnt = tags->count + 1;
+    size_t cnt;
+    size_t table_size;
+    char *new_url;
     char **tmp = NULL;
 
-    /*
-     * Do NOT use cli_max_realloc_or_free because all the previously malloc'd tag
-     * values will be leaked when tag is free'd in the case where realloc fails.
-     */
-    tmp = cli_max_realloc(tags->urls, cnt * sizeof(unsigned char *));
+    if (!value || !tags || tags->count == SIZE_MAX)
+        return false;
+
+    cnt = tags->count + 1;
+    if (cli_html_tag_table_size(cnt, sizeof(unsigned char *), &table_size) != CL_SUCCESS)
+        return false;
+
+    /* Allocate the new value first. If table growth fails, the old form-data
+     * table remains valid and ownership is unambiguous. */
+    new_url = cli_safer_strdup(value);
+    if (new_url == NULL)
+        return false;
+
+    tmp = cli_max_realloc(tags->urls, table_size);
     if (!tmp) {
-        goto done;
+        free(new_url);
+        return false;
     }
     tags->urls = tmp;
-
-    tags->urls[tags->count] = cli_safer_strdup(value);
-    if (tags->urls[tags->count]) {
-        tags->count = cnt;
-    }
-
-    bRet = true;
-done:
-    if (!bRet) {
-        memset(tags, 0, sizeof(*tags));
-    }
-
-    return bRet;
+    tags->urls[tags->count] = new_url;
+    tags->count              = cnt;
+    return true;
 }
 
 void html_form_data_tag_free(form_data_t *tags)
 {
     size_t i;
+
+    if (!tags)
+        return;
+
     for (i = 0; i < tags->count; i++) {
         CLI_FREE_AND_SET_NULL(tags->urls[i]);
     }
     CLI_FREE_AND_SET_NULL(tags->urls);
 }
 
-static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf, form_data_t *form_data)
+static bool htmlnorm_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    if (ctx && cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, reason);
+        return false;
+    }
+
+    return true;
+}
+
+static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const char *dirname, tag_arguments_t *hrefs,
+                               const struct cli_dconf *dconf, form_data_t *form_data, uint64_t *temporary_reserved)
 {
     int fd_tmp, tag_length = 0, tag_arg_length = 0;
     bool binary, retval = false, escape = false, hex = false;
     int64_t value = 0, tag_val_length = 0;
     bool look_for_screnc = false, in_screnc = false, text_space_written = false;
+    bool input_failed = false;
     tag_type in_tag  = TAG_DONT_EXTRACT;
     FILE *stream_in  = NULL;
     html_state state = HTML_NORM, next_state = HTML_BAD_STATE, saved_next_state = HTML_BAD_STATE;
@@ -780,7 +955,10 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
             cli_dbgmsg("Invalid HTML fd\n");
             return false;
         }
-        lseek(fd, 0, SEEK_SET);
+        if (lseek(fd, 0, SEEK_SET) == (off_t)-1) {
+            cli_mark_scan_incomplete(ctx, "HTML normalization input could not be positioned");
+            return false;
+        }
         fd_tmp = dup(fd);
         if (fd_tmp < 0) {
             return false;
@@ -788,6 +966,7 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
         stream_in = fdopen(fd_tmp, "r");
         if (!stream_in) {
             close(fd_tmp);
+            cli_mark_scan_incomplete(ctx, "HTML normalization input stream could not be opened");
             return false;
         }
     }
@@ -803,8 +982,10 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
             file_buff_o2 = file_buff_text = NULL;
             goto done;
         }
-        file_buff_o2->ctx         = ctx;
-        file_buff_o2->write_error = false;
+        file_buff_o2->ctx                = ctx;
+        file_buff_o2->temporary_reserved = temporary_reserved;
+        file_buff_o2->error              = CL_SUCCESS;
+        file_buff_o2->write_error        = false;
 
         /* this will still contains scripts that are inside comments */
         snprintf(filename, 1024, "%s" PATHSEP "nocomment.html", dirname);
@@ -824,8 +1005,10 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
             cli_errmsg("cli_html_normalise: Unable to allocate memory for file_buff_text\n");
             goto done;
         }
-        file_buff_text->ctx         = ctx;
-        file_buff_text->write_error = false;
+        file_buff_text->ctx                = ctx;
+        file_buff_text->temporary_reserved = temporary_reserved;
+        file_buff_text->error              = CL_SUCCESS;
+        file_buff_text->write_error        = false;
 
         snprintf(filename, 1024, "%s" PATHSEP "notags.html", dirname);
         file_buff_text->fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
@@ -846,9 +1029,15 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
 
     binary = false;
 
-    ptr = line = cli_readchunk(stream_in, m_area, 8192);
+    if (!htmlnorm_checktimelimit(ctx, "HTML normalization reached the configured time limit"))
+        goto done;
+
+    ptr = line = cli_readchunk(stream_in, m_area, 8192, &input_failed);
 
     while (line) {
+        if (!htmlnorm_checktimelimit(ctx, "HTML normalization reached the configured time limit"))
+            goto done;
+
         if (href_contents_begin)
             href_contents_begin = ptr; /*start of a new line, last line already appended to contents see below*/
         while (*ptr && isspace(*ptr)) {
@@ -1040,7 +1229,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                         html_output_c(file_buff_o2, '>');
                         if (tag_arg_length > 0) {
                             tag_arg[tag_arg_length] = '\0';
-                            html_tag_arg_add(&tag_args, tag_arg, NULL);
+                            if (!html_tag_arg_add(&tag_args, tag_arg, NULL)) {
+                                cli_mark_scan_incomplete(ctx, "HTML tag argument state could not be allocated");
+                                retval = false;
+                                goto done;
+                            }
                         }
                         ptr++;
                         state      = HTML_PROCESS_TAG;
@@ -1069,7 +1262,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                     } else {
                         if (tag_arg_length > 0) {
                             tag_arg[tag_arg_length] = '\0';
-                            html_tag_arg_add(&tag_args, tag_arg, NULL);
+                            if (!html_tag_arg_add(&tag_args, tag_arg, NULL)) {
+                                cli_mark_scan_incomplete(ctx, "HTML tag argument state could not be allocated");
+                                retval = false;
+                                goto done;
+                            }
                         }
                         tag_arg_length = 0;
                         state          = HTML_TAG_ARG;
@@ -1125,7 +1322,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                                     tag_val[tag_val_length++] = '"';
                                 }
                                 tag_val[tag_val_length] = '\0';
-                                html_tag_arg_add(&tag_args, tag_arg, tag_val);
+                                if (!html_tag_arg_add(&tag_args, tag_arg, tag_val)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML tag argument state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
                                 ptr++;
                                 state          = HTML_SKIP_WS;
                                 tag_arg_length = 0;
@@ -1153,7 +1354,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                                     tag_val[tag_val_length++] = '"';
                                 }
                                 tag_val[tag_val_length] = '\0';
-                                html_tag_arg_add(&tag_args, tag_arg, tag_val);
+                                if (!html_tag_arg_add(&tag_args, tag_arg, tag_val)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML tag argument state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
                                 ptr++;
                                 state          = HTML_SKIP_WS;
                                 tag_arg_length = 0;
@@ -1169,7 +1374,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                     } else if (isspace(*ptr) || (*ptr == '>')) {
                         if (quoted == NOT_QUOTED) {
                             tag_val[tag_val_length] = '\0';
-                            html_tag_arg_add(&tag_args, tag_arg, tag_val);
+                            if (!html_tag_arg_add(&tag_args, tag_arg, tag_val)) {
+                                cli_mark_scan_incomplete(ctx, "HTML tag argument state could not be allocated");
+                                retval = false;
+                                goto done;
+                            }
                             state          = HTML_SKIP_WS;
                             tag_arg_length = 0;
                             next_state     = HTML_TAG_ARG;
@@ -1263,7 +1472,8 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                             in_tag = TAG_DONT_EXTRACT;
                             if (js_state) {
                                 js_end            = ptr;
-                                cl_error_t js_ret = js_process(ctx, js_state, js_begin, js_end, line, ptr, in_tag, dirname);
+                                cl_error_t js_ret = js_process(ctx, js_state, js_begin, js_end, line, ptr, in_tag, dirname,
+                                                                temporary_reserved);
                                 js_state          = NULL;
                                 js_begin = js_end = NULL;
                                 if (js_ret != CL_SUCCESS) {
@@ -1303,7 +1513,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
 
                         if (hrefs && hrefs->scanContents && in_ahref) {
                             if (strcmp(tag, "/a") == 0) {
-                                html_tag_contents_done(hrefs, in_ahref, &contents);
+                                if (!html_tag_contents_done(hrefs, in_ahref, &contents)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
                                 in_ahref = 0; /* we are no longer inside an <a href>
                                                         nesting <a> tags not supported, and shouldn't be supported*/
                             }
@@ -1319,13 +1533,21 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                         arg_value = html_tag_arg_value(&tag_args, "language");
                         /* TODO: maybe we can output all tags only via html_output_tag */
                         if (arg_value && (strcasecmp((const char *)arg_value, "jscript.encode") == 0)) {
-                            html_tag_arg_set(&tag_args, "language", "javascript");
+                            if (!html_tag_arg_set(&tag_args, "language", "javascript")) {
+                                cli_mark_scan_incomplete(ctx, "HTML script tag state could not be allocated");
+                                retval = false;
+                                goto done;
+                            }
                             state      = HTML_SKIP_WS;
                             next_state = HTML_JSDECODE;
                             /* we already output the old tag, output the new tag now */
                             html_output_tag(file_buff_o2, tag, &tag_args);
                         } else if (arg_value && (strcasecmp((const char *)arg_value, "vbscript.encode") == 0)) {
-                            html_tag_arg_set(&tag_args, "language", "vbscript");
+                            if (!html_tag_arg_set(&tag_args, "language", "vbscript")) {
+                                cli_mark_scan_incomplete(ctx, "HTML script tag state could not be allocated");
+                                retval = false;
+                                goto done;
+                            }
                             state      = HTML_SKIP_WS;
                             next_state = HTML_JSDECODE;
                             /* we already output the old tag, output the new tag now */
@@ -1371,26 +1593,50 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                                         if (href_contents_begin) {
                                             html_tag_contents_append(&contents, href_contents_begin, ptrend);
                                             /*add pending contents between tags*/
-                                            html_tag_contents_done(hrefs, in_ahref, &contents);
+                                            if (!html_tag_contents_done(hrefs, in_ahref, &contents)) {
+                                                cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                                retval = false;
+                                                goto done;
+                                            }
                                             in_ahref = 0;
                                         }
                                     if (arg_value_title) {
                                         /* title is a 'displayed link'*/
-                                        html_tag_arg_add(hrefs, "href_title", arg_value_title);
+                                        if (!html_tag_arg_add(hrefs, "href_title", arg_value_title)) {
+                                            cli_mark_scan_incomplete(ctx, "HTML link state could not be allocated");
+                                            retval = false;
+                                            goto done;
+                                        }
                                         html_tag_contents_append(&contents, (const unsigned char *)arg_value,
                                                                  (const unsigned char *)arg_value + strlen(arg_value));
-                                        html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                        if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                            cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                            retval = false;
+                                            goto done;
+                                        }
                                     }
                                     if (in_form_action) {
                                         /* form action is the real URL, and href is the 'displayed' */
-                                        html_tag_arg_add(hrefs, "form", arg_value);
+                                        if (!html_tag_arg_add(hrefs, "form", arg_value)) {
+                                            cli_mark_scan_incomplete(ctx, "HTML form-link state could not be allocated");
+                                            retval = false;
+                                            goto done;
+                                        }
                                         contents.pos = 0;
                                         html_tag_contents_append(&contents, in_form_action,
                                                                  in_form_action + strlen((const char *)in_form_action));
-                                        html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                        if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                            cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                            retval = false;
+                                            goto done;
+                                        }
                                     }
                                 }
-                                html_tag_arg_add(hrefs, "href", arg_value);
+                                if (!html_tag_arg_add(hrefs, "href", arg_value)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML link state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
                                 if (hrefs->scanContents) {
                                     in_ahref            = hrefs->count; /* index of this tag (counted from 1) */
                                     href_contents_begin = ptr;          /* contents begin after <a ..> ends */
@@ -1404,71 +1650,152 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                                     free(in_form_action);
                                 }
                                 in_form_action = (unsigned char *)cli_safer_strdup(arg_action_value);
+                                if (!in_form_action) {
+                                    cli_mark_scan_incomplete(ctx, "HTML form-action state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
                                 if (form_data) {
-                                    html_insert_form_data((const char *const)in_form_action, form_data);
+                                    if (!html_insert_form_data((const char *const)in_form_action, form_data)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML form-action metadata could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                 }
                             }
                         } else if (strcmp(tag, "img") == 0) {
                             arg_value = html_tag_arg_value(&tag_args, "src");
                             if (arg_value && strlen(arg_value) > 0) {
-                                html_tag_arg_add(hrefs, "src", arg_value);
-                                if (hrefs->scanContents && in_ahref)
+                                if (!html_tag_arg_add(hrefs, "src", arg_value)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML image-link state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
+                                if (hrefs->scanContents && in_ahref) {
                                     /* "contents" of an img tag, is the URL of its parent <a> tag */
                                     hrefs->contents[hrefs->count - 1] = (unsigned char *)cli_safer_strdup((const char *)hrefs->value[in_ahref - 1]);
+                                    if (!hrefs->contents[hrefs->count - 1]) {
+                                        cli_mark_scan_incomplete(ctx, "HTML image-link content could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
+                                }
                                 if (in_form_action) {
                                     /* form action is the real URL, and href is the 'displayed' */
-                                    html_tag_arg_add(hrefs, "form", arg_value);
+                                    if (!html_tag_arg_add(hrefs, "form", arg_value)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML form-link state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                     contents.pos = 0;
                                     html_tag_contents_append(&contents, in_form_action,
                                                              in_form_action + strlen((const char *)in_form_action));
-                                    html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                    if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                 }
                             }
                             arg_value = html_tag_arg_value(&tag_args, "dynsrc");
                             if (arg_value && strlen(arg_value) > 0) {
-                                html_tag_arg_add(hrefs, "dynsrc", arg_value);
-                                if (hrefs->scanContents && in_ahref)
+                                if (!html_tag_arg_add(hrefs, "dynsrc", arg_value)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML dynamic-image-link state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
+                                if (hrefs->scanContents && in_ahref) {
                                     /* see above */
                                     hrefs->contents[hrefs->count - 1] = (unsigned char *)cli_safer_strdup((const char *)hrefs->value[in_ahref - 1]);
+                                    if (!hrefs->contents[hrefs->count - 1]) {
+                                        cli_mark_scan_incomplete(ctx, "HTML dynamic-image-link content could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
+                                }
                                 if (in_form_action) {
                                     /* form action is the real URL, and href is the 'displayed' */
-                                    html_tag_arg_add(hrefs, "form", arg_value);
+                                    if (!html_tag_arg_add(hrefs, "form", arg_value)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML form-link state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                     contents.pos = 0;
                                     html_tag_contents_append(&contents, in_form_action,
                                                              in_form_action + strlen((const char *)in_form_action));
-                                    html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                    if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                 }
                             }
                         } else if (strcmp(tag, "iframe") == 0) {
                             arg_value = html_tag_arg_value(&tag_args, "src");
                             if (arg_value && strlen(arg_value) > 0) {
-                                html_tag_arg_add(hrefs, "iframe", arg_value);
-                                if (hrefs->scanContents && in_ahref)
+                                if (!html_tag_arg_add(hrefs, "iframe", arg_value)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML iframe-link state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
+                                if (hrefs->scanContents && in_ahref) {
                                     /* see above */
                                     hrefs->contents[hrefs->count - 1] = (unsigned char *)cli_safer_strdup((const char *)hrefs->value[in_ahref - 1]);
+                                    if (!hrefs->contents[hrefs->count - 1]) {
+                                        cli_mark_scan_incomplete(ctx, "HTML iframe-link content could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
+                                }
                                 if (in_form_action) {
                                     /* form action is the real URL, and href is the 'displayed' */
-                                    html_tag_arg_add(hrefs, "form", arg_value);
+                                    if (!html_tag_arg_add(hrefs, "form", arg_value)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML form-link state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                     contents.pos = 0;
                                     html_tag_contents_append(&contents, in_form_action,
                                                              in_form_action + strlen((const char *)in_form_action));
-                                    html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                    if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                 }
                             }
                         } else if (strcmp(tag, "area") == 0) {
                             arg_value = html_tag_arg_value(&tag_args, "href");
                             if (arg_value && strlen(arg_value) > 0) {
-                                html_tag_arg_add(hrefs, "area", arg_value);
-                                if (hrefs->scanContents && in_ahref)
+                                if (!html_tag_arg_add(hrefs, "area", arg_value)) {
+                                    cli_mark_scan_incomplete(ctx, "HTML area-link state could not be allocated");
+                                    retval = false;
+                                    goto done;
+                                }
+                                if (hrefs->scanContents && in_ahref) {
                                     /* see above */
                                     hrefs->contents[hrefs->count - 1] = (unsigned char *)cli_safer_strdup((const char *)hrefs->value[in_ahref - 1]);
+                                    if (!hrefs->contents[hrefs->count - 1]) {
+                                        cli_mark_scan_incomplete(ctx, "HTML area-link content could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
+                                }
                                 if (in_form_action) {
                                     /* form action is the real URL, and href is the 'displayed' */
-                                    html_tag_arg_add(hrefs, "form", arg_value);
+                                    if (!html_tag_arg_add(hrefs, "form", arg_value)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML form-link state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                     contents.pos = 0;
                                     html_tag_contents_append(&contents, in_form_action,
                                                              in_form_action + strlen((const char *)in_form_action));
-                                    html_tag_contents_done(hrefs, hrefs->count, &contents);
+                                    if (!html_tag_contents_done(hrefs, hrefs->count, &contents)) {
+                                        cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+                                        retval = false;
+                                        goto done;
+                                    }
                                 }
                             }
                         }
@@ -1676,6 +2003,11 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                 case HTML_JSDECODE_DECRYPT:
                     screnc_decode(ptr, &screnc_state);
                     if (!screnc_state.length) {
+                        if (!screnc_state.trailer_valid) {
+                            cli_mark_scan_incomplete(ctx, "HTML script-encoded checksum or terminator is invalid");
+                            retval = false;
+                            goto done;
+                        }
                         state      = HTML_NORM;
                         next_state = HTML_BAD_STATE;
                         in_screnc  = false;
@@ -1759,32 +2091,42 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                         if (NULL != file_tmp_o1) {
                             if (file_tmp_o1->fd != -1) {
                                 html_output_flush(file_tmp_o1);
-                                close(file_tmp_o1->fd);
+                                if (close(file_tmp_o1->fd) != 0) {
+                                    cli_mark_scan_incomplete(ctx, "HTML embedded data output could not be closed");
+                                    retval = false;
+                                }
                                 file_tmp_o1->fd = -1;
                             }
+                            if (file_tmp_o1->write_error)
+                                retval = false;
                             free(file_tmp_o1);
                         }
 
                         file_tmp_o1 = (file_buff_t *)malloc(sizeof(file_buff_t));
                         if (!file_tmp_o1) {
                             cli_errmsg("cli_html_normalise: Unable to allocate memory for file_tmp_o1\n");
+                            cli_mark_scan_incomplete(ctx, "HTML embedded data output state could not be allocated");
                             goto done;
                         }
-                        file_tmp_o1->ctx         = ctx;
-                        file_tmp_o1->write_error = false;
-                        file_tmp_o1->fd          = -1;
+                        file_tmp_o1->ctx                = ctx;
+                        file_tmp_o1->temporary_reserved = temporary_reserved;
+                        file_tmp_o1->error              = CL_SUCCESS;
+                        file_tmp_o1->write_error        = false;
+                        file_tmp_o1->fd                 = -1;
 
                         /* Create rfc2397 directory if it doesn't already exist */
                         snprintf(filename, 1024, "%s" PATHSEP "rfc2397", dirname);
                         if (LSTAT(filename, &statbuf) == -1) {
                             if (mkdir(filename, 0700) && errno != EEXIST) {
                                 cli_errmsg("Failed to create directory: %s\n", dirname);
+                                cli_mark_scan_incomplete(ctx, "HTML RFC2397 temporary directory could not be created");
                                 goto done;
                             }
                         }
 
                         tmp_file = cli_gentemp(filename);
                         if (!tmp_file) {
+                            cli_mark_scan_incomplete(ctx, "HTML embedded data output could not be created");
                             goto done;
                         }
                         cli_dbgmsg("RFC2397 data file: %s\n", tmp_file);
@@ -1792,6 +2134,7 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                         free(tmp_file);
                         if (file_tmp_o1->fd < 0) {
                             cli_dbgmsg("open failed: %s\n", filename);
+                            cli_mark_scan_incomplete(ctx, "HTML embedded data output could not be opened");
                             goto done;
                         }
                         file_tmp_o1->length = 0;
@@ -1862,9 +2205,14 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
                     if (file_tmp_o1) {
                         if (file_tmp_o1->fd != -1) {
                             html_output_flush(file_tmp_o1);
-                            close(file_tmp_o1->fd);
+                            if (close(file_tmp_o1->fd) != 0) {
+                                cli_mark_scan_incomplete(ctx, "HTML embedded data output could not be closed");
+                                retval = false;
+                            }
                             file_tmp_o1->fd = -1;
                         }
+                        if (file_tmp_o1->write_error)
+                            retval = false;
                         free(file_tmp_o1);
                         file_tmp_o1 = NULL;
                     }
@@ -1917,7 +2265,8 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
         ptrend = NULL;
 
         if (js_state) {
-            cl_error_t js_ret = js_process(ctx, js_state, js_begin, js_end, line, ptr, in_tag, dirname);
+            cl_error_t js_ret = js_process(ctx, js_state, js_begin, js_end, line, ptr, in_tag, dirname,
+                                           temporary_reserved);
             if (in_tag == TAG_DONT_EXTRACT)
                 js_state = NULL;
             if (js_ret != CL_SUCCESS) {
@@ -1957,7 +2306,7 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
             continue;
         }
         free(line);
-        ptr = line = cli_readchunk(stream_in, m_area, 8192);
+        ptr = line = cli_readchunk(stream_in, m_area, 8192, &input_failed);
 
         if (in_tag == TAG_STYLE) {
             // reset style_begin to start of the next line
@@ -2015,8 +2364,15 @@ static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const cha
     retval = true;
 
 done:
-    if (m_area && m_area->read_error) {
-        cli_mark_scan_incomplete(ctx, "HTML normalization could not read the complete input map");
+    if (input_failed || (m_area && m_area->read_error)) {
+        cli_mark_scan_incomplete(ctx, m_area && m_area->read_error
+                                         ? "HTML normalization could not read the complete input map"
+                                         : "HTML normalization input could not be read completely");
+        retval = false;
+    }
+    if (in_screnc && !input_failed && !(m_area && m_area->read_error) &&
+        !(ctx && ctx->scan_timed_out)) {
+        cli_mark_scan_incomplete(ctx, "HTML script-encoded content did not reach a valid trailer");
         retval = false;
     }
     if (line) /* only needed for done case */
@@ -2024,13 +2380,17 @@ done:
     if (in_form_action) {
         free(in_form_action);
     }
-    if (in_ahref) /* tag not closed, force closing */
-        html_tag_contents_done(hrefs, in_ahref, &contents);
+    if (in_ahref) { /* tag not closed, force closing */
+        if (!html_tag_contents_done(hrefs, in_ahref, &contents)) {
+            cli_mark_scan_incomplete(ctx, "HTML link-content state could not be allocated");
+            retval = false;
+        }
+    }
 
     if (js_state) {
         /*  output script so far */
         cli_js_parse_done(js_state);
-        if (cli_js_output_ctx(js_state, dirname, ctx) != CL_SUCCESS) {
+        if (cli_js_output_ctx_with_quota(js_state, dirname, ctx, temporary_reserved) != CL_SUCCESS) {
             cli_mark_scan_incomplete(ctx, "JavaScript normalization output could not be completed");
             retval = false;
         }
@@ -2106,13 +2466,24 @@ bool html_normalise_mem_form_data(cli_ctx *ctx, unsigned char *in_buff, off_t in
 {
     m_area_t m_area;
 
+    if (in_size < 0) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "HTML normalization input buffer size is invalid");
+        return false;
+    }
+    if (in_size > 0 && in_buff == NULL) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "HTML normalization input buffer is unavailable");
+        return false;
+    }
+
     m_area.buffer     = in_buff;
     m_area.length     = in_size;
     m_area.offset     = 0;
     m_area.map        = NULL;
     m_area.read_error = false;
 
-    return cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, form_data);
+    return cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, form_data, NULL);
 }
 
 bool html_normalise_map(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf)
@@ -2122,15 +2493,47 @@ bool html_normalise_map(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_argu
 
 bool html_normalise_map_form_data(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf, form_data_t *form_data)
 {
+    return html_normalise_map_form_data_with_quota(ctx, map, dirname, hrefs, dconf, form_data, NULL);
+}
+
+bool html_normalise_map_with_quota(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_arguments_t *hrefs,
+                                   const struct cli_dconf *dconf, uint64_t *temporary_reserved)
+{
+    return html_normalise_map_form_data_with_quota(ctx, map, dirname, hrefs, dconf, NULL, temporary_reserved);
+}
+
+bool html_normalise_map_form_data_with_quota(cli_ctx *ctx, fmap_t *map, const char *dirname,
+                                             tag_arguments_t *hrefs, const struct cli_dconf *dconf,
+                                             form_data_t *form_data, uint64_t *temporary_reserved)
+{
+    return html_normalise_map_form_data_with_quota_status(ctx, map, dirname, hrefs, dconf,
+                                                          form_data, temporary_reserved, NULL);
+}
+
+bool html_normalise_map_form_data_with_quota_status(cli_ctx *ctx, fmap_t *map, const char *dirname,
+                                                    tag_arguments_t *hrefs, const struct cli_dconf *dconf,
+                                                    form_data_t *form_data, uint64_t *temporary_reserved,
+                                                    bool *read_error)
+{
     bool retval = false;
     m_area_t m_area;
+
+    if (read_error)
+        *read_error = false;
+    if (map == NULL) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "HTML normalization input map is unavailable");
+        return false;
+    }
 
     m_area.buffer     = NULL;
     m_area.length     = map->len;
     m_area.offset     = 0;
     m_area.map        = map;
     m_area.read_error = false;
-    retval            = cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, form_data);
+    retval = cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, form_data, temporary_reserved);
+    if (read_error)
+        *read_error = m_area.read_error;
     return retval;
 }
 
@@ -2144,14 +2547,25 @@ static bool html_screnc_write(cli_ctx *ctx, int fd, const void *data, size_t len
         return cli_writen(fd, data, len) == len;
     }
 
-    if (ctx == NULL || temporary_reserved == NULL || UINT64_MAX - *temporary_reserved < (uint64_t)len ||
-        cli_scan_reserve_temporary(ctx, (uint64_t)len) != CL_SUCCESS) {
+    if (ctx == NULL || temporary_reserved == NULL || UINT64_MAX - *temporary_reserved < (uint64_t)len) {
         if (ctx)
             cli_mark_scan_incomplete(ctx, "HTML script-encoded output exceeds temporary storage limits");
         return false;
     }
 
+    if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded output reached the configured time limit"))
+        return false;
+    if (cli_scan_reserve_temporary(ctx, (uint64_t)len) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "HTML script-encoded output exceeds temporary storage limits");
+        return false;
+    }
+
     *temporary_reserved += (uint64_t)len;
+    if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded output reached the configured time limit")) {
+        cli_scan_release_temporary(ctx, (uint64_t)len);
+        *temporary_reserved -= (uint64_t)len;
+        return false;
+    }
     if (cli_writen(fd, data, len) != len) {
         cli_scan_release_temporary(ctx, (uint64_t)len);
         *temporary_reserved -= (uint64_t)len;
@@ -2163,15 +2577,18 @@ static bool html_screnc_write(cli_ctx *ctx, int fd, const void *data, size_t len
 }
 
 static bool html_screnc_decode_impl(cli_ctx *ctx, fmap_t *map, const char *dirname,
-                                    uint64_t *temporary_reserved)
+                                    uint64_t *temporary_reserved, bool *read_error)
 {
     int count;
     bool retval         = false;
     unsigned char *line = NULL, tmpstr[6];
     unsigned char *ptr, filename[1024];
-    int ofd;
+    int ofd = -1;
     struct screnc_state screnc_state;
     m_area_t m_area;
+
+    if (read_error)
+        *read_error = false;
 
     if (map == NULL || dirname == NULL || (ctx == NULL) != (temporary_reserved == NULL))
         return false;
@@ -2185,15 +2602,27 @@ static bool html_screnc_decode_impl(cli_ctx *ctx, fmap_t *map, const char *dirna
     m_area.map    = map;
     m_area.read_error = false;
 
+    if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded inspection reached the configured time limit"))
+        goto done;
+
     snprintf((char *)filename, 1024, "%s" PATHSEP "screnc.html", dirname);
     ofd = open((const char *)filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
 
     if (ofd < 0) {
         cli_dbgmsg("open failed: %s\n", filename);
-        return false;
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "HTML script-encoded output could not be opened");
+        goto done;
     }
 
-    while ((line = cli_readchunk(NULL, &m_area, 8192)) != NULL) {
+    while (true) {
+        if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded inspection reached the configured time limit"))
+            goto done;
+
+        line = cli_readchunk(NULL, &m_area, 8192, NULL);
+        if (line == NULL)
+            break;
+
         ptr = (unsigned char *)strstr((char *)line, "#@~^");
         if (ptr) {
             break;
@@ -2210,8 +2639,11 @@ static bool html_screnc_decode_impl(cli_ctx *ctx, fmap_t *map, const char *dirna
     count = 0;
     do {
         if (!*ptr) {
+            if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded inspection reached the configured time limit"))
+                goto done;
+
             free(line);
-            ptr = line = cli_readchunk(NULL, &m_area, 8192);
+            ptr = line = cli_readchunk(NULL, &m_area, 8192, NULL);
             if (!line) {
                 goto done;
             }
@@ -2233,15 +2665,18 @@ static bool html_screnc_decode_impl(cli_ctx *ctx, fmap_t *map, const char *dirna
     screnc_state.length += ((base64_chars[tmpstr[5]] >> 4) < 0 ? 0 : (base64_chars[tmpstr[5]] >> 4)) << 24;
     if (!html_screnc_write(ctx, ofd, "<script>", strlen("<script>"), temporary_reserved))
         goto done;
-    while (screnc_state.length && line) {
+    while (line) {
+        if (!htmlnorm_checktimelimit(ctx, "HTML script-encoded inspection reached the configured time limit"))
+            goto done;
+
         screnc_decode(ptr, &screnc_state);
         if (!html_screnc_write(ctx, ofd, ptr, strlen((const char *)ptr), temporary_reserved))
             goto done;
         free(line);
         line = NULL;
-        if (screnc_state.length) {
-            ptr = line = cli_readchunk(NULL, &m_area, 8192);
-        }
+        if (!screnc_state.length)
+            break;
+        ptr = line = cli_readchunk(NULL, &m_area, 8192, NULL);
     }
     if (screnc_state.length) {
         cli_dbgmsg("html_screnc_decode: missing %u bytes\n", screnc_state.length);
@@ -2249,17 +2684,24 @@ static bool html_screnc_decode_impl(cli_ctx *ctx, fmap_t *map, const char *dirna
             cli_mark_scan_incomplete(ctx, "HTML script-encoded content was not decoded completely");
         goto done;
     }
+    if (!screnc_state.trailer_valid) {
+        if (ctx)
+            cli_mark_scan_incomplete(ctx, "HTML script-encoded checksum or terminator is invalid");
+        goto done;
+    }
     if (!html_screnc_write(ctx, ofd, "</script>", strlen("</script>"), temporary_reserved))
         goto done;
     retval = true;
 
 done:
+    if (read_error)
+        *read_error = m_area.read_error;
     if (m_area.read_error) {
         if (ctx)
             cli_mark_scan_incomplete(ctx, "HTML script-encoded input could not be read completely");
         retval = false;
     }
-    if (close(ofd) != 0) {
+    if (ofd >= 0 && close(ofd) != 0) {
         if (ctx)
             cli_mark_scan_incomplete(ctx, "HTML script-encoded output could not be closed");
         retval = false;
@@ -2267,15 +2709,23 @@ done:
     if (line) {
         free(line);
     }
+    if (ctx && map && !retval)
+        map->dont_cache_flag = true;
     return retval;
 }
 
 bool html_screnc_decode(fmap_t *map, const char *dirname)
 {
-    return html_screnc_decode_impl(NULL, map, dirname, NULL);
+    return html_screnc_decode_impl(NULL, map, dirname, NULL, NULL);
 }
 
 bool html_screnc_decode_ctx(cli_ctx *ctx, fmap_t *map, const char *dirname, uint64_t *temporary_reserved)
 {
-    return html_screnc_decode_impl(ctx, map, dirname, temporary_reserved);
+    return html_screnc_decode_impl(ctx, map, dirname, temporary_reserved, NULL);
+}
+
+bool html_screnc_decode_ctx_status(cli_ctx *ctx, fmap_t *map, const char *dirname,
+                                   uint64_t *temporary_reserved, bool *read_error)
+{
+    return html_screnc_decode_impl(ctx, map, dirname, temporary_reserved, read_error);
 }

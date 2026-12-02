@@ -1,0 +1,60 @@
+{
+  "record_type": "clamav32gb-readonly-pcre-v5-verifier-rerun",
+  "recorded_at_utc": "2026-10-08T11:55:29Z",
+  "record_status": "passed; evidence verification only, no ClamAV scan",
+  "host": "sonic1",
+  "login_profile": "sonic1-camera-key",
+  "container": {
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "state_before": "running",
+    "state_after": "running",
+    "mounts": [
+      {
+        "destination": "/qualification",
+        "read_only": true,
+        "propagation": "rprivate"
+      },
+      {
+        "destination": "/evidence",
+        "read_only": false,
+        "propagation": "rprivate"
+      }
+    ]
+  },
+  "source_manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+  "source_package_sha256": "ef54f789649bea7d4c0a1ee57c555495e33ceccf0ca1d1f8b94a819f4ff5d5fe",
+  "verifier": {
+    "path": "/qualification/clamav-fmap-abi-fix-r1-pcre-20261008/r02-fmap-pager-r2-20261008/source-clean/tools/largefile_pcre_phase_evidence.py",
+    "sha256": "1bf187143f8403f289c9dc25d0b26076b3a68b14e7aba58c84ef72f773513601",
+    "proof_path": "/evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/pcre-rss-phase-evidence-v5.json",
+    "proof_sha256": "7aa90ad5e4cd0ec89b34d07d7b284985bdb81c78b67217f878cd0ba30d1d7e91",
+    "evidence_root": "/",
+    "working_directory": "/qualification/clamav-fmap-abi-fix-r1-pcre-20261008/r02-fmap-pager-r2-20261008/source-clean",
+    "argv": [
+      "python3",
+      "-B",
+      "tools/largefile_pcre_phase_evidence.py",
+      "/evidence/r02-fmap-pager-r2-20261008/pcre-exact-root-r2-20261008/provenance/pcre-rss-phase-evidence-v5.json",
+      "--evidence-root",
+      "/"
+    ],
+    "exit_code": 0,
+    "duration_ms": 26155,
+    "stdout": "large-file PCRE phase evidence passed",
+    "stderr": ""
+  },
+  "fixture": {
+    "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+    "bytes": 34359738368,
+    "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "mount_read_only": true
+  },
+  "safety": {
+    "clamav_scan_started": false,
+    "source_or_fixture_write_performed": false,
+    "container_restarted_or_recreated": false,
+    "usage_reset_used": false
+  },
+  "local_reproduction_note": "Running the verifier from the local evidence folder failed at fixture validation because the 32-GiB fixture is not copied locally. This is a local evidence-availability limitation; the same frozen verifier passed remotely against the retained read-only fixture and full artifact set."
+}

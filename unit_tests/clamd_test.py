@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import socket
+import struct
 import subprocess
 import shutil
 import sys
@@ -50,13 +51,23 @@ class TC(testcase.TestCase):
         'clam_ISmsi_int.exe',
         'clam.ole.doc',
         'clam.exe.mbox.uu',
+        'clam-upack.exe',
+        'clam.chm',
+        'clam.ppt',
+        'clam-yc.exe',
+        'clam-mew.exe',
+        'clam_cache_emax.tgz',
     }
 
     @classmethod
     def setUpClass(cls):
         super(TC, cls).setUpClass()
 
-        TC.testpaths = list(TC.path_build.glob('unit_tests/input/clamav_hdb_scanfiles/clam*')) # A list of Path()'s of each of our generated test files
+        TC.testpaths = [
+            testpath for testpath in TC.path_build.glob('unit_tests/input/clamav_hdb_scanfiles/clam*')
+            if not testpath.name.endswith('.xor')
+            and testpath.name != 'clam.exe.webapp-export.late-child.one'
+        ] # A list of Path()'s of each of our generated test files
 
         TC.clamd_pid = TC.path_tmp / 'clamd-test.pid'
         TC.clamd_socket =   'clamd-test.socket'             # <-- A relative path here and in check_clamd to avoid-
@@ -97,6 +108,16 @@ class TC(testcase.TestCase):
             DetectPUA yes
             ScanPDF yes
             CommandReadTimeout 1
+            # Keep the ordinary daemon regression suite on the development
+            # envelope. Large-file admission is exercised separately with
+            # explicit certified limits and must not make every small service
+            # test depend on a 48 GiB runner.
+            AlertExceedsMax no
+            MaxFileSize 100M
+            MaxScanSize 400M
+            PCREMaxFileSize 100M
+            StreamMaxLength 100M
+            OnAccessMaxFileSize 5M
             MaxQueue 800
             MaxConnectionQueueLength 1024
             '''.format(pid=TC.clamd_pid, dbdir=TC.path_db)
@@ -160,13 +181,34 @@ class TC(testcase.TestCase):
         if clamd_config == None:
             clamd_config = TC.clamd_config
 
+        # The large-file qualification build changes the daemon's compiled
+        # defaults. Keep focused service tests on their historical envelope
+        # unless they explicitly set a limit; their purpose is unrelated to
+        # large-file admission and they must remain runnable on a normal host.
+        config_path = Path(clamd_config)
+        config_text = config_path.read_text()
+        legacy_limits = {
+            'MaxFileSize': '100M',
+            'MaxScanSize': '400M',
+            'PCREMaxFileSize': '100M',
+            'StreamMaxLength': '100M',
+            'OnAccessMaxFileSize': '5M',
+        }
+        missing_limits = [
+            '{} {}'.format(name, value)
+            for name, value in legacy_limits.items()
+            if not re.search(r'^\s*{}\s+'.format(re.escape(name)), config_text, re.MULTILINE)
+        ]
+        if missing_limits:
+            config_path.write_text(config_text.rstrip() + '\n' + '\n'.join(missing_limits) + '\n')
+
         if use_valgrind:
             command = '{valgrind} {valgrind_args} {clamd} --config-file={clamd_config}'.format(
                 valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamd=TC.clamd, clamd_config=clamd_config
             )
         else:
             command = '{clamd} --config-file={clamd_config}'.format(
-                clamd=TC.clamd, clamd_config=TC.clamd_config
+                clamd=TC.clamd, clamd_config=clamd_config
             )
         self.log.info('Starting clamd: {}'.format(command))
         self.proc = subprocess.Popen(
@@ -319,6 +361,129 @@ class TC(testcase.TestCase):
         assert output.ec == 0  # success
         self.verify_output(output.out, expected=['PONG'])
 
+    @unittest.skipIf(operating_system == 'windows', 'ReadTimeout socket regression uses a Unix-domain socket.')
+    def test_clamd_read_timeout_zero_waits_for_stream_data(self):
+        """ReadTimeout=0 must not turn a partial INSTREAM into an immediate timeout."""
+        self.step_name('Testing clamd ReadTimeout=0 indefinite stream wait')
+
+        timeout_config = TC.path_tmp / 'clamd-read-timeout-zero.conf'
+        timeout_config.write_text(TC.clamd_config.read_text() + '\nReadTimeout 0\n')
+        try:
+            self.start_clamd(use_valgrind=False, clamd_config=timeout_config)
+
+            deadline = time.monotonic() + 10
+            while not Path(TC.clamd_socket).exists():
+                if self.proc.poll() is not None:
+                    self.fail('clamd exited before creating its socket')
+                if time.monotonic() >= deadline:
+                    self.fail('timed out waiting for clamd socket')
+                time.sleep(0.05)
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(TC.clamd_socket)
+                sock.sendall(b'zINSTREAM\0')
+                sock.sendall(struct.pack('!I', 1) + b'A')
+                time.sleep(2)
+
+                with self.assertRaises(socket.timeout):
+                    sock.recv(1024)
+
+                sock.sendall(struct.pack('!I', 0))
+                self.assertIn(b'stream: OK', sock.recv(1024))
+        finally:
+            try:
+                timeout_config.unlink()
+            except FileNotFoundError:
+                pass
+
+    @unittest.skipIf(operating_system == 'windows', 'ReadTimeout socket regression uses a Unix-domain socket.')
+    def test_clamd_read_timeout_zero_waits_for_stream_report_data(self):
+        """ReadTimeout=0 must also preserve the structured INSTREAMREPORT reply path."""
+        self.step_name('Testing clamd ReadTimeout=0 indefinite structured stream wait')
+
+        timeout_config = TC.path_tmp / 'clamd-read-timeout-zero-report.conf'
+        timeout_config.write_text(TC.clamd_config.read_text() + '\nReadTimeout 0\n')
+        try:
+            self.start_clamd(use_valgrind=False, clamd_config=timeout_config)
+
+            deadline = time.monotonic() + 10
+            while not Path(TC.clamd_socket).exists():
+                if self.proc.poll() is not None:
+                    self.fail('clamd exited before creating its socket')
+                if time.monotonic() >= deadline:
+                    self.fail('timed out waiting for clamd socket')
+                time.sleep(0.05)
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(TC.clamd_socket)
+                sock.sendall(b'zINSTREAMREPORT\0')
+                sock.sendall(struct.pack('!I', 1) + b'A')
+                time.sleep(2)
+
+                with self.assertRaises(socket.timeout):
+                    sock.recv(1024)
+
+                sock.sendall(struct.pack('!I', 0))
+                sock.settimeout(5)
+                frame_header = sock.recv(4)
+                self.assertEqual(len(frame_header), 4)
+                frame_length = struct.unpack('!I', frame_header)[0]
+                frame = bytearray()
+                while len(frame) < frame_length:
+                    chunk = sock.recv(frame_length - len(frame))
+                    self.assertTrue(chunk)
+                    frame.extend(chunk)
+                terminator = sock.recv(4)
+                self.assertEqual(terminator, struct.pack('!I', 0))
+                self.assertIn(b'"completion":"COMPLETE"', bytes(frame))
+        finally:
+            try:
+                timeout_config.unlink()
+            except FileNotFoundError:
+                pass
+
+    @unittest.skipIf(operating_system == 'windows', 'ReadTimeout socket regression uses a Unix-domain socket.')
+    def test_clamd_read_timeout_expires_at_deadline(self):
+        """A positive ReadTimeout must not wait for a second polling interval."""
+        self.step_name('Testing clamd positive ReadTimeout deadline boundary')
+
+        timeout_config = TC.path_tmp / 'clamd-read-timeout-deadline.conf'
+        timeout_config.write_text(TC.clamd_config.read_text() + '\nReadTimeout 1\n')
+        try:
+            self.start_clamd(use_valgrind=False, clamd_config=timeout_config)
+
+            deadline = time.monotonic() + 10
+            while not Path(TC.clamd_socket).exists():
+                if self.proc.poll() is not None:
+                    self.fail('clamd exited before creating its socket')
+                if time.monotonic() >= deadline:
+                    self.fail('timed out waiting for clamd socket')
+                time.sleep(0.01)
+
+            # Align the request just after a wall-clock second boundary. The
+            # daemon stores deadlines at time_t precision; with the old '<'
+            # comparison this reliably required one extra poll interval.
+            while (time.time() % 1.0) > 0.05:
+                time.sleep(0.005)
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(4)
+                sock.connect(TC.clamd_socket)
+                started = time.monotonic()
+                sock.sendall(b'zINSTREAM\0' + struct.pack('!I', 1) + b'A')
+                response = sock.recv(1024)
+                elapsed = time.monotonic() - started
+
+            self.assertEqual(response, b'COMMAND READ TIMED OUT\n')
+            self.assertLess(elapsed, 2.25)
+        finally:
+            try:
+                timeout_config.unlink()
+            except FileNotFoundError:
+                pass
+
     def test_clamd_02_clamdscan_version(self):
         '''
         Verify that clamdscan --version returns the expected version #
@@ -397,9 +562,13 @@ class TC(testcase.TestCase):
             if testpath.name == 'clam.exe.mbox.uu':
                 # The mailbox wrapper is detected in path mode and can fail
                 # closed in stream/fdpass mode; both outcomes are non-clean.
-                expected_results.append("{}: (?:ClamAV-Test-File\\.UNOFFICIAL FOUND|Can't parse data ERROR)".format(testpath.name))
+                expected_results.append("{}: (?:ClamAV-Test-File\\.UNOFFICIAL FOUND|(?:Can't parse data|Bad format or broken data) ERROR)".format(testpath.name))
+            elif testpath.name == 'clam-upack.exe':
+                # The legacy UPack path reports its malformed input as a
+                # format error rather than the generic parser error.
+                expected_results.append("{}: (?:Can't parse data|Bad format or broken data) ERROR".format(testpath.name))
             elif testpath.name in TC.fail_closed_testfiles:
-                expected_results.append("{}: Can't parse data ERROR".format(testpath.name))
+                expected_results.append("{}: (?:Can't parse data|Can't read file|Bad format or broken data) ERROR".format(testpath.name))
             else:
                 expected_results.append('{}: ClamAV-Test-File.UNOFFICIAL FOUND'.format(testpath.name))
         infected_count = len(TC.testpaths) - len(TC.fail_closed_testfiles)

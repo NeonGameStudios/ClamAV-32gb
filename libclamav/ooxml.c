@@ -34,6 +34,7 @@
 #include "json_api.h"
 #include "msxml_parser.h"
 #include "ooxml.h"
+#include "scanners.h"
 
 // clang-format off
 
@@ -116,6 +117,34 @@ static void ooxml_note_failure(cli_ctx *ctx, cl_error_t status, const char *reas
 {
     if ((status != CL_SUCCESS) && (status != CL_VIRUS) && (status != CL_BREAK) && (status != CL_ETIMEOUT))
         cli_mark_scan_incomplete(ctx, reason);
+}
+
+static cl_error_t ooxml_record_metadata(cli_ctx *ctx, cl_error_t status)
+{
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "OOXML metadata JSON could not be updated completely");
+
+    return status;
+}
+
+static cl_error_t ooxml_search_declared_part(cli_ctx *ctx, const xmlChar *part_name, size_t *loff)
+{
+    int part_length;
+
+    if (part_name == NULL) {
+        cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_INVALID_PART_NAME");
+        cli_mark_scan_incomplete(ctx, "OOXML content-types part name is missing");
+        return CL_EFORMAT;
+    }
+
+    part_length = xmlStrlen(part_name);
+    if (part_length < 2 || part_name[0] != '/') {
+        cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_INVALID_PART_NAME");
+        cli_mark_scan_incomplete(ctx, "OOXML content-types part name is not a rooted path");
+        return CL_EFORMAT;
+    }
+
+    return unzip_search_single(ctx, (const char *)(part_name + 1), (size_t)(part_length - 1), loff);
 }
 
 static cl_error_t ooxml_parse_document(int fd, cli_ctx *ctx)
@@ -255,7 +284,7 @@ static cl_error_t ooxml_content_cb(int fd, const char *filepath, cli_ctx *ctx, c
 
         if (!xmlStrcmp(CT, (const xmlChar *)"application/vnd.openxmlformats-package.core-properties+xml")) {
             /* default: /docProps/core.xml*/
-            tmp = unzip_search_single(ctx, (const char *)(PN + 1), xmlStrlen(PN) - 1, &loff);
+            tmp = ooxml_search_declared_part(ctx, PN, &loff);
             if (tmp == CL_ETIMEOUT) {
                 ret = tmp;
             } else if (tmp != CL_SUCCESS && tmp != CL_VIRUS) {
@@ -279,7 +308,7 @@ static cl_error_t ooxml_content_cb(int fd, const char *filepath, cli_ctx *ctx, c
             }
         } else if (!xmlStrcmp(CT, (const xmlChar *)"application/vnd.openxmlformats-officedocument.extended-properties+xml")) {
             /* default: /docProps/app.xml */
-            tmp = unzip_search_single(ctx, (const char *)(PN + 1), xmlStrlen(PN) - 1, &loff);
+            tmp = ooxml_search_declared_part(ctx, PN, &loff);
             if (tmp == CL_ETIMEOUT) {
                 ret = tmp;
             } else if (tmp != CL_SUCCESS && tmp != CL_VIRUS) {
@@ -303,7 +332,7 @@ static cl_error_t ooxml_content_cb(int fd, const char *filepath, cli_ctx *ctx, c
             }
         } else if (!xmlStrcmp(CT, (const xmlChar *)"application/vnd.openxmlformats-officedocument.custom-properties+xml")) {
             /* default: /docProps/custom.xml */
-            tmp = unzip_search_single(ctx, (const char *)(PN + 1), xmlStrlen(PN) - 1, &loff);
+            tmp = ooxml_search_declared_part(ctx, PN, &loff);
             if (tmp == CL_ETIMEOUT) {
                 ret = tmp;
             } else if (tmp != CL_SUCCESS && tmp != CL_VIRUS) {
@@ -334,40 +363,54 @@ static cl_error_t ooxml_content_cb(int fd, const char *filepath, cli_ctx *ctx, c
 
 ooxml_content_exit:
     if (core) {
-        cli_jsonint(ctx->this_layer_metadata_json, "CorePropertiesFileCount", core);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "CorePropertiesFileCount", core)));
         if (core > 1)
             cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MULTIPLE_CORE_PROPFILES");
     } else if (!mcore)
         cli_dbgmsg("cli_process_ooxml: file does not contain core properties file\n");
     if (mcore) {
-        cli_jsonint(ctx->this_layer_metadata_json, "CorePropertiesMissingFileCount", mcore);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "CorePropertiesMissingFileCount", mcore)));
         cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MISSING_CORE_PROPFILES");
     }
 
     if (extn) {
-        cli_jsonint(ctx->this_layer_metadata_json, "ExtendedPropertiesFileCount", extn);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "ExtendedPropertiesFileCount", extn)));
         if (extn > 1)
             cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MULTIPLE_EXTN_PROPFILES");
     } else if (!mextn)
         cli_dbgmsg("cli_process_ooxml: file does not contain extended properties file\n");
     if (mextn) {
-        cli_jsonint(ctx->this_layer_metadata_json, "ExtendedPropertiesMissingFileCount", mextn);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "ExtendedPropertiesMissingFileCount", mextn)));
         cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MISSING_EXTN_PROPFILES");
     }
 
     if (cust) {
-        cli_jsonint(ctx->this_layer_metadata_json, "CustomPropertiesFileCount", cust);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "CustomPropertiesFileCount", cust)));
         if (cust > 1)
             cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MULTIPLE_CUSTOM_PROPFILES");
     } else if (!mcust)
         cli_dbgmsg("cli_process_ooxml: file does not contain custom properties file\n");
     if (mcust) {
-        cli_jsonint(ctx->this_layer_metadata_json, "CustomPropertiesMissingFileCount", mcust);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "CustomPropertiesMissingFileCount", mcust)));
         cli_json_parse_error(ctx->this_layer_metadata_json, "OOXML_ERROR_MISSING_CUST_PROPFILES");
     }
 
     if (dsig) {
-        cli_jsonint(ctx->this_layer_metadata_json, "DigitalSignaturesCount", dsig);
+        ret = cli_merge_scan_status(
+            ret, ooxml_record_metadata(ctx, cli_jsonint(ctx->this_layer_metadata_json,
+                                                        "DigitalSignaturesCount", dsig)));
     }
 
     /* restore the engine tracking limits; resets session limit tracking */

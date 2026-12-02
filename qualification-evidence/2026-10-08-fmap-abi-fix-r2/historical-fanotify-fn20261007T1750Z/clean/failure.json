@@ -1,0 +1,4 @@
+{
+  "cleanup_complete": true,
+  "error": "fanotify observer exited before readiness with status 1"
+}

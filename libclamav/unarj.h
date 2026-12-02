@@ -32,11 +32,14 @@ typedef struct arj_metadata_tag {
     char *filename;
     uint32_t comp_size;
     uint32_t orig_size;
+    uint32_t orig_crc;
+    uint32_t crc;
     int encrypted;
     int ofd;
     uint8_t method;
     fmap_t *map;
     size_t offset;
+    cli_ctx *ctx;
 } arj_metadata_t;
 
 /**
@@ -50,6 +53,7 @@ typedef struct arj_metadata_tag {
  * @return cl_error_t     CL_SUCCESS on success, or an error code on failure.
  */
 cl_error_t cli_unarj_header_check(cli_ctx *ctx, size_t offset, size_t *size);
+cl_error_t cli_unarj_sfx_header_check(cli_ctx *ctx, size_t offset);
 
 cl_error_t cli_unarj_open(fmap_t *map, const char *dirname, arj_metadata_t *metadata);
 cl_error_t cli_unarj_prepare_file(arj_metadata_t *metadata);

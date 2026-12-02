@@ -61,7 +61,65 @@
 
 extern pthread_t ddd_pid;
 extern pthread_t scan_queue_pid;
-static int onas_fan_fd;
+static int onas_fan_fd = -1;
+
+static int onas_wait_for_fanotify(int fan_fd)
+{
+    fd_set rfds;
+    int ret;
+
+    do {
+        /* select() mutates the descriptor set; rebuild it for every wait so
+         * an idle period cannot leave the next wait watching no descriptors. */
+        FD_ZERO(&rfds);
+        FD_SET(fan_fd, &rfds);
+        ret = select(fan_fd + 1, &rfds, NULL, NULL, NULL);
+    } while (ret == -1 && errno == EINTR);
+
+    return ret;
+}
+
+/* A permission event must receive a decision even when the event cannot be
+ * represented as a queue item. Closing its metadata fd without a response
+ * can leave the requesting task blocked or turn an operational failure into
+ * an unintended allow. Reject failed-to-queue events before releasing the
+ * kernel-owned descriptor. */
+int onas_release_failed_event(int fan_fd, const struct fanotify_event_metadata *fmd)
+{
+    int ret = 0;
+
+    if (NULL == fmd || fmd->fd < 0) {
+        return 0;
+    }
+
+    if (fmd->mask & FAN_ALL_PERM_EVENTS) {
+        struct fanotify_response response;
+        ssize_t written;
+
+        response.fd       = fmd->fd;
+        response.response = FAN_DENY;
+        do {
+            written = write(fan_fd, &response, sizeof(response));
+        } while (written == -1 && errno == EINTR);
+        if (written != (ssize_t)sizeof(response)) {
+            int response_errno = written < 0 ? errno : EIO;
+
+            logg(LOGG_ERROR, "ClamFanotif: failed to deny an unqueued permission event: %s\n", strerror(response_errno));
+            ret = -1;
+        }
+    }
+
+    if (close(fmd->fd) == -1) {
+        int close_errno = errno;
+
+        if (close_errno != EBADF) {
+            logg(LOGG_ERROR, "ClamFanotif: failed to close a failed event descriptor: %s\n", strerror(close_errno));
+            ret = -1;
+        }
+    }
+
+    return ret;
+}
 
 cl_error_t onas_setup_fanotif(struct onas_context **ctx)
 {
@@ -102,8 +160,11 @@ cl_error_t onas_setup_fanotif(struct onas_context **ctx)
 
     if ((pt = optget((*ctx)->clamdopts, "OnAccessMountPath"))->enabled) {
         while (pt) {
-            if (fanotify_mark(onas_fan_fd, FAN_MARK_ADD | FAN_MARK_MOUNT, (*ctx)->fan_mask, (*ctx)->fan_fd, pt->strarg) != 0) {
-                logg(LOGG_ERROR, "ClamFanotif: can't include mountpoint '%s'\n", pt->strarg);
+            /* dirfd is a pathname-resolution descriptor, not the fanotify
+             * event descriptor.  Absolute paths still require AT_FDCWD on
+             * kernels that validate this argument. */
+            if (fanotify_mark(onas_fan_fd, FAN_MARK_ADD | FAN_MARK_MOUNT, (*ctx)->fan_mask, AT_FDCWD, pt->strarg) != 0) {
+                logg(LOGG_ERROR, "ClamFanotif: can't include mountpoint '%s': %s\n", pt->strarg, strerror(errno));
                 return CL_EARG;
             } else {
                 logg(LOGG_DEBUG, "ClamFanotif: recursively watching the mount point '%s'\n", pt->strarg);
@@ -124,8 +185,8 @@ cl_error_t onas_setup_fanotif(struct onas_context **ctx)
                     continue;
                 }
 
-                if (fanotify_mark(onas_fan_fd, FAN_MARK_ADD, (*ctx)->fan_mask, (*ctx)->fan_fd, pt->strarg) != 0) {
-                    logg(LOGG_ERROR, "ClamFanotif: can't include path '%s'\n", pt->strarg);
+                if (fanotify_mark(onas_fan_fd, FAN_MARK_ADD, (*ctx)->fan_mask, AT_FDCWD, pt->strarg) != 0) {
+                    logg(LOGG_ERROR, "ClamFanotif: can't include path '%s': %s\n", pt->strarg, strerror(errno));
                     return CL_EARG;
                 } else {
                     logg(LOGG_DEBUG, "ClamFanotif: watching directory '%s' (non-recursively)\n", pt->strarg);
@@ -154,55 +215,60 @@ int onas_fan_eloop(struct onas_context **ctx)
     int ret     = 0;
     int err_cnt = 0;
     short int scan;
-    fd_set rfds;
     char buf[4096];
     ssize_t bread;
     struct fanotify_event_metadata *fmd;
     char proc_fd_fname[1024];
     char fname[1024];
-    int len, check;
-
-    FD_ZERO(&rfds);
-    FD_SET((*ctx)->fan_fd, &rfds);
+    ssize_t len;
+    int check;
 
     logg(LOGG_DEBUG, "ClamFanotif: starting fanotify event loop with process id (%d) ... \n", getpid());
-    do {
-        ret = select((*ctx)->fan_fd + 1, &rfds, NULL, NULL, NULL);
-    } while ((ret == -1 && errno == EINTR));
+    ret = onas_wait_for_fanotify((*ctx)->fan_fd);
+    if (ret <= 0) {
+        logg(LOGG_ERROR, "ClamFanotif: failed waiting for fanotify input ... %s\n",
+             ret == 0 ? "watch descriptor was not ready" : strerror(errno));
+        return 2;
+    }
 
     time_t start = time(NULL) - 30;
-    while (((bread = read((*ctx)->fan_fd, buf, sizeof(buf))) > 0) || (errno == EOVERFLOW || errno == EMFILE || errno == EACCES)) {
-        switch (errno) {
-            case EOVERFLOW:
-                if (time(NULL) - start >= 30) {
-                    logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
-                    logg(LOGG_DEBUG, "ClamFanotif: file too large for fanotify ... recovering and continuing scans...\n");
-                    start = time(NULL);
-                }
-
-                errno = 0;
-                continue;
-            case EACCES:
-                logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
-                logg(LOGG_DEBUG, "ClamFanotif: check your SELinux audit logs and consider adding an exception \
+    while (1) {
+        /* errno is only meaningful when read() returns a negative result.
+         * Clear it before each read so a recovered EOVERFLOW/EMFILE/EACCES
+         * cannot be mistaken for an error on the next successful batch. */
+        errno = 0;
+        bread = read((*ctx)->fan_fd, buf, sizeof(buf));
+        if (bread <= 0) {
+            if (bread < 0) {
+                switch (errno) {
+                    case EOVERFLOW:
+                        if (time(NULL) - start >= 30) {
+                            logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
+                            logg(LOGG_DEBUG, "ClamFanotif: file too large for fanotify ... recovering and continuing scans...\n");
+                            start = time(NULL);
+                        }
+                        continue;
+                    case EACCES:
+                        logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
+                        logg(LOGG_DEBUG, "ClamFanotif: check your SELinux audit logs and consider adding an exception \
 						... recovering and continuing scans...\n");
-
-                errno = 0;
-                continue;
-            case EMFILE:
-                logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
-                logg(LOGG_DEBUG, "ClamFanotif: waiting for consumer thread to catch up then retrying ...\n");
-                sleep(3);
-
-                errno = 0;
-                continue;
-            default:
-                break;
+                        continue;
+                    case EMFILE:
+                        logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
+                        logg(LOGG_DEBUG, "ClamFanotif: waiting for consumer thread to catch up then retrying ...\n");
+                        sleep(3);
+                        continue;
+                    default:
+                        break;
+                }
+            }
+            break;
         }
 
         fmd = (struct fanotify_event_metadata *)buf;
         while (FAN_EVENT_OK(fmd, bread)) {
             if (fmd->vers != FANOTIFY_METADATA_VERSION) {
+                onas_release_failed_event((*ctx)->fan_fd, fmd);
                 logg(LOGG_ERROR, "ClamFanotif: Mismatch of fanotify metadata version.\n");
                 return 2;
             }
@@ -210,17 +276,26 @@ int onas_fan_eloop(struct onas_context **ctx)
             if (fmd->fd >= 0) {
                 sprintf(proc_fd_fname, "/proc/self/fd/%d", fmd->fd);
                 errno = 0;
-                len   = readlink(proc_fd_fname, fname, sizeof(fname) - 1);
+                len   = readlink(proc_fd_fname, fname, sizeof(fname));
                 if (len == -1) {
-                    close(fmd->fd);
-                    logg(LOGG_ERROR, "ClamFanotif: internal error (readlink() failed), %d, %s\n", fmd->fd, strerror(errno));
-                    if (errno == EBADF) {
+                    int readlink_errno = errno;
+
+                    onas_release_failed_event((*ctx)->fan_fd, fmd);
+                    logg(LOGG_ERROR, "ClamFanotif: internal error (readlink() failed), %d, %s\n", fmd->fd, strerror(readlink_errno));
+                    if (readlink_errno == EBADF) {
                         logg(LOGG_INFO, "ClamWorker: fd already closed ... recovering ...\n");
                         fmd = FAN_EVENT_NEXT(fmd, bread);
                         continue;
                     } else {
                         return 2;
                     }
+                }
+                if (len >= (ssize_t)sizeof(fname)) {
+                    if (onas_release_failed_event((*ctx)->fan_fd, fmd) != 0)
+                        return 2;
+                    logg(LOGG_ERROR, "ClamFanotif: pathname for event fd %d exceeds the supported length; refusing the event\n", fmd->fd);
+                    fmd = FAN_EVENT_NEXT(fmd, bread);
+                    continue;
                 }
                 fname[len] = '\0';
 
@@ -236,20 +311,25 @@ int onas_fan_eloop(struct onas_context **ctx)
 
                     event_data = calloc(1, sizeof(struct onas_scan_event));
                     if (NULL == event_data) {
-                        close(fmd->fd);
+                        onas_release_failed_event((*ctx)->fan_fd, fmd);
                         logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct\n");
                         return 2;
                     }
 
                     /* general mapping */
-                    onas_map_context_info_to_event_data(*ctx, &event_data);
+                    if (CL_SUCCESS != onas_map_context_info_to_event_data(*ctx, &event_data)) {
+                        onas_release_failed_event((*ctx)->fan_fd, fmd);
+                        free(event_data);
+                        logg(LOGG_ERROR, "ClamFanotif: could not map context into event data\n");
+                        return 2;
+                    }
                     scan ? event_data->bool_opts |= ONAS_SCTH_B_SCAN : scan;
 
                     /* fanotify specific stuffs */
                     event_data->bool_opts |= ONAS_SCTH_B_FANOTIFY;
                     event_data->fmd = malloc(sizeof(struct fanotify_event_metadata));
                     if (NULL == event_data->fmd) {
-                        close(fmd->fd);
+                        onas_release_failed_event((*ctx)->fan_fd, fmd);
                         free(event_data);
                         logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct fmd\n");
                         return 2;
@@ -257,7 +337,7 @@ int onas_fan_eloop(struct onas_context **ctx)
                     memcpy(event_data->fmd, fmd, sizeof(struct fanotify_event_metadata));
                     event_data->pathname = cli_safer_strdup(fname);
                     if (NULL == event_data->pathname) {
-                        close(fmd->fd);
+                        onas_release_failed_event((*ctx)->fan_fd, fmd);
                         free(event_data->fmd);
                         free(event_data);
                         logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct pathname\n");
@@ -267,6 +347,17 @@ int onas_fan_eloop(struct onas_context **ctx)
                     logg(LOGG_DEBUG, "ClamFanotif: attempting to feed consumer queue\n");
                     /* feed consumer queue */
                     if (CL_SUCCESS != onas_queue_event(event_data)) {
+                        /* A permission event cannot be retried after its
+                         * decision is written.  Deny it now because queue
+                         * admission failed before a scan could complete. */
+                        if (fmd->mask & FAN_ALL_PERM_EVENTS) {
+                            onas_release_failed_event((*ctx)->fan_fd, fmd);
+                            free(event_data->pathname);
+                            free(event_data->fmd);
+                            free(event_data);
+                            logg(LOGG_ERROR, "ClamFanotif: permission event was denied because the scan queue rejected it\n");
+                            return 2;
+                        }
                         close(fmd->fd);
                         free(event_data->pathname);
                         free(event_data->fmd);
@@ -285,12 +376,17 @@ int onas_fan_eloop(struct onas_context **ctx)
                 } else {
                     if (fmd->mask & FAN_ALL_PERM_EVENTS) {
                         struct fanotify_response res;
+                        ssize_t written;
 
                         res.fd       = fmd->fd;
                         res.response = FAN_ALLOW;
 
-                        if (-1 == write((*ctx)->fan_fd, &res, sizeof(res))) {
-                            close(fmd->fd);
+                        do {
+                            written = write((*ctx)->fan_fd, &res, sizeof(res));
+                        } while (written == -1 && errno == EINTR);
+
+                        if (written != (ssize_t)sizeof(res)) {
+                            onas_release_failed_event((*ctx)->fan_fd, fmd);
                             logg(LOGG_ERROR, "ClamFanotif: error occurred while excluding event\n");
                             return 2;
                         }
@@ -308,9 +404,12 @@ int onas_fan_eloop(struct onas_context **ctx)
             }
             fmd = FAN_EVENT_NEXT(fmd, bread);
         }
-        do {
-            ret = select((*ctx)->fan_fd + 1, &rfds, NULL, NULL, NULL);
-        } while ((ret == -1 && errno == EINTR));
+        ret = onas_wait_for_fanotify((*ctx)->fan_fd);
+        if (ret <= 0) {
+            logg(LOGG_ERROR, "ClamFanotif: failed waiting for fanotify input ... %s\n",
+                 ret == 0 ? "watch descriptor was not ready" : strerror(errno));
+            return 2;
+        }
     }
 
     if (bread < 0) {

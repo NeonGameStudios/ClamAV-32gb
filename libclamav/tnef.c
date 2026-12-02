@@ -35,14 +35,16 @@
 
 #include "clamav.h"
 #include "others.h"
+#include "scanners.h"
 
 #include "mbox.h"
 #include "tnef.h"
 
-static int tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, off_t fsize);
+static cl_error_t tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, off_t fsize);
 static cl_error_t tnef_attachment(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, const char *dir, cli_ctx *ctx, fileblob **fbref, off_t fsize);
 static int tnef_header(fmap_t *map, off_t *pos, uint8_t *part, uint16_t *type, uint16_t *tag, int32_t *length);
 static size_t tnef_readn(fmap_t *map, void *dst, off_t at, size_t len);
+static cl_error_t tnef_read_checksum(fmap_t *map, off_t *pos, off_t fsize, cli_ctx *ctx);
 
 #define TNEF_SIGNATURE 0x223E9f78
 #define LVL_MESSAGE 0x01
@@ -67,6 +69,43 @@ static size_t tnef_readn(fmap_t *map, void *dst, off_t at, size_t len);
 /* a TNEF file must be at least this size */
 #define MIN_SIZE (sizeof(uint32_t) + sizeof(uint16_t))
 
+static cl_error_t tnef_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t ret = cli_checktimelimit(ctx);
+
+    if (ret != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return ret;
+}
+
+static cl_error_t tnef_fileblob_status(const fileblob *fb)
+{
+    if (fb == NULL)
+        return CL_ERESOURCE;
+    if (!fb->isIncomplete && (fb->fp == NULL || fb->fullname == NULL))
+        return CL_ERESOURCE;
+    return fb->incomplete_status != CL_SUCCESS ? fb->incomplete_status : CL_ERESOURCE;
+}
+
+static int tnef_fileblob_ready(const fileblob *fb)
+{
+    if (fb == NULL || fb->isIncomplete)
+        return 0;
+
+    return fb->fp != NULL && fb->fullname != NULL;
+}
+
+static cl_error_t tnef_admit_empty_attachment(cli_ctx *ctx)
+{
+    cl_error_t status = cli_updatelimits(ctx, 0);
+
+    if (status != CL_SUCCESS && status != CL_ETIMEOUT && status != CL_BREAK)
+        cli_mark_scan_incomplete(ctx, "TNEF empty attachment exceeds configured scan limits");
+
+    return status;
+}
+
 int cli_tnef(const char *dir, cli_ctx *ctx)
 {
     uint32_t i32;
@@ -75,6 +114,18 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
     cl_error_t ret;
     int alldone;
     off_t fsize, pos = 0;
+
+    if (ctx == NULL || ctx->fmap == NULL) {
+        if (ctx != NULL)
+            cli_mark_scan_incomplete(ctx, "TNEF input map is unavailable");
+        return (ctx == NULL) ? CL_ENULLARG : CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+
+    ret = tnef_checktimelimit(ctx, "TNEF inspection reached the configured time limit");
+    if (ret != CL_SUCCESS)
+        return ret;
 
     fsize = ctx->fmap->len;
 
@@ -109,6 +160,12 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
         uint16_t type = 0, tag = 0;
         int32_t length = 0;
 
+        ret = tnef_checktimelimit(ctx, "TNEF attribute traversal reached the configured time limit");
+        if (ret != CL_SUCCESS) {
+            alldone = 1;
+            break;
+        }
+
         switch (tnef_header(ctx->fmap, &pos, &part, &type, &tag, &length)) {
             case TNEF_HEADER_EOF:
                 alldone = 1;
@@ -134,12 +191,33 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
         }
         if (alldone)
             break;
-        if (length == 0)
+        if (length == 0) {
+            if (part == LVL_ATTACHMENT && tag == attATTACHTITLE) {
+                cli_mark_scan_incomplete(ctx, "TNEF attachment title is empty");
+                ret     = CL_EFORMAT;
+                alldone = 1;
+                break;
+            }
+            if (part == LVL_ATTACHMENT && tag == attATTACHDATA) {
+                ret = tnef_admit_empty_attachment(ctx);
+                if (ret != CL_SUCCESS) {
+                    alldone = 1;
+                    break;
+                }
+            }
+            ret = tnef_read_checksum(ctx->fmap, &pos, fsize, ctx);
+            if (ret != CL_SUCCESS) {
+                alldone = 1;
+                break;
+            }
             continue;
+        }
         if (length < 0) {
             cli_warnmsg("Corrupt TNEF header detected - length %d\n",
                         (int)length);
+            cli_mark_scan_incomplete(ctx, "TNEF attribute length is negative");
             ret = CL_EFORMAT;
+            alldone = 1;
             break;
         }
         switch (part) {
@@ -160,14 +238,21 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
                 }
                 fileblobSetCTX(fb, ctx);
                 if (fb->isIncomplete) {
-                    ret     = CL_ERESOURCE;
+                    ret     = tnef_fileblob_status(fb);
                     alldone = 1;
                     break;
                 }
-                if (tnef_message(ctx->fmap, &pos, type, tag, length, fsize) != 0) {
+                ret = tnef_message(ctx->fmap, &pos, type, tag, length, fsize);
+                if (ret != CL_SUCCESS) {
                     cli_dbgmsg("TNEF: Error reading TNEF message\n");
-                    ret     = CL_EFORMAT;
+                    cli_mark_scan_incomplete(ctx, ret == CL_EREAD
+                                                       ? "TNEF message attribute could not be read completely"
+                                                       : "TNEF message attribute could not be inspected completely");
                     alldone = 1;
+                } else {
+                    ret = tnef_read_checksum(ctx->fmap, &pos, fsize, ctx);
+                    if (ret != CL_SUCCESS)
+                        alldone = 1;
                 }
                 break;
             case LVL_ATTACHMENT:
@@ -176,13 +261,19 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
                 if (ret != CL_SUCCESS) {
                     cli_dbgmsg("TNEF: Error reading TNEF attachment\n");
                     alldone = 1;
+                } else {
+                    ret = tnef_read_checksum(ctx->fmap, &pos, fsize, ctx);
+                    if (ret != CL_SUCCESS)
+                        alldone = 1;
                 }
                 if (fb)
                     fileblobSetCTX(fb, ctx);
                 break;
             case 0:
                 break;
-            default:
+            default: {
+                cl_error_t dump_ret = CL_SUCCESS;
+
                 cli_warnmsg("TNEF - unknown level %d tag 0x%x\n", (int)part, (int)tag);
 
                 /*
@@ -203,17 +294,50 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
                         cli_warnmsg("Saving dump to %s:  refer to https://docs.clamav.net/manual/Installing.html\n", filename);
 
                         pos = 0;
-                        while ((count = fmap_readn(ctx->fmap, buffer, pos, sizeof(buffer))) != (size_t)-1 && count != 0) {
+                        while (1) {
+                            if (tnef_checktimelimit(ctx, "TNEF debug-dump traversal reached the configured time limit") != CL_SUCCESS) {
+                                dump_ret = CL_ETIMEOUT;
+                                alldone = 1;
+                                break;
+                            }
+                            count = fmap_readn(ctx->fmap, buffer, pos, sizeof(buffer));
+                            if (count == (size_t)-1) {
+                                cli_mark_scan_incomplete(ctx, "TNEF debug-dump input could not be read completely");
+                                dump_ret = CL_EREAD;
+                                alldone = 1;
+                                break;
+                            }
+                            if (count == 0)
+                                break;
                             pos += count;
-                            cli_writen(fout, buffer, count);
+                            if (tnef_checktimelimit(ctx, "TNEF debug-dump output reached the configured time limit") != CL_SUCCESS) {
+                                dump_ret = CL_ETIMEOUT;
+                                alldone = 1;
+                                break;
+                            }
+                            if (cli_writen(fout, buffer, count) != count) {
+                                cli_mark_scan_incomplete(ctx, "TNEF debug-dump output could not be written completely");
+                                dump_ret = CL_EWRITE;
+                                alldone = 1;
+                                break;
+                            }
                         }
-                        close(fout);
+                        if (close(fout) != 0) {
+                            cli_mark_scan_incomplete(ctx, "TNEF debug-dump output could not be closed");
+                            dump_ret = cli_merge_cleanup_status(dump_ret, CL_EWRITE);
+                        }
+                    } else {
+                        cli_mark_scan_incomplete(ctx, filename == NULL
+                                                           ? "TNEF debug-dump output filename could not be allocated"
+                                                           : "TNEF debug-dump output could not be opened");
+                        dump_ret = filename == NULL ? CL_EMEM : CL_ECREAT;
                     }
                     free(filename);
                 }
-                ret     = CL_EFORMAT;
+                ret     = dump_ret == CL_SUCCESS ? CL_EFORMAT : dump_ret;
                 alldone = 1;
                 break;
+            }
         }
     } while (!alldone);
 
@@ -222,6 +346,8 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
         if (fileblobGetFilename(fb) == NULL) {
             cli_dbgmsg("Saving TNEF portion with an unknown name\n");
             fileblobSetFilename(fb, dir, "tnef");
+            if (fb->isIncomplete && (ret == CL_CLEAN || ret == CL_SUCCESS))
+                ret = tnef_fileblob_status(fb);
         }
         fileblobDestroy(fb);
         fb = NULL;
@@ -237,13 +363,15 @@ int cli_tnef(const char *dir, cli_ctx *ctx)
     return ret;
 }
 
-static int
+static cl_error_t
 tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, off_t fsize)
 {
     off_t offset;
 #ifdef CL_DEBUG
     uint32_t i32;
     char *string;
+    size_t got;
+    size_t string_len;
 #else
     UNUSEDPARAM(map);
 #endif
@@ -262,18 +390,22 @@ tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t lengt
             break;
 #ifdef CL_DEBUG
         case attTNEFVERSION:
-            /*assert(length == sizeof(uint32_t))*/
-            if (fmap_readn(map, &i32, *pos, sizeof(uint32_t)) != sizeof(uint32_t))
-                return -1;
+            if (length < (int32_t)sizeof(uint32_t))
+                return CL_EFORMAT;
+            got = tnef_readn(map, &i32, *pos, sizeof(uint32_t));
+            if (got != sizeof(uint32_t))
+                return got == (size_t)-1 ? CL_EREAD : CL_EFORMAT;
             (*pos) += sizeof(uint32_t);
             i32 = host32(i32);
             cli_dbgmsg("TNEF version %d\n", i32);
             break;
         case attOEMCODEPAGE:
             /* 8 bytes, but just print the first 4 */
-            /*assert(length == sizeof(uint32_t))*/
-            if (fmap_readn(map, &i32, *pos, sizeof(uint32_t)) != sizeof(uint32_t))
-                return -1;
+            if (length < (int32_t)sizeof(uint32_t))
+                return CL_EFORMAT;
+            got = tnef_readn(map, &i32, *pos, sizeof(uint32_t));
+            if (got != sizeof(uint32_t))
+                return got == (size_t)-1 ? CL_EREAD : CL_EFORMAT;
             (*pos) += sizeof(uint32_t);
             i32 = host32(i32);
             cli_dbgmsg("TNEF codepage %d\n", i32);
@@ -284,17 +416,21 @@ tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t lengt
         case attMSGCLASS:
             if (length <= 0)
                 return -1;
-            string = cli_max_malloc(length + 1);
+            string_len = (size_t)length;
+            if (string_len == SIZE_MAX)
+                return -1;
+            string = cli_max_malloc(string_len + 1);
             if (string == NULL) {
                 cli_errmsg("tnef_message: Unable to allocate memory for string\n");
-                return -1;
+                return CL_EMEM;
             }
-            if ((uint32_t)fmap_readn(map, string, *pos, (uint32_t)length) != (uint32_t)length) {
+            got = tnef_readn(map, string, *pos, string_len);
+            if (got != string_len) {
                 free(string);
-                return -1;
+                return got == (size_t)-1 ? CL_EREAD : CL_EFORMAT;
             }
-            (*pos) += (uint32_t)length;
-            string[length] = '\0';
+            (*pos) += (off_t)string_len;
+            string[string_len] = '\0';
             cli_dbgmsg("TNEF class %s\n", string);
             free(string);
             break;
@@ -308,91 +444,115 @@ tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t lengt
 
     if (!CLI_ISCONTAINED_2_0_TO(fsize, offset, length)) {
         cli_dbgmsg("TNEF: Incorrect length field in tnef_message\n");
-        return -1;
+        return CL_EFORMAT;
     }
     (*pos) = offset + length;
 
-    /* Checksum - TODO, verify */
-    (*pos) += 2;
-
-    return 0;
+    return CL_SUCCESS;
 }
 
 static cl_error_t
 tnef_attachment(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, const char *dir, cli_ctx *ctx, fileblob **fbref, off_t fsize)
 {
+    cl_error_t status;
     uint32_t todo;
     off_t offset;
     char *string;
+    size_t string_len;
 
     cli_dbgmsg("attachment tag 0x%x, type 0x%x, length %d\n", tag, type,
                (int)length);
 
     offset = *pos;
 
+    /* Validate the complete declared payload before reading or materializing
+     * any part of it. A genuinely short TNEF attribute is malformed input;
+     * only a fully in-range fmap callback failure is an operational read
+     * error. */
+    if (!CLI_ISCONTAINED_2_0_TO(fsize, offset, length)) {
+        cli_dbgmsg("TNEF: Incorrect length field in tnef_attachment\n");
+        cli_mark_scan_incomplete(ctx, "TNEF attachment length is outside the input");
+        return CL_EFORMAT;
+    }
+
     switch (tag) {
         case attATTACHTITLE:
             if (length <= 0)
                 return CL_EFORMAT;
-            string = cli_max_malloc(length + 1);
+            string_len = (size_t)length;
+            if (string_len == SIZE_MAX)
+                return CL_EFORMAT;
+            string = cli_max_malloc(string_len + 1);
             if (string == NULL) {
                 cli_errmsg("tnef_attachment: Unable to allocate memory for string\n");
+                cli_mark_scan_incomplete(ctx, "TNEF attachment title could not be allocated");
                 return CL_EMEM;
             }
-            if ((uint32_t)fmap_readn(map, string, *pos, (uint32_t)length) != (uint32_t)length) {
+            if (fmap_readn(map, string, *pos, string_len) != string_len) {
                 free(string);
                 cli_mark_scan_incomplete(ctx, "TNEF attachment title could not be read completely");
                 return CL_EREAD;
             }
-            (*pos) += (uint32_t)length;
-            string[length] = '\0';
+            (*pos) += (off_t)string_len;
+            string[string_len] = '\0';
             cli_dbgmsg("TNEF filename %s\n", string);
             if (*fbref == NULL) {
                 *fbref = fileblobCreate();
                 if (*fbref == NULL) {
+                    cli_mark_scan_incomplete(ctx, "TNEF attachment output blob could not be allocated");
                     free(string);
                     return CL_EMEM;
                 }
                 fileblobSetCTX(*fbref, ctx);
                 if ((*fbref)->isIncomplete) {
                     free(string);
-                    return CL_ERESOURCE;
+                    return tnef_fileblob_status(*fbref);
                 }
             }
             fileblobSetFilename(*fbref, dir, string);
-            if ((*fbref)->isIncomplete) {
+            if (!tnef_fileblob_ready(*fbref)) {
                 free(string);
-                return CL_ETMPFILE;
+                return tnef_fileblob_status(*fbref);
             }
             free(string);
             break;
         case attATTACHDATA:
             if (*fbref == NULL) {
                 *fbref = fileblobCreate();
-                if (*fbref == NULL)
+                if (*fbref == NULL) {
+                    cli_mark_scan_incomplete(ctx, "TNEF attachment output blob could not be allocated");
                     return CL_EMEM;
+                }
             }
             fileblobSetCTX(*fbref, ctx);
             if ((*fbref)->isIncomplete)
-                return CL_ERESOURCE;
+                return tnef_fileblob_status(*fbref);
             if (fileblobGetFilename(*fbref) == NULL) {
                 fileblobSetFilename(*fbref, dir, "tnef");
-                if ((*fbref)->isIncomplete)
-                    return CL_ETMPFILE;
+                if (!tnef_fileblob_ready(*fbref))
+                    return tnef_fileblob_status(*fbref);
             }
             todo = length;
             while (todo) {
                 unsigned char buf[BUFSIZ];
                 size_t wanted = MIN(sizeof(buf), todo);
-                size_t got    = fmap_readn(map, buf, *pos, wanted);
+                size_t got;
+
+                status = tnef_checktimelimit(ctx, "TNEF attachment traversal reached the configured time limit");
+                if (status != CL_SUCCESS)
+                    return status;
+
+                got = fmap_readn(map, buf, *pos, wanted);
                 if (got != wanted) {
                     cli_mark_scan_incomplete(ctx, "TNEF attachment data could not be read completely");
                     return CL_EREAD;
                 }
                 (*pos) += (off_t)got;
 
-                if (fileblobAddData(*fbref, buf, got) < 0)
-                    return CL_ERESOURCE;
+                if (fileblobAddData(*fbref, buf, got) < 0) {
+                    cli_mark_scan_incomplete(ctx, "TNEF attachment data could not be materialized completely");
+                    return tnef_fileblob_status(*fbref);
+                }
                 todo -= (uint32_t)got;
             }
             break;
@@ -410,8 +570,6 @@ tnef_attachment(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t le
         return CL_EFORMAT;
     }
     (*pos) = offset + (off_t)length; /* shouldn't be needed */
-
-    (*pos) += 2;
 
     return CL_SUCCESS;
 }
@@ -472,9 +630,33 @@ static size_t
 tnef_readn(fmap_t *map, void *dst, off_t at, size_t len)
 {
     /* fmap_readn() uses (size_t)-1 for both callback failures and an offset
-     * beyond the map. Preserve impossible coordinates as short input so only
-     * an in-range callback failure becomes an operational read error. */
+     * beyond the map. Preserve impossible or incomplete fixed structures as
+     * short input so only an in-range callback failure for a fully available
+     * structure becomes an operational read error. */
     if (at < 0 || (uint64_t)at > (uint64_t)map->len)
         return 0;
+    if (len > map->len - (size_t)at)
+        return 0;
     return fmap_readn(map, dst, (size_t)at, len);
+}
+
+static cl_error_t
+tnef_read_checksum(fmap_t *map, off_t *pos, off_t fsize, cli_ctx *ctx)
+{
+    uint16_t checksum;
+    size_t checksum_read;
+
+    if (!CLI_ISCONTAINED_2_0_TO(fsize, *pos, sizeof(checksum))) {
+        cli_mark_scan_incomplete(ctx, "TNEF attribute checksum is outside the input");
+        return CL_EPARSE;
+    }
+
+    checksum_read = tnef_readn(map, &checksum, *pos, sizeof(checksum));
+    if (checksum_read != sizeof(checksum)) {
+        cli_mark_scan_incomplete(ctx, "TNEF attribute checksum could not be read completely");
+        return (checksum_read == (size_t)-1) ? CL_EREAD : CL_EPARSE;
+    }
+
+    *pos += (off_t)sizeof(checksum);
+    return CL_SUCCESS;
 }

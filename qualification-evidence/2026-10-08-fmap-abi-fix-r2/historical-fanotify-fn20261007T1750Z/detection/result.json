@@ -1,0 +1,10 @@
+{
+  "case_name": "detection",
+  "clamonacc_event_id": 1,
+  "completion": "DETECTION_TERMINATED",
+  "event_id": 1,
+  "fixture_sha256": "e529e808342de154e3788b12554b23b6bfa1ca0af604e35b00ab51d0dc126f04",
+  "mode": "prevention",
+  "permission_response": "FAN_DENY",
+  "scan_exit_code": 1
+}

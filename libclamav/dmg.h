@@ -44,9 +44,10 @@
 /* So far, this has been constant */
 #define DMG_SECTOR_SIZE 512
 
-/* Maximum decoded metadata accepted for one DMG blkx mish block. The XML
- * resource fork itself is streamed and is not subject to this allocation cap. */
-#define DMG_XML_PARSE_MAX_SIZE (64ULL * 1024ULL * 1024ULL)
+/* Maximum decoded metadata retained in the legacy sortable array. Larger
+ * blkx blocks are read from their quota-accounted temporary spool through a
+ * bounded fmap reader. */
+#define DMG_MISH_SORT_MAX_SIZE (64ULL * 1024ULL * 1024ULL)
 
 #ifndef HAVE_ATTRIB_PACKED
 #define __attribute__(x)
@@ -117,12 +118,6 @@ struct dmg_block_data {
     uint64_t dataLength __attribute__((packed));
 };
 
-struct dmg_mish_with_stripes {
-    struct dmg_mish_block *mish;
-    struct dmg_block_data *stripes;
-    struct dmg_mish_with_stripes *next;
-};
-
 #ifdef HAVE_PRAGMA_PACK
 #pragma pack()
 #endif
@@ -131,6 +126,19 @@ struct dmg_mish_with_stripes {
 #pragma pack
 #endif
 
+struct dmg_mish_with_stripes {
+    struct dmg_mish_block *mish;
+    struct dmg_block_data *stripes;
+    struct dmg_mish_with_stripes *next;
+    fmap_t *metadata_map;
+    int metadata_fd;
+    size_t metadata_len;
+    struct dmg_block_data current_stripe;
+    uint32_t current_index;
+    uint8_t current_valid;
+};
+
 int cli_scandmg(cli_ctx *ctx);
+int cli_dmg_external_sort_stripes(cli_ctx *ctx, struct dmg_mish_with_stripes *mish_set);
 
 #endif

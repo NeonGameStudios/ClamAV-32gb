@@ -42,6 +42,7 @@
 #include <fcntl.h>
 #include <zlib.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include "libgen.h"
@@ -93,6 +94,19 @@ static pthread_mutex_t cli_ref_mutex = PTHREAD_MUTEX_INITIALIZER;
 #include "yara_grammar.h"
 #include "yara_lexer.h"
 #endif
+
+cl_error_t cli_readdb_table_size(size_t count, size_t element_size, size_t *bytes)
+{
+    if (bytes == NULL || element_size == 0)
+        return CL_EARG;
+
+    if (count > SIZE_MAX / element_size ||
+        count > (size_t)CLI_MAX_ALLOCATION / element_size)
+        return CL_ERESOURCE;
+
+    *bytes = count * element_size;
+    return CL_SUCCESS;
+}
 
 #ifdef _WIN32
 static char DATABASE_DIRECTORY[MAX_PATH] = "";
@@ -941,6 +955,11 @@ cl_error_t cli_add_content_match_pattern(struct cli_matcher *root, const char *v
         /*
          * format seems like it can be handled with the Boyer-Moore (BM) pattern matcher.
          */
+        if (hexlen > (size_t)UINT16_MAX * 2U) {
+            cli_errmsg("cli_add_content_match_pattern: Signature for %s exceeds the 16-bit pattern length limit\n", virname);
+            return CL_EMALFDB;
+        }
+
         bm_new = (struct cli_bm_patt *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_bm_patt));
         if (!bm_new)
             return CL_EMEM;
@@ -1022,6 +1041,9 @@ char *cli_dbgets(char *buff, unsigned int size, FILE *fs, struct cli_dbio *dbio)
     if (fs)
         return fgets(buff, size, fs);
 
+    if (dbio->hash_status != CL_SUCCESS)
+        return NULL;
+
     if (dbio->usebuf) {
         int bread;
         char *nl;
@@ -1050,8 +1072,10 @@ char *cli_dbgets(char *buff, unsigned int size, FILE *fs, struct cli_dbio *dbio)
                 dbio->bufpt         = dbio->buf;
                 dbio->size -= bread;
                 dbio->bread += bread;
-                if (dbio->hashctx)
-                    cl_update_hash(dbio->hashctx, dbio->readpt, bread);
+                if (dbio->hashctx && cl_update_hash(dbio->hashctx, dbio->readpt, bread) != 0) {
+                    cli_errmsg("cli_dbgets: Could not update the database member hash\n");
+                    dbio->hash_status = CL_EREAD;
+                }
             }
             if (dbio->chkonly && dbio->bufpt) {
                 dbio->bufpt    = NULL;
@@ -1108,8 +1132,10 @@ char *cli_dbgets(char *buff, unsigned int size, FILE *fs, struct cli_dbio *dbio)
         bs = strlen(buff);
         dbio->size -= bs;
         dbio->bread += bs;
-        if (dbio->hashctx)
-            cl_update_hash(dbio->hashctx, buff, bs);
+        if (dbio->hashctx && cl_update_hash(dbio->hashctx, buff, bs) != 0) {
+            cli_errmsg("cli_dbgets: Could not update the database member hash\n");
+            dbio->hash_status = CL_EREAD;
+        }
         return pt;
     }
 }
@@ -1327,6 +1353,7 @@ static cl_error_t cli_loadidb(FILE *fs, struct cl_engine *engine, unsigned int *
     unsigned int line = 0, sigs = 0, tokens_count, i, size, enginesize;
     struct icomtr *metric        = NULL;
     struct icon_matcher *matcher = NULL;
+    size_t table_size;
 
     if (NULL != engine->iconcheck) {
         // If we've already loaded an icon database for this engine, we need to add to it.
@@ -1399,7 +1426,16 @@ static cl_error_t cli_loadidb(FILE *fs, struct cl_engine *engine, unsigned int *
         enginesize = (size >> 3) - 2;
         hash += 2;
 
-        metric = (struct icomtr *)MPOOL_REALLOC(engine->mempool, matcher->icons[enginesize], sizeof(struct icomtr) * (matcher->icon_counts[enginesize] + 1));
+        if (matcher->icon_counts[enginesize] == UINT32_MAX ||
+            cli_readdb_table_size((size_t)matcher->icon_counts[enginesize] + 1,
+                                  sizeof(*metric), &table_size) != CL_SUCCESS) {
+            cli_errmsg("cli_loadidb: icon metric table count is saturated\n");
+            ret = CL_EMEM;
+            goto done;
+        }
+
+        metric = (struct icomtr *)MPOOL_REALLOC(engine->mempool,
+                                                matcher->icons[enginesize], table_size);
         if (!metric) {
             ret = CL_EMEM;
             goto done;
@@ -1515,7 +1551,14 @@ static cl_error_t cli_loadidb(FILE *fs, struct cl_engine *engine, unsigned int *
                 break;
         }
         if (i == matcher->group_counts[0]) {
-            if (!(matcher->group_names[0] = MPOOL_REALLOC(engine->mempool, matcher->group_names[0], sizeof(char *) * (i + 1))) ||
+            if (matcher->group_counts[0] >= 256) {
+                cli_errmsg("cli_loadidb: too many icon groups!\n");
+                ret = CL_EMALFDB;
+                goto done;
+            }
+            if (i == UINT_MAX ||
+                cli_readdb_table_size((size_t)i + 1, sizeof(*matcher->group_names[0]), &table_size) != CL_SUCCESS ||
+                !(matcher->group_names[0] = MPOOL_REALLOC(engine->mempool, matcher->group_names[0], table_size)) ||
                 !(matcher->group_names[0][i] = CLI_MPOOL_STRDUP(engine->mempool, tokens[1]))) {
                 ret = CL_EMEM;
                 goto done;
@@ -1529,7 +1572,14 @@ static cl_error_t cli_loadidb(FILE *fs, struct cl_engine *engine, unsigned int *
                 break;
         }
         if (i == matcher->group_counts[1]) {
-            if (!(matcher->group_names[1] = MPOOL_REALLOC(engine->mempool, matcher->group_names[1], sizeof(char *) * (i + 1))) ||
+            if (matcher->group_counts[1] >= 256) {
+                cli_errmsg("cli_loadidb: too many icon groups!\n");
+                ret = CL_EMALFDB;
+                goto done;
+            }
+            if (i == UINT_MAX ||
+                cli_readdb_table_size((size_t)i + 1, sizeof(*matcher->group_names[1]), &table_size) != CL_SUCCESS ||
+                !(matcher->group_names[1] = MPOOL_REALLOC(engine->mempool, matcher->group_names[1], table_size)) ||
                 !(matcher->group_names[1][i] = CLI_MPOOL_STRDUP(engine->mempool, tokens[2]))) {
                 ret = CL_EMEM;
                 goto done;
@@ -1830,6 +1880,7 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
     char *tokens[ATTRIB_TOKENS], *pt, *pt2;
     unsigned int v1, v2, v3, i, j, tokens_count, have_newext = 0;
     uint32_t cnt, off[ATTRIB_TOKENS];
+    size_t next_count, table_size, string_len;
 
     tokens_count = cli_strtokenize(attribs, ',', ATTRIB_TOKENS, (const char **)tokens);
 
@@ -1869,8 +1920,13 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
                     return -1;
                 }
 
+                if (tdb->cnt[CLI_TDB_UINT] < 0 || tdb->cnt[CLI_TDB_UINT] == INT_MAX ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_UINT] + 1,
+                                          sizeof(*tdb->val), &table_size) != CL_SUCCESS)
+                    return -1;
+
                 off[i] = cnt = tdb->cnt[CLI_TDB_UINT]++;
-                tdb->val     = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, tdb->cnt[CLI_TDB_UINT] * sizeof(uint32_t));
+                tdb->val = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, table_size);
                 if (!tdb->val) {
                     tdb->cnt[CLI_TDB_UINT] = 0;
                     return -1;
@@ -1885,8 +1941,13 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
                     return 1; /* skip */
                 }
 
+                if (tdb->cnt[CLI_TDB_UINT] < 0 || tdb->cnt[CLI_TDB_UINT] == INT_MAX ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_UINT] + 1,
+                                          sizeof(*tdb->val), &table_size) != CL_SUCCESS)
+                    return -1;
+
                 off[i] = cnt = tdb->cnt[CLI_TDB_UINT]++;
-                tdb->val     = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, tdb->cnt[CLI_TDB_UINT] * sizeof(uint32_t));
+                tdb->val = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, table_size);
                 if (!tdb->val) {
                     tdb->cnt[CLI_TDB_UINT] = 0;
                     return -1;
@@ -1905,8 +1966,15 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
                     cli_dbgmsg("lsigattribs: No intermediate container tokens found.");
                     return 1;
                 }
-                tdb->cnt[CLI_TDB_UINT] += (ftypes_count + 1);
-                tdb->val = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, tdb->cnt[CLI_TDB_UINT] * sizeof(uint32_t));
+                if (tdb->cnt[CLI_TDB_UINT] < 0 ||
+                    (size_t)tdb->cnt[CLI_TDB_UINT] > (size_t)INT_MAX - ((size_t)ftypes_count + 1) ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_UINT] + ftypes_count + 1,
+                                          sizeof(*tdb->val), &table_size) != CL_SUCCESS)
+                    return -1;
+
+                next_count            = (size_t)tdb->cnt[CLI_TDB_UINT] + ftypes_count + 1;
+                tdb->cnt[CLI_TDB_UINT] = (tdb_type_t)next_count;
+                tdb->val = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->val, table_size);
                 if (!tdb->val) {
                     tdb->cnt[CLI_TDB_UINT] = 0;
                     return -1;
@@ -1949,8 +2017,15 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
                 }
 
                 off[i] = cnt = tdb->cnt[CLI_TDB_RANGE];
-                tdb->cnt[CLI_TDB_RANGE] += 2;
-                tdb->range = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->range, tdb->cnt[CLI_TDB_RANGE] * sizeof(uint32_t));
+                if (tdb->cnt[CLI_TDB_RANGE] < 0 ||
+                    (size_t)tdb->cnt[CLI_TDB_RANGE] > (size_t)INT_MAX - 2 ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_RANGE] + 2,
+                                          sizeof(*tdb->range), &table_size) != CL_SUCCESS)
+                    return -1;
+
+                next_count             = (size_t)tdb->cnt[CLI_TDB_RANGE] + 2;
+                tdb->cnt[CLI_TDB_RANGE] = (tdb_type_t)next_count;
+                tdb->range = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->range, table_size);
                 if (!tdb->range) {
                     tdb->cnt[CLI_TDB_RANGE] = 0;
                     return -1;
@@ -1972,8 +2047,15 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
                 }
 
                 off[i] = cnt = tdb->cnt[CLI_TDB_RANGE];
-                tdb->cnt[CLI_TDB_RANGE] += 3;
-                tdb->range = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->range, tdb->cnt[CLI_TDB_RANGE] * sizeof(uint32_t));
+                if (tdb->cnt[CLI_TDB_RANGE] < 0 ||
+                    (size_t)tdb->cnt[CLI_TDB_RANGE] > (size_t)INT_MAX - 3 ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_RANGE] + 3,
+                                          sizeof(*tdb->range), &table_size) != CL_SUCCESS)
+                    return -1;
+
+                next_count             = (size_t)tdb->cnt[CLI_TDB_RANGE] + 3;
+                tdb->cnt[CLI_TDB_RANGE] = (tdb_type_t)next_count;
+                tdb->range = (uint32_t *)MPOOL_REALLOC2(tdb->mempool, tdb->range, table_size);
                 if (!tdb->range) {
                     tdb->cnt[CLI_TDB_RANGE] = 0;
                     return -1;
@@ -1991,8 +2073,16 @@ static int lsigattribs(char *attribs, struct cli_lsig_tdb *tdb)
 
             case CLI_TDB_STR:
                 off[i] = cnt = tdb->cnt[CLI_TDB_STR];
-                tdb->cnt[CLI_TDB_STR] += strlen(pt) + 1;
-                tdb->str = (char *)MPOOL_REALLOC2(tdb->mempool, tdb->str, tdb->cnt[CLI_TDB_STR] * sizeof(char));
+                string_len = strlen(pt);
+                if (string_len >= (size_t)INT_MAX || tdb->cnt[CLI_TDB_STR] < 0 ||
+                    (size_t)tdb->cnt[CLI_TDB_STR] > (size_t)INT_MAX - (string_len + 1) ||
+                    cli_readdb_table_size((size_t)tdb->cnt[CLI_TDB_STR] + string_len + 1,
+                                          sizeof(*tdb->str), &table_size) != CL_SUCCESS)
+                    return -1;
+
+                next_count             = (size_t)tdb->cnt[CLI_TDB_STR] + string_len + 1;
+                tdb->cnt[CLI_TDB_STR] = (tdb_type_t)next_count;
+                tdb->str = (char *)MPOOL_REALLOC2(tdb->mempool, tdb->str, table_size);
                 if (!tdb->str) {
                     cli_errmsg("lsigattribs: Can't allocate memory for tdb->str\n");
                     return -1;
@@ -2154,6 +2244,7 @@ static cl_error_t load_oneldb(char *buffer, int chkpua, struct cl_engine *engine
     struct cli_lsig_tdb tdb;
     uint32_t lsigid[2];
     bool tdb_initialized = false;
+    size_t lsig_table_size;
 
     UNUSEDPARAM(dbname);
 
@@ -2248,9 +2339,18 @@ static cl_error_t load_oneldb(char *buffer, int chkpua, struct cl_engine *engine
         goto done;
     }
 
+    if (root->ac_lsigs == UINT32_MAX ||
+        cli_readdb_table_size((size_t)root->ac_lsigs + 1,
+                              sizeof(*newtable), &lsig_table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_loadldb: logical-signature table count is saturated\n");
+        status = CL_EMEM;
+        goto done;
+    }
+
     lsigid[0] = lsig->id = root->ac_lsigs;
 
-    newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool, root->ac_lsigtable, (root->ac_lsigs + 1) * sizeof(struct cli_ac_lsig *));
+    newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool,
+                                                    root->ac_lsigtable, lsig_table_size);
     if (!newtable) {
         cli_errmsg("cli_loadldb: Can't realloc root->ac_lsigtable\n");
         status = CL_EMEM;
@@ -2387,6 +2487,7 @@ static int cli_loadcbc(FILE *fs, struct cl_engine *engine, unsigned int *signo, 
     unsigned sigs           = 0;
     unsigned security_trust = 0;
     unsigned i;
+    size_t table_size;
 
     /* TODO: virusname have a common prefix, and allow by that */
     if ((rc = cli_initroots(engine, options)))
@@ -2407,7 +2508,13 @@ static int cli_loadcbc(FILE *fs, struct cl_engine *engine, unsigned int *signo, 
         return CL_SUCCESS;
     }
 
-    bcs->all_bcs = cli_safer_realloc_or_free(bcs->all_bcs, sizeof(*bcs->all_bcs) * (bcs->count + 1));
+    if (bcs->count == UINT_MAX ||
+        cli_readdb_table_size((size_t)bcs->count + 1, sizeof(*bcs->all_bcs), &table_size) != CL_SUCCESS) {
+        cli_errmsg("cli_loadcbc: bytecode table count is saturated\n");
+        return CL_EMEM;
+    }
+
+    bcs->all_bcs = cli_safer_realloc_or_free(bcs->all_bcs, table_size);
     if (!bcs->all_bcs) {
         cli_errmsg("cli_loadcbc: Can't allocate memory for bytecode entry\n");
         return CL_EMEM;
@@ -2477,9 +2584,17 @@ static int cli_loadcbc(FILE *fs, struct cl_engine *engine, unsigned int *signo, 
         }
         if (bc->kind >= _BC_START_HOOKS && bc->kind < _BC_LAST_HOOK) {
             unsigned hook       = bc->kind - _BC_START_HOOKS;
-            unsigned cnt        = ++engine->hooks_cnt[hook];
-            engine->hooks[hook] = cli_safer_realloc_or_free(engine->hooks[hook],
-                                                            sizeof(*engine->hooks[0]) * cnt);
+            unsigned cnt;
+
+            if (engine->hooks_cnt[hook] == UINT_MAX ||
+                cli_readdb_table_size((size_t)engine->hooks_cnt[hook] + 1,
+                                      sizeof(*engine->hooks[0]), &table_size) != CL_SUCCESS) {
+                cli_errmsg("Out of memory allocating memory for hook %u\n", hook);
+                return CL_EMEM;
+            }
+
+            cnt                 = ++engine->hooks_cnt[hook];
+            engine->hooks[hook] = cli_safer_realloc_or_free(engine->hooks[hook], table_size);
             if (!engine->hooks[hook]) {
                 cli_errmsg("Out of memory allocating memory for hook %u", hook);
                 return CL_EMEM;
@@ -2530,11 +2645,18 @@ static int cli_loadftm(FILE *fs, struct cl_engine *engine, unsigned int options,
 
     while (1) {
         if (internal) {
+            size_t internal_len;
+
             options |= CL_DB_OFFICIAL;
             if (!ftypes_int[line])
                 break;
-            strncpy(buffer, ftypes_int[line], sizeof(buffer));
-            buffer[sizeof(buffer) - 1] = '\0';
+            internal_len = strlen(ftypes_int[line]);
+            if (internal_len >= sizeof(buffer)) {
+                cli_errmsg("cli_loadftm: Built-in filetype definition exceeds the parser buffer\n");
+                ret = CL_EMALFDB;
+                break;
+            }
+            memcpy(buffer, ftypes_int[line], internal_len + 1);
         } else {
             if (!cli_dbgets(buffer, FILEBUFF, fs, dbio))
                 break;
@@ -2649,6 +2771,36 @@ static int cli_loadftm(FILE *fs, struct cl_engine *engine, unsigned int options,
 #define INFO_NSTR "11088894983048545473659556106627194923928941791795047620591658697413581043322715912172496806525381055880964520618400224333320534660299233983755341740679502866829909679955734391392668378361221524205396631090105151641270857277080310734320951653700508941717419168723942507890702904702707587451621691050754307850383399865346487203798464178537392211402786481359824461197231102895415093770394216666324484593935762408468516826633192140826667923494822045805347809932848454845886971706424360558667862775876072059437703365380209101697738577515476935085469455279994113145977994084618328482151013142393373316337519977244732747977"
 #define INFO_ESTR "100002049"
 #define INFO_TOKENS 3
+
+static cl_error_t cli_loadinfo_parse_size(const char *text, size_t *value)
+{
+    const unsigned char *cursor;
+    uint64_t parsed = 0;
+
+    if (!text || !*text || !value)
+        return CL_EMALFDB;
+
+    for (cursor = (const unsigned char *)text; *cursor; cursor++) {
+        uint64_t digit;
+
+        if (*cursor < '0' || *cursor > '9')
+            return CL_EMALFDB;
+        digit = (uint64_t)(*cursor - '0');
+        if (parsed > (UINT64_MAX - digit) / 10U)
+            return CL_ERESOURCE;
+        parsed = parsed * 10U + digit;
+    }
+
+    /* cli_dbio stores member sizes in unsigned int, even though the
+     * metadata node itself uses size_t. Reject values that the loader
+     * cannot account for before publishing the node. */
+    if (parsed > (uint64_t)UINT_MAX || parsed > (uint64_t)SIZE_MAX)
+        return CL_ERESOURCE;
+
+    *value = (size_t)parsed;
+    return CL_SUCCESS;
+}
+
 static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options, struct cli_dbio *dbio)
 {
     const char *tokens[INFO_TOKENS + 1];
@@ -2656,7 +2808,7 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
     unsigned int line = 0, tokens_count, len;
     char hash[32];
     struct cli_dbinfo *last = NULL, *new;
-    int ret = CL_SUCCESS, dsig = 0;
+    int ret = CL_SUCCESS, dsig = 0, hash_status;
     void *ctx;
 
     if (!dbio) {
@@ -2670,9 +2822,18 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
 
     while (cli_dbgets(buffer, FILEBUFF, fs, dbio)) {
         line++;
-        if (!(options & CL_DB_UNSIGNED) && !strncmp(buffer, "DSIG:", 5)) {
-            dsig = 1;
-            cl_finish_hash(ctx, hash);
+        if (!strncmp(buffer, "DSIG:", 5)) {
+            if (options & CL_DB_UNSIGNED)
+                break;
+
+            dsig        = 1;
+            hash_status = cl_finish_hash(ctx, hash);
+            ctx         = NULL;
+            if (hash_status != 0) {
+                cli_errmsg("cli_loadinfo: Could not finalize the metadata hash\n");
+                ret = CL_EMALFDB;
+                break;
+            }
             if (cli_versig2((unsigned char *)hash, buffer + 5, INFO_NSTR, INFO_ESTR) != CL_SUCCESS) {
                 cli_errmsg("cli_loadinfo: Incorrect digital signature\n");
                 ret = CL_EMALFDB;
@@ -2690,7 +2851,11 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
                 buffer[len + 1] = 0;
             }
         }
-        cl_update_hash(ctx, buffer, strlen(buffer));
+        if (cl_update_hash(ctx, buffer, strlen(buffer)) != 0) {
+            cli_errmsg("cli_loadinfo: Could not update the metadata hash\n");
+            ret = CL_EMALFDB;
+            break;
+        }
         cli_chomp(buffer);
         if (!strncmp("ClamAV-VDB:", buffer, 11)) {
             if (engine->dbinfo) { /* shouldn't be initialized at this point */
@@ -2698,7 +2863,7 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
                 ret = CL_EMALFDB;
                 break;
             }
-            last = engine->dbinfo = (struct cli_dbinfo *)MPOOL_CALLOC(engine->mempool, 1, sizeof(struct cli_bm_patt));
+            last = engine->dbinfo = (struct cli_dbinfo *)MPOOL_CALLOC(engine->mempool, 1, sizeof(struct cli_dbinfo));
             if (!engine->dbinfo) {
                 ret = CL_EMEM;
                 break;
@@ -2734,14 +2899,13 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
             break;
         }
 
-        if (!cli_isnumber(tokens[1])) {
+        ret = cli_loadinfo_parse_size(tokens[1], &new->size);
+        if (ret != CL_SUCCESS) {
             cli_errmsg("cli_loadinfo: Invalid value in the size field\n");
             MPOOL_FREE(engine->mempool, new->name);
             MPOOL_FREE(engine->mempool, new);
-            ret = CL_EMALFDB;
             break;
         }
-        new->size = atoi(tokens[1]);
 
         if (strlen(tokens[2]) != 64 || !(new->hash = CLI_MPOOL_HEX2STR(engine->mempool, tokens[2]))) {
             cli_errmsg("cli_loadinfo: Malformed SHA2-256 string at line %u\n", line);
@@ -2756,15 +2920,16 @@ static int cli_loadinfo(FILE *fs, struct cl_engine *engine, unsigned int options
 
     if (!(options & CL_DB_UNSIGNED) && !dsig) {
         cli_errmsg("cli_loadinfo: Digital signature not found\n");
-        return CL_EMALFDB;
+        ret = CL_EMALFDB;
     }
 
     if (ret) {
         cli_errmsg("cli_loadinfo: Problem parsing database at line %u\n", line);
-        return ret;
     }
 
-    return CL_SUCCESS;
+    if (ctx)
+        cl_hash_destroy(ctx);
+    return ret;
 }
 
 #define IGN_MAX_TOKENS 3
@@ -3786,6 +3951,8 @@ static int ytable_add_string(struct cli_ytable *ytable, const char *hexsig)
 {
     struct cli_ytable_entry *new;
     struct cli_ytable_entry **newtable;
+    size_t next_count;
+    size_t table_size;
     int ret;
 
     if (!ytable || !hexsig)
@@ -3804,16 +3971,25 @@ static int ytable_add_string(struct cli_ytable *ytable, const char *hexsig)
         return CL_EMEM;
     }
 
-    ytable->tbl_cnt++;
-    newtable = cli_safer_realloc(ytable->table, ytable->tbl_cnt * sizeof(struct cli_ytable_entry *));
+    if (ytable->tbl_cnt < 0 || ytable->tbl_cnt == INT32_MAX ||
+        cli_readdb_table_size((size_t)ytable->tbl_cnt + 1,
+                              sizeof(*newtable), &table_size) != CL_SUCCESS) {
+        cli_yaramsg("ytable_add_string: table count is saturated\n");
+        free(new->hexstr);
+        free(new);
+        return CL_EMEM;
+    }
+
+    next_count = (size_t)ytable->tbl_cnt + 1;
+    newtable   = cli_safer_realloc(ytable->table, table_size);
     if (!newtable) {
         cli_yaramsg("ytable_add_string: failed to reallocate new ytable table\n");
         free(new->hexstr);
         free(new);
-        ytable->tbl_cnt--;
         return CL_EMEM;
     }
 
+    ytable->tbl_cnt              = (int32_t)next_count;
     newtable[ytable->tbl_cnt - 1] = new;
     ytable->table                 = newtable;
 
@@ -3893,6 +4069,7 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
     struct cli_ac_lsig **newtable, *lsig, *tsig = NULL;
     char *logic = NULL, *target_str = NULL;
     char *newident = NULL;
+    size_t lsig_table_size;
     /* size_t lsize; */       // only used in commented out code
     /* char *exp_op = "|"; */ // only used in commented out code
 
@@ -4045,8 +4222,20 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
                     return CL_EMEM;
                 }
 
+                if (root->ac_lsigs == UINT32_MAX ||
+                    cli_readdb_table_size((size_t)root->ac_lsigs + 1,
+                                          sizeof(*newtable), &lsig_table_size) != CL_SUCCESS) {
+                    cli_errmsg("load_oneyara: test logical-signature table count is saturated\n");
+                    MPOOL_FREE(engine->mempool, tsig->virname);
+                    MPOOL_FREE(engine->mempool, tsig);
+                    free(substr);
+                    free(newident);
+                    return CL_EMEM;
+                }
+
                 root->ac_lsigs++;
-                newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool, root->ac_lsigtable, root->ac_lsigs * sizeof(struct cli_ac_lsig *));
+                newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool,
+                                                                 root->ac_lsigtable, lsig_table_size);
                 if (!newtable) {
                     root->ac_lsigs--;
                     cli_errmsg("load_oneyara: cannot allocate test root->ac_lsigtable\n");
@@ -4072,8 +4261,12 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
 
             cli_yaramsg("load_oneyara: hex string: [%.*s] => [%s]\n", string->length, string->string, substr);
 
-            ytable_add_string(&ytable, substr);
+            ret = ytable_add_string(&ytable, substr);
             free(substr);
+            if (ret != CL_SUCCESS) {
+                str_error++;
+                break;
+            }
         } else if (STRING_IS_REGEXP(string)) {
             /* TODO - rewrite to NOT use PCRE_BYPASS */
             size_t length = strlen(PCRE_BYPASS) + string->length + 3;
@@ -4090,8 +4283,12 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
 
             cli_yaramsg("load_oneyara: regex string: [%.*s] => [%s]\n", string->length, string->string, substr);
 
-            ytable_add_string(&ytable, substr);
+            ret = ytable_add_string(&ytable, substr);
             free(substr);
+            if (ret != CL_SUCCESS) {
+                str_error++;
+                break;
+            }
         } else {
             /* TODO - extract the string length to handle NULL hex-escaped characters
              * For now, we'll just use the strlen we get which crudely finds the length
@@ -4120,8 +4317,12 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
 
             cli_yaramsg("load_oneyara: generic string: [%.*s] => [%s]\n", string->length, string->string, substr);
 
-            ytable_add_string(&ytable, substr);
+            ret = ytable_add_string(&ytable, substr);
             free(substr);
+            if (ret != CL_SUCCESS) {
+                str_error++;
+                break;
+            }
         }
 
         /* modifier handler */
@@ -4310,6 +4511,7 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
         }
     } else {
         if (NULL != (lsig->u.code_start = rule->code_start)) {
+            lsig->code_size = rule->code_size;
             lsig->type = (rule->cl_flags & RULE_OFFSETS) ? CLI_YARA_OFFSET : CLI_YARA_NORMAL;
             if (RULE_IS_PRIVATE(rule))
                 lsig->flag |= CLI_LSIG_FLAG_PRIVATE;
@@ -4336,8 +4538,21 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
 
     lsigid[0] = lsig->id = root->ac_lsigs;
 
+    if (root->ac_lsigs == UINT32_MAX ||
+        cli_readdb_table_size((size_t)root->ac_lsigs + 1,
+                              sizeof(*newtable), &lsig_table_size) != CL_SUCCESS) {
+        cli_errmsg("load_oneyara: logical-signature table count is saturated\n");
+        FREE_TDB(tdb);
+        ytable_delete(&ytable);
+        MPOOL_FREE(engine->mempool, lsig->virname);
+        MPOOL_FREE(engine->mempool, lsig);
+        free(newident);
+        return CL_EMEM;
+    }
+
     root->ac_lsigs++;
-    newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool, root->ac_lsigtable, root->ac_lsigs * sizeof(struct cli_ac_lsig *));
+    newtable = (struct cli_ac_lsig **)MPOOL_REALLOC(engine->mempool,
+                                                    root->ac_lsigtable, lsig_table_size);
     if (!newtable) {
         root->ac_lsigs--;
         cli_errmsg("cli_loadldb: Can't realloc root->ac_lsigtable\n");
@@ -4764,7 +4979,9 @@ cl_error_t cli_load(const char *filename, struct cl_engine *engine, unsigned int
 
     if (dbio && dbio->chkonly) {
         while (cli_dbgets(buff, FILEBUFF, NULL, dbio)) continue;
-        return CL_SUCCESS;
+        if (dbio->hash_status != CL_SUCCESS)
+            return dbio->hash_status;
+        return dbio->size ? CL_EREAD : CL_SUCCESS;
     }
 
     if (!dbio && (fs = fopen(filename, "rb")) == NULL) {
@@ -4905,17 +5122,33 @@ cl_error_t cli_load(const char *filename, struct cl_engine *engine, unsigned int
         skipped = 1;
     }
 
-    if (ret) {
-        cli_errmsg("Can't load %s: %s\n", filename, cl_strerror(ret));
-    } else {
-        if (skipped)
-            cli_dbgmsg("%s skipped\n", filename);
-        else
-            cli_dbgmsg("%s loaded\n", filename);
+    if (!ret && skipped && dbio) {
+        unsigned int chkonly = dbio->chkonly;
+
+        /* Even a disabled database family must be consumed and hashed so
+         * the enclosing CVD can validate its .info member size and hash. */
+        dbio->chkonly = 1;
+        while (cli_dbgets(buff, FILEBUFF, NULL, dbio)) continue;
+        dbio->chkonly = chkonly;
+        if (dbio->size)
+            ret = CL_EREAD;
     }
 
-    if (fs)
-        fclose(fs);
+    if (!ret && dbio && dbio->hash_status != CL_SUCCESS)
+        ret = dbio->hash_status;
+
+    if (ret)
+        cli_errmsg("Can't load %s: %s\n", filename, cl_strerror(ret));
+    else if (skipped)
+        cli_dbgmsg("%s skipped\n", filename);
+    else
+        cli_dbgmsg("%s loaded\n", filename);
+
+    if (fs && fclose(fs) != 0) {
+        cli_errmsg("cli_load(): Failed to close file %s\n", filename);
+        if (ret == CL_SUCCESS)
+            ret = CL_EREAD;
+    }
 
     if (CL_SUCCESS == ret) {
         if (engine->cb_sigload_progress) {
@@ -4966,30 +5199,33 @@ cli_insertdbtoll(struct db_ll_entry **head, struct db_ll_entry *entry)
  * @param filepath
  * @return size_t
  */
-static size_t count_line_based_signatures(const char *filepath)
+static cl_error_t count_line_based_signatures(const char *filepath, size_t *sig_count)
 {
     FILE *fp              = NULL;
     int current_character = 0;
-    size_t sig_count      = 0;
+    size_t count           = 0;
     bool in_sig           = false;
+    cl_error_t status      = CL_SUCCESS;
+
+    if (filepath == NULL || sig_count == NULL)
+        return CL_ENULLARG;
+
+    *sig_count = 0;
 
     fp = fopen(filepath, "r");
     if (fp == NULL) {
-        return 0;
+        return CL_EOPEN;
     }
 
-    sig_count++;
-    while (0 == feof(fp)) {
-        /* Get the next character */
-        current_character = fgetc(fp);
-
+    count++;
+    while ((current_character = fgetc(fp)) != EOF) {
         if (!in_sig) {
             /* Not inside of a signature, yet */
             if (!isspace(current_character) && // Ignore newlines and other forms of white space before a signature
                 ('#' != current_character))    // Ignore lines that begin with a # comment character
             {
                 /* Found first character of a new signatures */
-                sig_count++;
+                count++;
                 in_sig = true;
             }
         } else {
@@ -5000,8 +5236,20 @@ static size_t count_line_based_signatures(const char *filepath)
         }
     }
 
-    fclose(fp);
-    return sig_count;
+    if (ferror(fp)) {
+        cli_errmsg("count_line_based_signatures: Can't read file %s\n", filepath);
+        status = CL_EREAD;
+    }
+    if (fclose(fp) != 0) {
+        cli_errmsg("count_line_based_signatures: Can't close file %s\n", filepath);
+        if (status == CL_SUCCESS)
+            status = CL_EREAD;
+    }
+    if (status != CL_SUCCESS)
+        return status;
+
+    *sig_count = count;
+    return CL_SUCCESS;
 }
 
 /**
@@ -5016,10 +5264,17 @@ static size_t count_line_based_signatures(const char *filepath)
  * @param filepath  Filepath of the database file to count.
  * @return size_t   The number of signatures.
  */
-static size_t count_signatures(const char *filepath, struct cl_engine *engine, unsigned int options)
+static cl_error_t count_signatures(const char *filepath, struct cl_engine *engine, unsigned int options,
+                                   size_t *num_signatures)
 {
-    size_t num_signatures            = 0;
+    cl_error_t status                = CL_SUCCESS;
+    size_t counted                   = 0;
     struct cl_cvd *db_archive_header = NULL;
+
+    if (filepath == NULL || engine == NULL || num_signatures == NULL)
+        return CL_ENULLARG;
+
+    *num_signatures = 0;
 
     if (cli_strbcasestr(filepath, ".cld") ||
         cli_strbcasestr(filepath, ".cvd") ||
@@ -5029,21 +5284,22 @@ static size_t count_signatures(const char *filepath, struct cl_engine *engine, u
             db_archive_header = cl_cvdhead(filepath);
             if (!db_archive_header) {
                 cli_errmsg("cli_loaddbdir: error parsing header of %s\n", filepath);
+                status = CL_ECVD;
                 goto done;
             }
 
-            num_signatures += db_archive_header->sigs;
+            counted += db_archive_header->sigs;
         }
 
     } else if ((CL_BYTECODE_TRUST_ALL == engine->bytecode_security) &&
                cli_strbcasestr(filepath, ".cbc")) {
         /* Counts as 1 signature if loading plain .cbc files. */
-        num_signatures += 1;
+        counted += 1;
 
     } else if ((options & CL_DB_YARA_ONLY) &&
                (cli_strbcasestr(filepath, ".yar") || cli_strbcasestr(filepath, ".yara"))) {
         /* Counts as 1 signature. */
-        num_signatures += 1;
+        counted += 1;
 
     } else if (cli_strbcasestr(filepath, ".db") ||
                cli_strbcasestr(filepath, ".crb") ||
@@ -5067,7 +5323,7 @@ static size_t count_signatures(const char *filepath, struct cl_engine *engine, u
                cli_strbcasestr(filepath, ".ioc") ||
                cli_strbcasestr(filepath, ".pwdb")) {
         /* Should be a line-based signaure file, count it the old fashioned way */
-        num_signatures += count_line_based_signatures(filepath);
+        status = count_line_based_signatures(filepath, &counted);
     }
 
 done:
@@ -5075,7 +5331,9 @@ done:
         cl_cvdfree(db_archive_header);
     }
 
-    return num_signatures;
+    if (status == CL_SUCCESS)
+        *num_signatures = counted;
+    return status;
 }
 
 static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, unsigned int *signo, unsigned int options, void *sign_verifier)
@@ -5092,6 +5350,8 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
     struct db_ll_entry *head = NULL;
     struct db_ll_entry *iter;
     struct db_ll_entry *next;
+    size_t counted;
+    cl_error_t count_status;
 
     cli_dbgmsg("Loading databases from %s\n", dirname);
 
@@ -5109,6 +5369,7 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
         }
     }
 
+    errno = 0;
     while ((dent = readdir(dd))) {
         struct db_ll_entry *entry;
         unsigned int load_priority;
@@ -5146,7 +5407,12 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
             /* load .ign and .ign2 files first */
             load_priority = DB_LOAD_PRIORITY_IGN;
 
-            engine->num_total_signatures += count_line_based_signatures(dbfile);
+            count_status = count_line_based_signatures(dbfile, &counted);
+            if (count_status != CL_SUCCESS) {
+                ret = count_status;
+                goto done;
+            }
+            engine->num_total_signatures += counted;
 
         } else if (!strcmp(dent->d_name, "daily.cld")) {
             /* The daily db must be loaded before main, this way, the
@@ -5191,12 +5457,22 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
         } else if (!strcmp(dent->d_name, "local.gdb")) {
             load_priority = DB_LOAD_PRIORITY_LOCAL_GDB;
 
-            engine->num_total_signatures += count_line_based_signatures(dbfile);
+            count_status = count_line_based_signatures(dbfile, &counted);
+            if (count_status != CL_SUCCESS) {
+                ret = count_status;
+                goto done;
+            }
+            engine->num_total_signatures += counted;
 
         } else if (!strcmp(dent->d_name, "daily.cfg")) {
             load_priority = DB_LOAD_PRIORITY_DAILY_CFG;
 
-            engine->num_total_signatures += count_line_based_signatures(dbfile);
+            count_status = count_line_based_signatures(dbfile, &counted);
+            if (count_status != CL_SUCCESS) {
+                ret = count_status;
+                goto done;
+            }
+            engine->num_total_signatures += counted;
 
         } else if ((options & CL_DB_OFFICIAL_ONLY) &&
                    !strstr(dirname, "clamav-") &&            // Official databases that are temp-files (in the process of updating).
@@ -5216,12 +5492,22 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
              * Therefore, we need to ensure the .crb rules are loaded prior */
             load_priority = DB_LOAD_PRIORITY_CRB;
 
-            engine->num_total_signatures += count_line_based_signatures(dbfile);
+            count_status = count_line_based_signatures(dbfile, &counted);
+            if (count_status != CL_SUCCESS) {
+                ret = count_status;
+                goto done;
+            }
+            engine->num_total_signatures += counted;
 
         } else {
             load_priority = DB_LOAD_PRIORITY_NORMAL;
 
-            engine->num_total_signatures += count_signatures(dbfile, engine, options);
+            count_status = count_signatures(dbfile, engine, options, &counted);
+            if (count_status != CL_SUCCESS) {
+                ret = count_status;
+                goto done;
+            }
+            engine->num_total_signatures += counted;
         }
 
         entry = malloc(sizeof(*entry));
@@ -5235,6 +5521,12 @@ static cl_error_t cli_loaddbdir(const char *dirname, struct cl_engine *engine, u
         dbfile               = NULL;
         entry->load_priority = load_priority;
         cli_insertdbtoll(&head, entry);
+    }
+
+    if (errno != 0) {
+        cli_errmsg("cli_loaddbdir: Directory enumeration failed for %s\n", dirname);
+        ret = CL_EREAD;
+        goto done;
     }
 
     /* The list entries are stored in priority order, so now just loop through
@@ -5280,7 +5572,10 @@ done:
     }
 
     if (NULL != dd) {
-        closedir(dd);
+        if (closedir(dd) != 0 && ret == CL_SUCCESS) {
+            cli_errmsg("cli_loaddbdir: Can't close directory %s\n", dirname);
+            ret = CL_EREAD;
+        }
     }
 
     if (NULL != daily_cld) {
@@ -5301,11 +5596,22 @@ cl_error_t cl_load(const char *path, struct cl_engine *engine, unsigned int *sig
 {
     STATBUF sb;
     cl_error_t ret;
+    size_t counted;
     void *sign_verifier          = NULL;
     FFIError *new_verifier_error = NULL;
 
+    if (!path) {
+        cli_errmsg("cl_load: path == NULL\n");
+        return CL_ENULLARG;
+    }
+
     if (!engine) {
         cli_errmsg("cl_load: engine == NULL\n");
+        return CL_ENULLARG;
+    }
+
+    if (!signo) {
+        cli_errmsg("cl_load: signo == NULL\n");
         return CL_ENULLARG;
     }
 
@@ -5381,8 +5687,11 @@ cl_error_t cl_load(const char *path, struct cl_engine *engine, unsigned int *sig
     switch (sb.st_mode & S_IFMT) {
         case S_IFREG:
             /* Count # of sigs in the database now */
-            engine->num_total_signatures += count_signatures(path, engine, dboptions);
-            ret = cli_load(path, engine, signo, dboptions, NULL, sign_verifier);
+            ret = count_signatures(path, engine, dboptions, &counted);
+            if (ret == CL_SUCCESS) {
+                engine->num_total_signatures += counted;
+                ret = cli_load(path, engine, signo, dboptions, NULL, sign_verifier);
+            }
             break;
 
         case S_IFDIR:
@@ -5456,15 +5765,20 @@ cl_error_t cl_statinidir(const char *dirname, struct cl_stat *dbstat)
     DIR *dd;
     struct dirent *dent;
     char *fname;
+    cl_error_t ret = CL_SUCCESS;
 
-    if (dbstat) {
-        dbstat->entries   = 0;
-        dbstat->stattab   = NULL;
-        dbstat->statdname = NULL;
-        dbstat->dir       = cli_safer_strdup(dirname);
-    } else {
+    if (dirname == NULL || dbstat == NULL) {
         cli_errmsg("cl_statdbdir(): Null argument passed.\n");
         return CL_ENULLARG;
+    }
+
+    dbstat->entries   = 0;
+    dbstat->stattab   = NULL;
+    dbstat->statdname = NULL;
+    dbstat->dir       = cli_safer_strdup(dirname);
+    if (dbstat->dir == NULL) {
+        cli_errmsg("cl_statinidir: Can't allocate memory for directory name\n");
+        return CL_EMEM;
     }
 
     if ((dd = opendir(dirname)) == NULL) {
@@ -5475,54 +5789,88 @@ cl_error_t cl_statinidir(const char *dirname, struct cl_stat *dbstat)
 
     cli_dbgmsg("Stat()ing files in %s\n", dirname);
 
-    while ((dent = readdir(dd))) {
+    for (;;) {
+        errno = 0;
+        dent  = readdir(dd);
+        if (dent == NULL) {
+            if (errno != 0) {
+                cli_errmsg("cl_statinidir: Directory enumeration failed for %s\n", dirname);
+                ret = CL_EREAD;
+            }
+            break;
+        }
+
         if (dent->d_ino) {
             if (strcmp(dent->d_name, ".") && strcmp(dent->d_name, "..") && CLI_DBEXT(dent->d_name)) {
+                size_t stat_table_size;
+
+                if (dbstat->entries == UINT_MAX ||
+                    cli_readdb_table_size((size_t)dbstat->entries + 1,
+                                          sizeof(*dbstat->stattab), &stat_table_size) != CL_SUCCESS) {
+                    ret = CL_EMEM;
+                    goto done;
+                }
+
                 dbstat->entries++;
-                dbstat->stattab = (STATBUF *)cli_safer_realloc_or_free(dbstat->stattab, dbstat->entries * sizeof(STATBUF));
+                dbstat->stattab = (STATBUF *)cli_safer_realloc_or_free(dbstat->stattab, stat_table_size);
                 if (!dbstat->stattab) {
-                    cl_statfree(dbstat);
-                    closedir(dd);
-                    return CL_EMEM;
+                    ret = CL_EMEM;
+                    goto done;
                 }
 
 #ifdef _WIN32
-                dbstat->statdname = (char **)cli_safer_realloc_or_free(dbstat->statdname, dbstat->entries * sizeof(char *));
+                if (cli_readdb_table_size((size_t)dbstat->entries,
+                                          sizeof(*dbstat->statdname), &stat_table_size) != CL_SUCCESS) {
+                    ret = CL_EMEM;
+                    goto done;
+                }
+
+                dbstat->statdname = (char **)cli_safer_realloc_or_free(dbstat->statdname, stat_table_size);
                 if (!dbstat->statdname) {
                     cli_errmsg("cl_statinidir: Can't allocate memory for dbstat->statdname\n");
-                    cl_statfree(dbstat);
-                    closedir(dd);
-                    return CL_EMEM;
+                    ret = CL_EMEM;
+                    goto done;
                 }
 #endif
 
                 fname = malloc(strlen(dirname) + strlen(dent->d_name) + 32);
                 if (!fname) {
                     cli_errmsg("cl_statinidir: Cant' allocate memory for fname\n");
-                    cl_statfree(dbstat);
-                    closedir(dd);
-                    return CL_EMEM;
+                    ret = CL_EMEM;
+                    goto done;
                 }
                 sprintf(fname, "%s" PATHSEP "%s", dirname, dent->d_name);
 #ifdef _WIN32
                 dbstat->statdname[dbstat->entries - 1] = (char *)malloc(strlen(dent->d_name) + 1);
                 if (!dbstat->statdname[dbstat->entries - 1]) {
                     cli_errmsg("cli_statinidir: Can't allocate memory for dbstat->statdname\n");
-                    cl_statfree(dbstat);
-                    closedir(dd);
-                    return CL_EMEM;
+                    free(fname);
+                    ret = CL_EMEM;
+                    goto done;
                 }
 
                 strcpy(dbstat->statdname[dbstat->entries - 1], dent->d_name);
 #endif
-                CLAMSTAT(fname, &dbstat->stattab[dbstat->entries - 1]);
+                if (CLAMSTAT(fname, &dbstat->stattab[dbstat->entries - 1]) == -1) {
+                    cli_errmsg("cl_statinidir: Can't stat database file %s\n", fname);
+                    free(fname);
+                    ret = CL_ESTAT;
+                    goto done;
+                }
                 free(fname);
             }
         }
     }
 
-    closedir(dd);
-    return CL_SUCCESS;
+done:
+    if (closedir(dd) != 0) {
+        cli_errmsg("cl_statinidir: Can't close directory %s\n", dirname);
+        if (ret == CL_SUCCESS)
+            ret = CL_EREAD;
+    }
+    if (ret != CL_SUCCESS)
+        cl_statfree(dbstat);
+    return ret;
 }
 
 int cl_statchkdir(const struct cl_stat *dbstat)
@@ -5532,6 +5880,7 @@ int cl_statchkdir(const struct cl_stat *dbstat)
     STATBUF sb;
     unsigned int i, found;
     char *fname;
+    int ret = CL_SUCCESS;
 
     if (!dbstat || !dbstat->dir) {
         cli_errmsg("cl_statdbdir(): Null argument passed.\n");
@@ -5545,18 +5894,33 @@ int cl_statchkdir(const struct cl_stat *dbstat)
 
     cli_dbgmsg("Stat()ing files in %s\n", dbstat->dir);
 
-    while ((dent = readdir(dd))) {
+    for (;;) {
+        errno = 0;
+        dent  = readdir(dd);
+        if (dent == NULL) {
+            if (errno != 0) {
+                cli_errmsg("cl_statchkdir: Directory enumeration failed for %s\n", dbstat->dir);
+                ret = CL_EREAD;
+            }
+            break;
+        }
+
         if (dent->d_ino) {
             if (strcmp(dent->d_name, ".") && strcmp(dent->d_name, "..") && CLI_DBEXT(dent->d_name)) {
                 fname = malloc(strlen(dbstat->dir) + strlen(dent->d_name) + 32);
                 if (!fname) {
                     cli_errmsg("cl_statchkdir: can't allocate memory for fname\n");
-                    closedir(dd);
-                    return CL_EMEM;
+                    ret = CL_EMEM;
+                    goto done;
                 }
 
                 sprintf(fname, "%s" PATHSEP "%s", dbstat->dir, dent->d_name);
-                CLAMSTAT(fname, &sb);
+                if (CLAMSTAT(fname, &sb) == -1) {
+                    cli_errmsg("cl_statchkdir: Can't stat database file %s\n", fname);
+                    free(fname);
+                    ret = CL_ESTAT;
+                    goto done;
+                }
                 free(fname);
 
                 found = 0;
@@ -5568,21 +5932,26 @@ int cl_statchkdir(const struct cl_stat *dbstat)
 #endif
                         found = 1;
                         if (dbstat->stattab[i].st_mtime != sb.st_mtime) {
-                            closedir(dd);
-                            return 1;
+                            ret = 1;
+                            goto done;
                         }
                     }
 
                 if (!found) {
-                    closedir(dd);
-                    return 1;
+                    ret = 1;
+                    goto done;
                 }
             }
         }
     }
 
-    closedir(dd);
-    return CL_SUCCESS;
+done:
+    if (closedir(dd) != 0) {
+        cli_errmsg("cl_statchkdir: Can't close directory %s\n", dbstat->dir);
+        if (ret == CL_SUCCESS || ret == 1)
+            ret = CL_EREAD;
+    }
+    return ret;
 }
 
 void cli_pwdb_list_free(struct cl_engine *engine, struct cli_pwdb *pwdb)
@@ -5845,7 +6214,7 @@ cl_error_t cl_engine_free(struct cl_engine *engine)
         MPOOL_FREE(engine->mempool, pt->name);
         MPOOL_FREE(engine->mempool, pt->hash);
         if (pt->cvd)
-            cvd_free(pt->cvd);
+            cl_cvdfree(pt->cvd);
         MPOOL_FREE(engine->mempool, pt);
     }
     TASK_COMPLETE();
@@ -6175,6 +6544,7 @@ static int countentries(const char *dbname, unsigned int *sigs)
     char buffer[CLI_DEFAULT_LSIG_BUFSIZE + 1];
     FILE *fs;
     unsigned int entry = 0;
+    int status = CL_SUCCESS;
 
     fs = fopen(dbname, "r");
     if (!fs) {
@@ -6184,10 +6554,42 @@ static int countentries(const char *dbname, unsigned int *sigs)
     while (fgets(buffer, sizeof(buffer), fs)) {
         if (buffer[0] == '#')
             continue;
+        if (entry == UINT_MAX) {
+            cli_errmsg("countentries: Signature count exceeds the public counter range for %s\n", dbname);
+            status = CL_ERESOURCE;
+            break;
+        }
         entry++;
     }
-    fclose(fs);
+    if (ferror(fs)) {
+        cli_errmsg("countentries: Can't read file %s\n", dbname);
+        if (status == CL_SUCCESS)
+            status = CL_EREAD;
+    }
+    if (fclose(fs) != 0) {
+        cli_errmsg("countentries: Can't close file %s\n", dbname);
+        if (status == CL_SUCCESS)
+            status = CL_EREAD;
+    }
+    if (status != CL_SUCCESS)
+        return status;
+
+    if (entry > UINT_MAX - *sigs) {
+        cli_errmsg("countentries: Signature count exceeds the public counter range for %s\n", dbname);
+        return CL_ERESOURCE;
+    }
     *sigs += entry;
+    return CL_SUCCESS;
+}
+
+static cl_error_t count_add_sigs(unsigned int *sigs, unsigned int count, const char *dbname)
+{
+    if (count > UINT_MAX - *sigs) {
+        cli_errmsg("countsigs: Signature count exceeds the public counter range for %s\n", dbname);
+        return CL_ERESOURCE;
+    }
+
+    *sigs += count;
     return CL_SUCCESS;
 }
 
@@ -6200,7 +6602,10 @@ static int countsigs(const char *dbname, unsigned int options, unsigned int *sig
                 cli_errmsg("countsigs: Can't parse %s\n", dbname);
                 return CL_ECVD;
             }
-            *sigs += cvd->sigs;
+            if (count_add_sigs(sigs, cvd->sigs, dbname) != CL_SUCCESS) {
+                cl_cvdfree(cvd);
+                return CL_ERESOURCE;
+            }
             cl_cvdfree(cvd);
         }
     } else if ((cli_strbcasestr(dbname, ".cud"))) {
@@ -6210,12 +6615,15 @@ static int countsigs(const char *dbname, unsigned int options, unsigned int *sig
                 cli_errmsg("countsigs: Can't parse %s\n", dbname);
                 return CL_ECVD;
             }
-            *sigs += cvd->sigs;
+            if (count_add_sigs(sigs, cvd->sigs, dbname) != CL_SUCCESS) {
+                cl_cvdfree(cvd);
+                return CL_ERESOURCE;
+            }
             cl_cvdfree(cvd);
         }
     } else if (cli_strbcasestr(dbname, ".cbc")) {
         if (options & CL_COUNTSIGS_UNOFFICIAL)
-            (*sigs)++;
+            return count_add_sigs(sigs, 1, dbname);
 
     } else if (cli_strbcasestr(dbname, ".wdb") || cli_strbcasestr(dbname, ".fp") || cli_strbcasestr(dbname, ".sfp") || cli_strbcasestr(dbname, ".ign") || cli_strbcasestr(dbname, ".ign2") || cli_strbcasestr(dbname, ".ftm") || cli_strbcasestr(dbname, ".cfg") || cli_strbcasestr(dbname, ".cat")) {
         /* ignore allow list/FP signatures and metadata files */
@@ -6241,8 +6649,9 @@ cl_error_t cl_countsigs(const char *path, unsigned int countoptions, unsigned in
     struct dirent *dent;
     DIR *dd;
     cl_error_t ret;
+    unsigned int original_sigs;
 
-    if (!sigs)
+    if (path == NULL || !sigs)
         return CL_ENULLARG;
 
     if (CLAMSTAT(path, &sb) == -1) {
@@ -6254,10 +6663,12 @@ cl_error_t cl_countsigs(const char *path, unsigned int countoptions, unsigned in
         return countsigs(path, countoptions, sigs);
 
     } else if ((sb.st_mode & S_IFMT) == S_IFDIR) {
+        original_sigs = *sigs;
         if ((dd = opendir(path)) == NULL) {
             cli_errmsg("cl_countsigs: Can't open directory %s\n", path);
             return CL_EOPEN;
         }
+        errno = 0;
         while ((dent = readdir(dd))) {
             if (dent->d_ino) {
                 if (strcmp(dent->d_name, ".") && strcmp(dent->d_name, "..") && CLI_DBEXT(dent->d_name)) {
@@ -6265,13 +6676,29 @@ cl_error_t cl_countsigs(const char *path, unsigned int countoptions, unsigned in
                     fname[sizeof(fname) - 1] = 0;
                     ret                      = countsigs(fname, countoptions, sigs);
                     if (ret != CL_SUCCESS) {
-                        closedir(dd);
+                        if (closedir(dd) != 0)
+                            cli_errmsg("cl_countsigs: Can't close directory %s after an error\n", path);
+                        *sigs = original_sigs;
                         return ret;
                     }
                 }
             }
         }
-        closedir(dd);
+        if (errno != 0) {
+            cli_errmsg("cl_countsigs: Can't read directory %s\n", path);
+            ret = CL_EREAD;
+        } else {
+            ret = CL_SUCCESS;
+        }
+        if (closedir(dd) != 0) {
+            cli_errmsg("cl_countsigs: Can't close directory %s\n", path);
+            if (ret == CL_SUCCESS)
+                ret = CL_EREAD;
+        }
+        if (ret != CL_SUCCESS) {
+            *sigs = original_sigs;
+            return ret;
+        }
     } else {
         cli_errmsg("cl_countsigs: Unsupported file type\n");
         return CL_EARG;

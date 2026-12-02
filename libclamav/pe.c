@@ -92,6 +92,8 @@
 
 #define DCONF ctx->dconf->pe
 
+static void pe_mark_scan_incomplete_specific(cli_ctx *ctx, const char *reason);
+
 #define PE_IMAGE_DOS_SIGNATURE 0x5a4d     /* MZ */
 #define PE_IMAGE_DOS_SIGNATURE_OLD 0x4d5a /* ZM */
 #define PE_IMAGE_NT_SIGNATURE 0x00004550
@@ -118,6 +120,52 @@
 #define PEALIGN(o, a) (((a)) ? (((o) / (a)) * (a)) : (o))
 #define PESALIGN(o, a) (((a)) ? (((o) / (a) + ((o) % (a) != 0)) * (a)) : (o))
 
+static uint64_t cli_pe_align_down_u64(uint64_t value, uint32_t alignment)
+{
+    return alignment ? (value / alignment) * alignment : value;
+}
+
+static uint64_t cli_pe_align_up_u64(uint64_t value, uint32_t alignment)
+{
+    uint64_t remainder;
+
+    if (!alignment)
+        return value;
+
+    remainder = value % alignment;
+    return remainder ? value + alignment - remainder : value;
+}
+
+static int cli_pe_add_u64_to_size(uint64_t left, uint64_t right, size_t *result)
+{
+    if (result == NULL || left > SIZE_MAX || right > SIZE_MAX - left)
+        return -1;
+
+    *result = (size_t)(left + right);
+    return 0;
+}
+
+static cl_error_t cli_pe_cleanup_temp(cli_ctx *ctx, int *fd, char **tempfile,
+                                      cl_error_t status)
+{
+    if (fd != NULL && *fd >= 0) {
+        if (close(*fd) != 0) {
+            cli_mark_scan_incomplete(ctx, "PE unpacked output temporary file could not be closed");
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
+        }
+        *fd = -1;
+    }
+
+    if (tempfile != NULL && *tempfile != NULL && !ctx->engine->keeptmp) {
+        if (cli_unlink(*tempfile) != 0) {
+            cli_mark_scan_incomplete(ctx, "PE unpacked output temporary file could not be removed");
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
+        }
+    }
+
+    return status;
+}
+
 // TODO Replace all of these with static inline functions
 #define CLI_UNPSIZELIMITS(NAME, CHK)                                                             \
     do {                                                                                         \
@@ -139,18 +187,19 @@
         }                                         \
     } while (0)
 
-#define CLI_UNPTEMP(NAME, FREEME)                                                                     \
+#define CLI_UNPTEMP_SIZE(NAME, SIZE, FREEME)                                                          \
     do {                                                                                                \
         cl_error_t temp_status = CL_SUCCESS;                                                          \
-        if (dsize != 0) {                                                                              \
-            temp_status = cli_scan_reserve_temporary(ctx, (uint64_t)dsize);                            \
+        uint64_t temp_size = (uint64_t)(SIZE);                                                         \
+        if (temp_size != 0) {                                                                          \
+            temp_status = cli_scan_reserve_temporary(ctx, temp_size);                                   \
             if (temp_status != CL_SUCCESS) {                                                          \
                 cli_mark_scan_incomplete(ctx, NAME ": unpacked output exceeds temporary storage limits"); \
                 cli_exe_info_destroy(peinfo);                                                         \
                 cli_multifree FREEME;                                                                 \
                 return temp_status;                                                                   \
             }                                                                                         \
-            temporary_reserved = (uint64_t)dsize;                                                     \
+            temporary_reserved = temp_size;                                                            \
         }                                                                                              \
         if (!(tempfile = cli_gentemp(ctx->this_layer_tmpdir))) {                                      \
             cli_mark_scan_incomplete(ctx, NAME ": unpacked output temporary file could not be created"); \
@@ -170,28 +219,22 @@
         }                                                                                              \
     } while (0)
 
-#define CLI_TMPUNLK()               \
-    if (!ctx->engine->keeptmp) {    \
-        if (cli_unlink(tempfile)) { \
-            cli_mark_scan_incomplete(ctx, "PE unpacked output temporary file could not be removed"); \
-            CLI_UNP_RELEASE();       \
-            free(tempfile);         \
-            return CL_EUNLINK;      \
-        }                           \
-    }
+#define CLI_UNPTEMP(NAME, FREEME) CLI_UNPTEMP_SIZE(NAME, dsize, FREEME)
 
 #define FSGCASE(NAME, FREESEC)                            \
     case 0: /* Unpacked and NOT rebuilt */                \
         cli_dbgmsg(NAME ": Successfully decompressed\n"); \
         CLI_UNP_RELEASE();                                  \
-        close(ndesc);                                     \
-        if (cli_unlink(tempfile)) {                       \
-            cli_exe_info_destroy(peinfo);                 \
+        ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret); \
+        if (tempfile != NULL) {                           \
             free(tempfile);                               \
-            FREESEC;                                      \
-            return CL_EUNLINK;                            \
+            tempfile = NULL;                              \
         }                                                 \
-        free(tempfile);                                   \
+        if (ret != CL_SUCCESS) {                          \
+            cli_exe_info_destroy(peinfo);                 \
+            FREESEC;                                      \
+            return cli_merge_scan_status(ret, metadata_status); \
+        }                                                 \
         FREESEC;                                          \
         found       = 0;                                  \
         upx_success = 1;                                  \
@@ -201,16 +244,14 @@
     case 2:                                                \
         CLI_UNP_RELEASE();                                 \
         free(spinned);                                     \
-        close(ndesc);                                      \
-        if (cli_unlink(tempfile)) {                        \
-            cli_exe_info_destroy(peinfo);                  \
+        ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, CL_EMAXSIZE); \
+        if (tempfile != NULL) {                            \
             free(tempfile);                                \
-            return CL_EUNLINK;                             \
+            tempfile = NULL;                               \
         }                                                  \
         cli_dbgmsg("cli_scanpe: PESpin: Size exceeded\n"); \
-        free(tempfile);                                    \
         cli_exe_info_destroy(peinfo);                      \
-        return CL_EMAXSIZE;
+        return cli_merge_scan_status(ret, metadata_status);
 
 #define CLI_UNPRESULTS_(NAME, FSGSTUFF, EXPR, GOOD, FREEME)                                                     \
     switch (EXPR) {                                                                                             \
@@ -221,27 +262,36 @@
             if (lseek(ndesc, 0, SEEK_SET) == (off_t)-1) {                                                       \
                 cli_mark_scan_incomplete(ctx, NAME ": unpacked output temporary file could not be rewound");   \
                 CLI_UNP_RELEASE();                                                                              \
-                close(ndesc);                                                                                   \
-                CLI_TMPUNLK();                                                                                  \
+                ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, CL_ESEEK);                                    \
                 free(tempfile);                                                                                 \
-                return CL_ESEEK;                                                                                \
+                tempfile = NULL;                                                                                \
+                return cli_merge_scan_status(ret, metadata_status);                                             \
             }                                                                                                   \
             cli_dbgmsg("***** Scanning rebuilt PE file *****\n");                                               \
+            ret = cli_checktimelimit(ctx);                                                                        \
+            if (ret != CL_SUCCESS) {                                                                              \
+                cli_mark_scan_incomplete(ctx, NAME ": unpacked output nested-scan handoff reached the configured time limit"); \
+                CLI_UNP_RELEASE();                                                                                \
+                ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);                                            \
+                free(tempfile);                                                                                   \
+                tempfile = NULL;                                                                                  \
+                return cli_merge_scan_status(ret, metadata_status);                                              \
+            }                                                                                                     \
             if (temporary_reserved) \
                 ret = cli_magic_scan_desc_type_reserved(ndesc, tempfile, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE); \
             else \
                 ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE); \
             CLI_UNP_RELEASE();                                                                                     \
             if (CL_SUCCESS != ret) { \
-                close(ndesc);                                                                                   \
-                CLI_TMPUNLK();                                                                                  \
+                ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);                                          \
                 free(tempfile);                                                                                 \
-                return ret;                                                                                     \
+                tempfile = NULL;                                                                                \
+                return cli_merge_scan_status(ret, metadata_status);                                               \
             }                                                                                                   \
-            close(ndesc);                                                                                       \
-            CLI_TMPUNLK();                                                                                      \
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);                                              \
             free(tempfile);                                                                                     \
-            return CL_CLEAN;                                                                                    \
+            tempfile = NULL;                                                                                    \
+            return cli_merge_scan_status(ret, metadata_status);                                                   \
                                                                                                                 \
             FSGSTUFF;                                                                                           \
                                                                                                                 \
@@ -249,15 +299,17 @@
             cli_dbgmsg(NAME ": Unpacking failed\n");                                                            \
             cli_mark_scan_incomplete(ctx, NAME ": recognized unpacker did not complete");                       \
             CLI_UNP_RELEASE(); \
-            close(ndesc);                                                                                       \
-            if (cli_unlink(tempfile)) {                                                                         \
-                cli_exe_info_destroy(peinfo);                                                                   \
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);                                             \
+            if (tempfile != NULL) {                                                                             \
                 free(tempfile);                                                                                 \
+                tempfile = NULL;                                                                                \
+            }                                                                                                   \
+            if (ret != CL_SUCCESS) {                                                                             \
+                cli_exe_info_destroy(peinfo);                                                                   \
                 cli_multifree FREEME;                                                                           \
-                return CL_EUNLINK;                                                                              \
+                return cli_merge_scan_status(ret, metadata_status);                                               \
             }                                                                                                   \
             cli_multifree FREEME;                                                                               \
-            free(tempfile);                                                                                     \
     }
 
 // The GOOD parameter indicates what a successful unpacking should return.
@@ -283,6 +335,46 @@ cl_error_t cli_pe_unpack_size_check(cli_ctx *ctx, const char *who, uint64_t size
     }
 
     return cli_checklimits(who, ctx, size, 0, 0);
+}
+
+cl_error_t cli_pe_fsg_section_table_size(size_t section_count, size_t *bytes)
+{
+    if (bytes == NULL || section_count == 0)
+        return CL_EARG;
+
+    if (section_count > SIZE_MAX / sizeof(struct cli_exe_section) ||
+        section_count > CLI_MAX_ALLOCATION / sizeof(struct cli_exe_section))
+        return CL_ERESOURCE;
+
+    *bytes = section_count * sizeof(struct cli_exe_section);
+    return CL_SUCCESS;
+}
+
+int cli_pe_relative_window_offset(uint32_t section_rva, uint32_t target_rva,
+                                  size_t available, size_t needed, size_t *offset)
+{
+    uint64_t relative;
+
+    if (offset == NULL || target_rva < section_rva)
+        return -1;
+
+    relative = (uint64_t)target_rva - (uint64_t)section_rva;
+    if (relative > (uint64_t)available)
+        return -1;
+
+    if (needed > available - (size_t)relative)
+        return -1;
+
+    *offset = (size_t)relative;
+    return 0;
+}
+
+static int cli_pe_add_u32(uint32_t left, uint32_t right, uint32_t *result)
+{
+    if (result == NULL || UINT32_MAX - left < right)
+        return -1;
+    *result = left + right;
+    return 0;
 }
 
 struct offset_list {
@@ -353,15 +445,17 @@ static int versioninfo_cb(void *opaque, uint32_t type, uint32_t name, uint32_t l
     return 0;
 }
 
-/* Given an RVA (relative to the ImageBase), return the file offset of the
- * corresponding data */
-uint32_t cli_rawaddr(uint32_t rva, const struct cli_exe_section *shp, uint16_t nos, unsigned int *err, size_t fsize, uint32_t hdr_size)
+/* Given an RVA (relative to the ImageBase), return the native-width file
+ * offset of the corresponding data. The RVA and section fields remain
+ * format-defined 32-bit values, but their containing-file coordinate can be
+ * larger than UINT32_MAX. */
+uint64_t cli_rawaddr64(uint32_t rva, const struct cli_exe_section *shp, uint16_t nos, unsigned int *err, size_t fsize, uint32_t hdr_size)
 {
     int i, found = 0;
-    uint32_t ret;
+    uint64_t ret;
 
     if (rva < hdr_size) { /* Out of section EP - mapped to imagebase+rva */
-        if (rva >= fsize) {
+        if ((uint64_t)rva >= fsize) {
             *err = 1;
             return 0;
         }
@@ -382,9 +476,23 @@ uint32_t cli_rawaddr(uint32_t rva, const struct cli_exe_section *shp, uint16_t n
         return 0;
     }
 
-    ret  = (rva - shp[i].rva) + shp[i].raw;
+    ret  = (uint64_t)(rva - shp[i].rva) + (uint64_t)shp[i].raw;
     *err = 0;
     return ret;
+}
+
+/* Legacy callers and bytecode still receive a 32-bit file coordinate. Never
+ * let a native coordinate above that ABI width wrap into an earlier offset. */
+uint32_t cli_rawaddr(uint32_t rva, const struct cli_exe_section *shp, uint16_t nos, unsigned int *err, size_t fsize, uint32_t hdr_size)
+{
+    uint64_t ret = cli_rawaddr64(rva, shp, nos, err, fsize, hdr_size);
+
+    if (*err || ret > UINT32_MAX) {
+        *err = 1;
+        return 0;
+    }
+
+    return (uint32_t)ret;
 }
 
 static cl_error_t findres_map_window(fmap_t *map, size_t offset, size_t length, const uint8_t **window)
@@ -411,11 +519,15 @@ static cl_error_t findres_rva_to_raw(uint32_t base_rva, uint32_t delta, fmap_t *
 
 static cl_error_t findres_advance(size_t base, uint32_t count, size_t *result)
 {
+    uint64_t wide_bytes;
     size_t bytes;
 
-    if (NULL == result || (size_t)count > SIZE_MAX / 8)
+    if (NULL == result)
         return CL_EFORMAT;
-    bytes = (size_t)count * 8;
+    wide_bytes = (uint64_t)count * 8;
+    if (wide_bytes > SIZE_MAX)
+        return CL_EFORMAT;
+    bytes = (size_t)wide_bytes;
     if (base > SIZE_MAX - bytes)
         return CL_EFORMAT;
 
@@ -424,15 +536,16 @@ static cl_error_t findres_advance(size_t base, uint32_t count, size_t *result)
 }
 
 /*
-   cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map,
-   struct cli_exe_info *peinfo, int (*cb)(void *, uint32_t, uint32_t,
-   uint32_t, uint32_t), void *opaque)
+   cl_error_t findres_ex_ctx(uint32_t by_type, uint32_t by_name, fmap_t *map,
+   struct cli_exe_info *peinfo, cli_ctx *ctx, int (*cb)(void *, uint32_t,
+   uint32_t, uint32_t, uint32_t), void *opaque)
    callback based res lookup with explicit structural and fmap errors
 
    by_type: lookup type
    by_name: lookup name or (unsigned)-1 to look for any name
    res_rva: base resource rva (i.e. dirs[2].VirtualAddress)
    map, peinfo: same as in scanpe
+   ctx: optional scan context used for deadline checkpoints
    cb: the callback function executed on each successful match
    opaque: an opaque pointer passed to the callback
 
@@ -440,8 +553,8 @@ static cl_error_t findres_advance(size_t base, uint32_t count, size_t *result)
    int pe_res_cballback (void *opaque, uint32_t type, uint32_t name, uint32_t lang, uint32_t rva);
    the callback shall return 0 to continue the lookup or 1 to abort
 */
-cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cli_exe_info *peinfo,
-                      int (*cb)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *opaque)
+cl_error_t findres_ex_ctx(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cli_exe_info *peinfo,
+                          cli_ctx *ctx, int (*cb)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *opaque)
 {
     uint32_t type, type_offs, name, name_offs, lang, lang_offs;
     uint32_t type_cnt, name_cnt, lang_cnt;
@@ -452,6 +565,11 @@ cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cl
 
     if (NULL == map || NULL == peinfo || NULL == cb)
         return CL_EARG;
+    if (ctx != NULL) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            return status;
+    }
     if (peinfo->ndatadirs < 3)
         return CL_SUCCESS;
 
@@ -479,6 +597,11 @@ cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cl
     }
 
     while (type_cnt--) {
+        if (ctx != NULL) {
+            status = cli_checktimelimit(ctx);
+            if (status != CL_SUCCESS)
+                return status;
+        }
         status = findres_map_window(map, type_entry_offset, 8, &entry);
         if (status != CL_SUCCESS)
             return status;
@@ -506,6 +629,11 @@ cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cl
                 name_cnt = cli_readint16(resdir + 14);
             }
             while (name_cnt--) {
+                if (ctx != NULL) {
+                    status = cli_checktimelimit(ctx);
+                    if (status != CL_SUCCESS)
+                        return status;
+                }
                 status = findres_map_window(map, name_entry_offset, 8, &entry);
                 if (status != CL_SUCCESS)
                     return status;
@@ -525,6 +653,11 @@ cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cl
                     if (status != CL_SUCCESS)
                         return status;
                     while (lang_cnt--) {
+                        if (ctx != NULL) {
+                            status = cli_checktimelimit(ctx);
+                            if (status != CL_SUCCESS)
+                                return status;
+                        }
                         status = findres_map_window(map, lang_entry_offset, 8, &entry);
                         if (status != CL_SUCCESS)
                             return status;
@@ -555,38 +688,65 @@ cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cl
     return CL_SUCCESS;
 }
 
+cl_error_t findres_ex(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cli_exe_info *peinfo,
+                      int (*cb)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *opaque)
+{
+    return findres_ex_ctx(by_type, by_name, map, peinfo, NULL, cb, opaque);
+}
+
 void findres(uint32_t by_type, uint32_t by_name, fmap_t *map, struct cli_exe_info *peinfo,
              int (*cb)(void *, uint32_t, uint32_t, uint32_t, uint32_t), void *opaque)
 {
     (void)findres_ex(by_type, by_name, map, peinfo, cb, opaque);
 }
 
-static void cli_parseres_special(uint32_t base, uint32_t rva, fmap_t *map, struct cli_exe_info *peinfo, size_t fsize, unsigned int level, uint32_t type, unsigned int *maxres, struct swizz_stats *stats)
+static cl_error_t cli_parseres_special(uint32_t base, uint32_t rva, fmap_t *map, struct cli_exe_info *peinfo, size_t fsize, unsigned int level, uint32_t type, unsigned int *maxres, struct swizz_stats *stats)
 {
     unsigned int err = 0, i;
     const uint8_t *resdir;
-    const uint8_t *entry, *oentry;
+    const uint8_t *entry;
     uint16_t named, unnamed;
     uint32_t rawaddr = cli_rawaddr(rva, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
     uint32_t entries;
+    size_t entry_base;
+    size_t entry_bytes;
 
-    if (level > 2 || !*maxres) return;
+    if (level > 2 || !*maxres)
+        return CL_SUCCESS;
     *maxres -= 1;
-    if (err || !(resdir = fmap_need_off_once(map, rawaddr, 16)))
-        return;
+    if (err)
+        return CL_EFORMAT;
+    if ((size_t)rawaddr > fsize || fsize - (size_t)rawaddr < 16)
+        return CL_EFORMAT;
+    if (!(resdir = fmap_need_off_once(map, rawaddr, 16)))
+        return CL_EREAD;
     named   = (uint16_t)cli_readint16(resdir + 12);
     unnamed = (uint16_t)cli_readint16(resdir + 14);
 
     entries = /*named+*/ unnamed;
     if (!entries)
-        return;
-    rawaddr += named * 8; /* skip named */
-    /* this is just used in a heuristic detection, so don't give error on failure */
-    if (!(entry = fmap_need_off(map, rawaddr + 16, entries * 8))) {
-        cli_dbgmsg("cli_parseres_special: failed to read resource directory at:%lu\n", (unsigned long)rawaddr + 16);
-        return;
+        return CL_SUCCESS;
+
+    /* The resource directory header is 16 bytes, followed by named and
+     * unnamed 8-byte entries. Read each unnamed entry independently so a
+     * recursive resource walk never retains a whole attacker-declared entry
+     * window across nested fmap operations. */
+    if ((size_t)rawaddr > fsize || fsize - (size_t)rawaddr < 16) {
+        cli_dbgmsg("cli_parseres_special: resource directory header coordinate is out of range\n");
+        return CL_EFORMAT;
     }
-    oentry = entry;
+    entry_base = (size_t)rawaddr + 16;
+    if ((size_t)named > (fsize - entry_base) / sizeof(uint32_t) / 2) {
+        cli_dbgmsg("cli_parseres_special: named resource entries exceed the containing map\n");
+        return CL_EFORMAT;
+    }
+    entry_base += (size_t)named * sizeof(uint32_t) * 2;
+    entry_bytes = (size_t)entries * sizeof(uint32_t) * 2;
+    if (entry_bytes > fsize - entry_base) {
+        cli_dbgmsg("cli_parseres_special: unnamed resource entries exceed the containing map\n");
+        return CL_EFORMAT;
+    }
+
     /*for (i=0; i<named; i++) {
         uint32_t id, offs;
         id = cli_readint32(entry);
@@ -595,11 +755,19 @@ static void cli_parseres_special(uint32_t base, uint32_t rva, fmap_t *map, struc
             cli_parseres( base, base + (offs&0x7fffffff), srcfd, peinfo, fsize, level+1, type, maxres, stats);
         entry+=8;
     }*/
-    for (i = 0; i < unnamed; i++, entry += 8) {
+    for (i = 0; i < unnamed; i++) {
         uint32_t id, offs;
+        size_t entry_offset = entry_base + (size_t)i * sizeof(uint32_t) * 2;
+
         if (stats->errors >= SWIZZ_MAXERRORS) {
             cli_dbgmsg("cli_parseres_special: resources broken, ignoring\n");
-            return;
+            break;
+        }
+
+        entry = fmap_need_off_once(map, entry_offset, sizeof(uint32_t) * 2);
+        if (!entry) {
+            cli_dbgmsg("cli_parseres_special: resource entry could not be read at:%zu\n", entry_offset);
+            return CL_EREAD;
         }
         id = cli_readint32(entry) & 0x7fffffff;
         if (level == 0) {
@@ -627,33 +795,55 @@ static void cli_parseres_special(uint32_t base, uint32_t rva, fmap_t *map, struc
             continue;
         }
         offs = cli_readint32(entry + 4);
-        if (offs >> 31)
-            cli_parseres_special(base, base + (offs & 0x7fffffff), map, peinfo, fsize, level + 1, type, maxres, stats);
-        else {
-            offs    = cli_readint32(entry + 4);
+        if (offs >> 31) {
+            uint32_t child_rva = offs & 0x7fffffff;
+
+            if (base > UINT32_MAX - child_rva) {
+                cli_dbgmsg("cli_parseres_special: child resource RVA overflowed\n");
+                return CL_EFORMAT;
+            }
+            {
+                cl_error_t status = cli_parseres_special(base, base + child_rva, map, peinfo, fsize, level + 1, type, maxres, stats);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+        } else {
+            if (base > UINT32_MAX - offs) {
+                cli_dbgmsg("cli_parseres_special: resource RVA overflowed\n");
+                return CL_EFORMAT;
+            }
             rawaddr = cli_rawaddr(base + offs, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
-            if (!err && (resdir = fmap_need_off_once(map, rawaddr, 16))) {
+            if (err)
+                return CL_EFORMAT;
+            if ((size_t)rawaddr > fsize || fsize - (size_t)rawaddr < 16)
+                return CL_EFORMAT;
+            if (!(resdir = fmap_need_off_once(map, rawaddr, 16)))
+                return CL_EREAD;
+
+            {
                 uint32_t isz = cli_readint32(resdir + 4);
                 const uint8_t *str;
-            rawaddr = cli_rawaddr(cli_readint32(resdir), peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
-            if (err || !isz || (size_t)rawaddr > fsize || (size_t)isz > fsize - (size_t)rawaddr) {
-                cli_dbgmsg("cli_parseres_special: invalid resource table entry: %lu + %lu\n",
-                           (unsigned long)rawaddr,
-                           (unsigned long)isz);
-                    stats->errors++;
-                    continue;
+
+                rawaddr = cli_rawaddr(cli_readint32(resdir), peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
+                if (err || !isz || (size_t)rawaddr > fsize || (size_t)isz > fsize - (size_t)rawaddr) {
+                    cli_dbgmsg("cli_parseres_special: invalid resource table entry: %lu + %lu\n",
+                               (unsigned long)rawaddr,
+                               (unsigned long)isz);
+                    return CL_EFORMAT;
                 }
                 if ((id & 0xff) != 0x09) /* english res only */
                     continue;
                 {
                     uint32_t inspect_size = (uint32_t)MIN((size_t)isz, (size_t)PE_SWIZZ_MAX_READ);
-                    if ((str = fmap_need_off_once(map, rawaddr, inspect_size)))
-                        cli_detect_swizz_str(str, inspect_size, stats, type);
+                    if (!(str = fmap_need_off_once(map, rawaddr, inspect_size)))
+                        return CL_EREAD;
+                    cli_detect_swizz_str(str, inspect_size, stats, type);
                 }
             }
         }
     }
-    fmap_unneed_ptr(map, oentry, entries * 8);
+
+    return CL_SUCCESS;
 }
 
 static cl_error_t cli_hashsect(cli_ctx *ctx, const struct cli_exe_section *s, uint8_t **digest, const bool *generate)
@@ -687,7 +877,10 @@ static cl_error_t cli_hashsect(cli_ctx *ctx, const struct cli_exe_section *s, ui
             return status;
         }
 
-        cl_finish_hash(hash_ctx, digest[type]);
+        if (cl_finish_hash(hash_ctx, digest[type]) != 0) {
+            cli_mark_scan_incomplete(ctx, "PE section hash could not be finalized completely");
+            return CL_EREAD;
+        }
     }
 
     return CL_SUCCESS;
@@ -2358,6 +2551,29 @@ static int validate_impname(const char *name, uint32_t length, int dll)
     return 1;
 }
 
+static cl_error_t pe_record_import_json_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "PE import metadata JSON could not be recorded");
+
+    return status;
+}
+
+static cl_error_t pe_update_import_hashes(cli_ctx *ctx, void **hashctx, const char *fname)
+{
+    cli_hash_type_t type;
+    const size_t fname_len = strlen(fname);
+
+    for (type = CLI_HASH_MD5; type < CLI_HASH_AVAIL_TYPES; type++) {
+        if (hashctx[type] != NULL && cl_update_hash(hashctx[type], fname, fname_len) != 0) {
+            cli_mark_scan_incomplete(ctx, "PE import hash could not be updated completely");
+            return CL_EREAD;
+        }
+    }
+
+    return CL_SUCCESS;
+}
+
 static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, struct pe_image_import_descriptor *image, const char *dllname, struct cli_exe_info *peinfo, int *first)
 {
     uint32_t thuoff = 0, offset;
@@ -2366,7 +2582,6 @@ static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, str
     unsigned int err = 0;
     int num_fns = 0, ret = CL_SUCCESS;
     const char *buffer;
-    cli_hash_type_t type;
     json_object *imptbl = NULL;
 
     if (image->u.OriginalFirstThunk)
@@ -2382,6 +2597,7 @@ static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, str
         imptbl = cli_jsonarray(ctx->this_layer_metadata_json, "ImportTable");
         if (!imptbl) {
             cli_dbgmsg("scan_pe: cannot allocate import table json object\n");
+            cli_mark_scan_incomplete(ctx, "PE import metadata JSON could not be recorded");
             return CL_EMEM;
         }
     }
@@ -2428,11 +2644,18 @@ static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, str
                                                                                     \
             if (imptbl) {                                                           \
                 char *jname = *first ? fname : fname + 1;                           \
-                cli_jsonstr(imptbl, NULL, jname);                                   \
+                ret = pe_record_import_json_status(ctx, cli_jsonstr(imptbl, NULL, jname)); \
+                if (ret != CL_SUCCESS) {                                             \
+                    free(fname);                                                     \
+                    break;                                                          \
+                }                                                                     \
             }                                                                       \
                                                                                     \
-            for (type = CLI_HASH_MD5; type < CLI_HASH_AVAIL_TYPES; type++)          \
-                cl_update_hash(hashctx[type], fname, strlen(fname));                \
+            ret = pe_update_import_hashes(ctx, hashctx, fname);                     \
+            if (ret != CL_SUCCESS) {                                                 \
+                free(fname);                                                         \
+                break;                                                               \
+            }                                                                        \
             *impsz += strlen(fname);                                                \
                                                                                     \
             *first = 0;                                                             \
@@ -2449,7 +2672,7 @@ static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, str
             size_t name_offset;
             size_t name_window;
             const char *name_end;
-            size_t nread = fmap_readn(map, &thunk32, thuoff, sizeof(struct pe_image_thunk32));
+            size_t nread = fmap_readn_full(map, &thunk32, thuoff, sizeof(struct pe_image_thunk32));
 
             if (nread != sizeof(struct pe_image_thunk32)) {
                 cli_mark_scan_incomplete(ctx, "PE import thunk table could not be read completely");
@@ -2520,7 +2743,7 @@ static inline int hash_impfns(cli_ctx *ctx, void **hashctx, uint32_t *impsz, str
             size_t name_offset;
             size_t name_window;
             const char *name_end;
-            size_t nread = fmap_readn(map, &thunk64, thuoff, sizeof(struct pe_image_thunk64));
+            size_t nread = fmap_readn_full(map, &thunk64, thuoff, sizeof(struct pe_image_thunk64));
 
             // Temporary variable so we don't have overlapping writes with the EC32 reads.
             uint64_t temp;
@@ -2648,7 +2871,7 @@ static cl_error_t hash_imptbl(cli_ctx *ctx, uint8_t **digest, uint32_t *impsz, b
         uint32_t temp;
 
         /* Get copy of image import descriptor to work with */
-        size_t nread = fmap_readn(map, &image, descriptor_offset, sizeof(image));
+        size_t nread = fmap_readn_full(map, &image, descriptor_offset, sizeof(image));
         if (nread != sizeof(image)) {
             cli_dbgmsg("scan_pe: failed to read import descriptor\n");
             cli_mark_scan_incomplete(ctx, "PE import descriptor could not be read completely");
@@ -2699,6 +2922,7 @@ static cl_error_t hash_imptbl(cli_ctx *ctx, uint8_t **digest, uint32_t *impsz, b
         buffer = fmap_need_off_once(map, offset, MIN(PE_MAXNAMESIZE, fsize - offset));
         if (buffer == NULL) {
             cli_dbgmsg("scan_pe: failed to read name for dll\n");
+            pe_mark_scan_incomplete_specific(ctx, "PE imported DLL name could not be read completely");
             status = CL_EREAD;
             goto done;
         }
@@ -2737,7 +2961,14 @@ static cl_error_t hash_imptbl(cli_ctx *ctx, uint8_t **digest, uint32_t *impsz, b
     }
 
     for (type = CLI_HASH_MD5; type < CLI_HASH_AVAIL_TYPES; type++) {
-        cl_finish_hash(hashctx[type], digest[type]);
+        if (NULL == hashctx[type])
+            continue;
+        if (cl_finish_hash(hashctx[type], digest[type]) != 0) {
+            hashctx[type] = NULL;
+            cli_mark_scan_incomplete(ctx, "PE import hash could not be finalized completely");
+            status = CL_EREAD;
+            goto done;
+        }
         hashctx[type] = NULL;
     }
 
@@ -2762,6 +2993,7 @@ static cl_error_t scan_pe_imp(cli_ctx *ctx, struct cli_exe_info *peinfo)
     uint32_t impsz                         = 0;
     cli_hash_type_t type;
     cl_error_t ret = CL_CLEAN;
+    cl_error_t metadata_status = CL_SUCCESS;
 
     /* pick hashtypes to generate */
     for (type = CLI_HASH_MD5; type < CLI_HASH_AVAIL_TYPES; type++) {
@@ -2809,7 +3041,8 @@ static cl_error_t scan_pe_imp(cli_ctx *ctx, struct cli_exe_info *peinfo)
         cli_dbgmsg("IMP: %s:%u\n", dstr ? (char *)dstr : "(NULL)", impsz);
 
         if (ctx->this_layer_metadata_json)
-            cli_jsonstr(ctx->this_layer_metadata_json, "Imphash", dstr ? dstr : "(NULL)");
+            metadata_status = pe_record_import_json_status(
+                ctx, cli_jsonstr(ctx->this_layer_metadata_json, "Imphash", dstr ? dstr : "(NULL)"));
 
         if (dstr)
             free(dstr);
@@ -2833,7 +3066,7 @@ static cl_error_t scan_pe_imp(cli_ctx *ctx, struct cli_exe_info *peinfo)
 
     for (type = CLI_HASH_MD5; type < CLI_HASH_AVAIL_TYPES; type++)
         free(hashset[type]);
-    return ret;
+    return cli_merge_scan_status(ret, metadata_status);
 }
 
 static struct json_object *get_pe_property(cli_ctx *ctx)
@@ -2848,35 +3081,54 @@ static struct json_object *get_pe_property(cli_ctx *ctx)
         if (!(pe))
             return NULL;
 
-        json_object_object_add(ctx->this_layer_metadata_json, "PE", pe);
+        if (json_object_object_add(ctx->this_layer_metadata_json, "PE", pe) != 0) {
+            json_object_put(pe);
+            return NULL;
+        }
     }
 
     return pe;
 }
 
-static void pe_add_heuristic_property(cli_ctx *ctx, const char *key)
+static cl_error_t pe_add_heuristic_property(cli_ctx *ctx, const char *key)
 {
     struct json_object *heuristics;
     struct json_object *pe;
     struct json_object *str;
 
     pe = get_pe_property(ctx);
-    if (!(pe))
-        return;
+    if (!(pe)) {
+        cli_mark_scan_incomplete(ctx, "PE heuristic metadata JSON could not be recorded");
+        return CL_EMEM;
+    }
 
     if (!json_object_object_get_ex(pe, "Heuristics", &heuristics)) {
         heuristics = json_object_new_array();
-        if (!(heuristics))
-            return;
+        if (!(heuristics)) {
+            cli_mark_scan_incomplete(ctx, "PE heuristic metadata JSON could not be recorded");
+            return CL_EMEM;
+        }
 
-        json_object_object_add(pe, "Heuristics", heuristics);
+        if (json_object_object_add(pe, "Heuristics", heuristics) != 0) {
+            json_object_put(heuristics);
+            cli_mark_scan_incomplete(ctx, "PE heuristic metadata JSON could not be recorded");
+            return CL_EMEM;
+        }
     }
 
     str = json_object_new_string(key);
-    if (!(str))
-        return;
+    if (!(str)) {
+        cli_mark_scan_incomplete(ctx, "PE heuristic metadata JSON could not be recorded");
+        return CL_EMEM;
+    }
 
-    json_object_array_add(heuristics, str);
+    if (json_object_array_add(heuristics, str) != 0) {
+        json_object_put(str);
+        cli_mark_scan_incomplete(ctx, "PE heuristic metadata JSON could not be recorded");
+        return CL_EMEM;
+    }
+
+    return CL_SUCCESS;
 }
 
 static struct json_object *get_section_json(cli_ctx *ctx)
@@ -2893,69 +3145,173 @@ static struct json_object *get_section_json(cli_ctx *ctx)
         if (!(section))
             return NULL;
 
-        json_object_object_add(pe, "Sections", section);
+        if (json_object_object_add(pe, "Sections", section) != 0) {
+            json_object_put(section);
+            return NULL;
+        }
     }
 
     return section;
 }
 
-static void add_section_info(cli_ctx *ctx, struct cli_exe_section *s)
+static cl_error_t add_section_info(cli_ctx *ctx, struct cli_exe_section *s)
 {
-    struct json_object *sections, *section, *obj;
+    struct json_object *sections, *section;
     char address[16];
+    cl_error_t ret;
 
     sections = get_section_json(ctx);
     if (!(sections))
-        return;
+        return CL_EMEM;
 
-    section = json_object_new_object();
+    section = cli_jsonobj(sections, NULL);
     if (!(section))
-        return;
+        return CL_EMEM;
 
-    obj = json_object_new_int((int32_t)(s->rsz));
-    if (!(obj))
-        return;
+    ret = cli_jsonint(section, "RawSize", (int32_t)(s->rsz));
+    if (ret != CL_SUCCESS)
+        return ret;
 
-    json_object_object_add(section, "RawSize", obj);
-
-    obj = json_object_new_int((int32_t)(s->raw));
-    if (!(obj))
-        return;
-
-    json_object_object_add(section, "RawOffset", obj);
+    ret = cli_jsonint(section, "RawOffset", (int32_t)(s->raw));
+    if (ret != CL_SUCCESS)
+        return ret;
 
     snprintf(address, sizeof(address), "0x%08x", s->rva);
 
-    obj = json_object_new_string(address);
-    if (!(obj))
-        return;
+    ret = cli_jsonstr(section, "VirtualAddress", address);
+    if (ret != CL_SUCCESS)
+        return ret;
 
-    json_object_object_add(section, "VirtualAddress", obj);
+    ret = cli_jsonbool(section, "Executable", (s->chr & 0x20000000) == 0x20000000);
+    if (ret != CL_SUCCESS)
+        return ret;
 
-    obj = json_object_new_boolean((s->chr & 0x20000000) == 0x20000000);
-    if ((obj))
-        json_object_object_add(section, "Executable", obj);
+    ret = cli_jsonbool(section, "Writable", (s->chr & 0x80000000) == 0x80000000);
+    if (ret != CL_SUCCESS)
+        return ret;
 
-    obj = json_object_new_boolean((s->chr & 0x80000000) == 0x80000000);
-    if ((obj))
-        json_object_object_add(section, "Writable", obj);
+    ret = cli_jsonbool(section, "Signed", s->urva >> 31 || s->uvsz >> 31 || (s->rsz && s->uraw >> 31) || s->ursz >> 31);
+    if (ret != CL_SUCCESS)
+        return ret;
 
-    obj = json_object_new_boolean(s->urva >> 31 || s->uvsz >> 31 || (s->rsz && s->uraw >> 31) || s->ursz >> 31);
-    if ((obj))
-        json_object_object_add(section, "Signed", obj);
+    return CL_SUCCESS;
+}
 
-    json_object_array_add(sections, section);
+static void pe_mark_scan_incomplete_specific(cli_ctx *ctx, const char *reason)
+{
+    /* An optional overlay may have recorded a broad parse failure before the
+     * main PE passes run. A later PE operation has a more actionable reason,
+     * so let it replace that earlier background reason while retaining the
+     * sticky incomplete state and operation accounting. */
+    if (ctx != NULL && ctx->scan_incomplete && reason != NULL)
+        ctx->scan_incomplete_reason = reason;
+
+    cli_mark_scan_incomplete(ctx, reason);
+}
+
+static cl_error_t pe_readn_full(cli_ctx *ctx,
+                                fmap_t *map,
+                                void *destination,
+                                size_t offset,
+                                size_t length,
+                                const char *reason)
+{
+    size_t read_length = fmap_readn_full(map, destination, offset, length);
+
+    if (read_length == length)
+        return CL_SUCCESS;
+
+    pe_mark_scan_incomplete_specific(ctx, reason);
+    return read_length == (size_t)-1 ? CL_EREAD : CL_EPARSE;
+}
+
+/* Keep an in-range fmap callback failure distinct from a genuinely short PE
+ * header. Some callers intentionally use CL_ERROR for a short non-PE
+ * candidate, but an operational read failure must never be discarded as a
+ * candidate rejection. */
+static cl_error_t pe_header_readn_full(cli_ctx *ctx,
+                                       fmap_t *map,
+                                       void *destination,
+                                       size_t offset,
+                                       size_t length,
+                                       cl_error_t short_status,
+                                       const char *read_reason)
+{
+    size_t read_length = fmap_readn_full(map, destination, offset, length);
+
+    if (read_length == length)
+        return CL_SUCCESS;
+    if (read_length == (size_t)-1) {
+        pe_mark_scan_incomplete_specific(ctx, read_reason);
+        return CL_EREAD;
+    }
+    return short_status;
+}
+
+static const char *pe_need_window(cli_ctx *ctx,
+                                  fmap_t *map,
+                                  size_t offset,
+                                  size_t length,
+                                  cl_error_t *status,
+                                  const char *read_reason,
+                                  const char *range_reason)
+{
+    const char *window;
+
+    if (offset > map->len || length > map->len - offset) {
+        pe_mark_scan_incomplete_specific(ctx, range_reason);
+        *status = CL_EPARSE;
+        return NULL;
+    }
+
+    window = fmap_need_off_once(map, offset, length);
+    if (NULL == window) {
+        pe_mark_scan_incomplete_specific(ctx, read_reason);
+        *status = CL_EREAD;
+        return NULL;
+    }
+
+    *status = CL_SUCCESS;
+    return window;
+}
+
+static const char *pe_need_tail_window(cli_ctx *ctx,
+                                       fmap_t *map,
+                                       uint32_t raw,
+                                       uint32_t size,
+                                       size_t tail_bytes,
+                                       size_t length,
+                                       cl_error_t *status,
+                                       const char *read_reason,
+                                       const char *range_reason)
+{
+    uint64_t end = (uint64_t)raw + (uint64_t)size;
+
+    if (end < tail_bytes || end - tail_bytes > SIZE_MAX) {
+        pe_mark_scan_incomplete_specific(ctx, range_reason);
+        *status = CL_EPARSE;
+        return NULL;
+    }
+
+    return pe_need_window(ctx, map, (size_t)(end - tail_bytes), length, status, read_reason, range_reason);
+}
+
+static cl_error_t pe_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
 }
 
 int cli_scanpe(cli_ctx *ctx)
 {
     uint8_t polipos = 0;
     char epbuff[4096], *tempfile;
-    size_t epsize;
-    size_t bytes;
+    size_t epsize = 0;
     unsigned int i, j, found, upx_success = 0, err;
     unsigned int ssize = 0, dsize = 0, corrupted_cur;
-    int (*upxfn)(const char *, uint32_t, char *, uint32_t *, uint32_t, uint32_t, uint32_t) = NULL;
+    int (*upxfn)(const char *, uint32_t, char *, uint32_t *, uint32_t, uint32_t, uint32_t, cli_ctx *) = NULL;
     const char *src                                                                        = NULL;
     char *dest                                                                             = NULL;
     int ndesc;
@@ -2967,20 +3323,43 @@ int cli_scanpe(cli_ctx *ctx)
     fmap_t *map;
     struct cli_pe_hook_data pedata;
     uint64_t temporary_reserved = 0;
+    cl_error_t metadata_status = CL_SUCCESS;
     int toval                   = 0;
     struct json_object *pe_json = NULL;
+
+#define PE_RECORD_PACKER_JSON(call)                                                \
+    do {                                                                            \
+        cl_error_t json_status = (call);                                           \
+        if (json_status != CL_SUCCESS) {                                           \
+            pe_mark_scan_incomplete_specific(ctx, "PE packer metadata JSON could not be recorded"); \
+            metadata_status = cli_merge_scan_status(metadata_status, json_status); \
+        }                                                                           \
+    } while (0)
 
     if (!ctx) {
         cli_errmsg("cli_scanpe: ctx == NULL\n");
         return CL_ENULLARG;
     }
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "PE input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
 
     if (cli_json_timeout_cycle_check(ctx, &toval) != CL_SUCCESS) {
         return CL_ETIMEOUT;
     }
 
     if (SCAN_COLLECT_METADATA) {
+        /* A required PE metadata root must be admitted before parser work begins. */
         pe_json = get_pe_property(ctx);
+        if (!pe_json) {
+            cli_mark_scan_incomplete(ctx, "PE header metadata JSON could not be recorded");
+            return CL_EMEM;
+        }
     }
 
     map   = ctx->fmap;
@@ -3051,6 +3430,12 @@ int cli_scanpe(cli_ctx *ctx)
             return peheader_ret;
     }
 
+    if (peinfo->legacy_metadata_incomplete) {
+        cli_mark_scan_incomplete(ctx, "PE coordinates exceed the legacy 32-bit metadata ABI");
+        cli_exe_info_destroy(peinfo);
+        return CL_EPARSE;
+    }
+
     if (!peinfo->is_pe32plus) { /* PE */
         if (DCONF & PE_CONF_UPACK) {
             upack = (EC16(peinfo->file_hdr.SizeOfOptionalHeader) == 0x148);
@@ -3084,22 +3469,17 @@ int cli_scanpe(cli_ctx *ctx)
         }
     }
 
-    /* The remaining PE-specific inspection still consumes legacy PE32
-     * structures and is not safe to run against PE32+ coordinates. The raw
-     * matcher has already completed above, so preserve that coverage while
-     * making the skipped PE-specific layer fail-visible. */
-    if (peinfo->is_pe32plus) {
-        cli_mark_scan_incomplete(ctx, "PE32+ PE-specific inspection is unsupported");
-        cli_exe_info_destroy(peinfo);
-        return CL_EPARSE;
-    }
-
-    epsize = fmap_readn(map, epbuff, peinfo->ep, 4096);
-    if ((size_t)-1 == epsize) {
-        /* Do not continue, all future logic requires at least a partial read into epbuff */
-        cli_mark_scan_incomplete(ctx, "PE entry-point bytes could not be read completely");
-        cli_exe_info_destroy(peinfo);
-        return CL_EREAD;
+    /* The entry-point buffer is consumed only by the legacy x86 heuristic and
+     * unpacker path below. PE32+ can safely complete the common overlay,
+     * bytecode, and import-table passes without materializing it. */
+    if (!peinfo->is_pe32plus) {
+        epsize = fmap_readn(map, epbuff, peinfo->ep, 4096);
+        if ((size_t)-1 == epsize) {
+            /* Do not continue, all future legacy logic requires at least a partial read into epbuff */
+            cli_mark_scan_incomplete(ctx, "PE entry-point bytes could not be read completely");
+            cli_exe_info_destroy(peinfo);
+            return CL_EREAD;
+        }
     }
 
     /* Disasm scan disabled since it's now handled by the bytecode */
@@ -3120,8 +3500,19 @@ int cli_scanpe(cli_ctx *ctx)
     if (peinfo->overlay_start && peinfo->overlay_size > 0) {
         ret = cli_scanishield(ctx, peinfo->overlay_start, peinfo->overlay_size);
         if (ret != CL_SUCCESS) {
-            cli_exe_info_destroy(peinfo);
-            return ret;
+            /* An overlay is optional.  A malformed InstallShield payload
+             * must not prevent the PE scanners from inspecting the main
+             * image, while resource and allocation failures remain
+             * fail-visible.  cli_scanishield() records parse failures in the
+             * scan context; keep the parser's sticky incomplete state while
+             * allowing a stronger result from the main image to win. */
+            if (ret == CL_VIRUS || ret == CL_VERIFIED || ret == CL_BREAK ||
+                ret == CL_EREAD || ret == CL_ETIMEOUT || ret == CL_EMEM ||
+                ret == CL_ERESOURCE) {
+                cli_exe_info_destroy(peinfo);
+                return ret;
+            }
+            ret = CL_SUCCESS;
         }
     }
 
@@ -3151,6 +3542,7 @@ int cli_scanpe(cli_ctx *ctx)
     bc_ctx = cli_bytecode_context_alloc();
     if (!bc_ctx) {
         cli_errmsg("cli_scanpe: can't allocate memory for bc_ctx\n");
+        cli_mark_scan_incomplete(ctx, "PE bytecode hook context could not be allocated");
         cli_exe_info_destroy(peinfo);
         return CL_EMEM;
     }
@@ -3159,6 +3551,8 @@ int cli_scanpe(cli_ctx *ctx)
     cli_bytecode_context_setctx(bc_ctx, ctx);
     ret = cli_bytecode_runhook(ctx, ctx->engine, bc_ctx, BC_PE_ALL, map);
     switch (ret) {
+        case CL_SUCCESS:
+            break;
         case CL_ENULLARG:
             cli_warnmsg("cli_scanpe: NULL argument supplied\n");
             /* A null hook context is also a non-clean hook failure. */
@@ -3190,6 +3584,7 @@ int cli_scanpe(cli_ctx *ctx)
                 cli_warnmsg("cli_scanpe: NULL argument supplied\n");
                 /* The import-table pass is required when enabled; preserve
                  * an invalid invocation instead of continuing as clean. */
+                cli_mark_scan_incomplete(ctx, "PE import inspection received an invalid argument");
                 cli_exe_info_destroy(peinfo);
                 return ret;
             case CL_VIRUS:
@@ -3197,10 +3592,23 @@ int cli_scanpe(cli_ctx *ctx)
                 cli_exe_info_destroy(peinfo);
                 return ret == CL_VIRUS ? CL_VIRUS : CL_CLEAN;
             default:
+                cli_mark_scan_incomplete(ctx, "PE import inspection returned a non-success result");
                 cli_exe_info_destroy(peinfo);
                 return ret;
         }
     }
+
+    /* The common PE representation above is valid for PE32+ and includes
+     * native overlay coordinates, both optional-header variants for bytecode,
+     * and 64-bit import thunks. The remaining hand-written virus heuristics
+     * and unpackers still assume PE32/x86 entry-point and ImageBase semantics,
+     * so keep that narrower boundary explicit and non-cacheable. */
+    if (peinfo->is_pe32plus) {
+        cli_mark_scan_incomplete(ctx, "PE32+ legacy x86 heuristic and unpacker inspection is unsupported");
+        cli_exe_info_destroy(peinfo);
+        return CL_EPARSE;
+    }
+
     /* Attempt to detect some popular polymorphic viruses */
 
     /* W32.Parite.B */
@@ -3363,27 +3771,41 @@ int cli_scanpe(cli_ctx *ctx)
         if (vsize >= 0x612c && rsize >= 0x612c && ((vsize & 0xff) == 0xec)) {
             int bw = rsize < 0x7000 ? rsize : 0x7000;
             const char *tbuff;
+            cl_error_t read_status;
 
-            if ((tbuff = fmap_need_off_once(map, peinfo->sections[peinfo->nsections - 1].raw + rsize - bw, 4096))) {
-                if (cli_memstr(tbuff, 4091, "\xe8\x2c\x61\x00\x00", 5)) {
-                    ret = cli_append_potentially_unwanted(ctx, dam ? "Heuristics.W32.Magistr.A.dam" : "Heuristics.W32.Magistr.A");
-                    if (ret != CL_SUCCESS) {
-                        cli_exe_info_destroy(peinfo);
-                        return ret;
-                    }
+            tbuff = pe_need_tail_window(ctx, map, peinfo->sections[peinfo->nsections - 1].raw, rsize,
+                                        (size_t)bw, 4096, &read_status,
+                                        "PE Magistr heuristic window could not be read completely",
+                                        "PE Magistr heuristic window is outside the input map");
+            if (tbuff == NULL) {
+                cli_exe_info_destroy(peinfo);
+                return read_status;
+            }
+            if (cli_memstr(tbuff, 4091, "\xe8\x2c\x61\x00\x00", 5)) {
+                ret = cli_append_potentially_unwanted(ctx, dam ? "Heuristics.W32.Magistr.A.dam" : "Heuristics.W32.Magistr.A");
+                if (ret != CL_SUCCESS) {
+                    cli_exe_info_destroy(peinfo);
+                    return ret;
                 }
             }
         } else if (rsize >= 0x7000 && vsize >= 0x7000 && ((vsize & 0xff) == 0xed)) {
             int bw = rsize < 0x8000 ? rsize : 0x8000;
             const char *tbuff;
+            cl_error_t read_status;
 
-            if ((tbuff = fmap_need_off_once(map, peinfo->sections[peinfo->nsections - 1].raw + rsize - bw, 4096))) {
-                if (cli_memstr(tbuff, 4091, "\xe8\x04\x72\x00\x00", 5)) {
-                    ret = cli_append_potentially_unwanted(ctx, dam ? "Heuristics.W32.Magistr.B.dam" : "Heuristics.W32.Magistr.B");
-                    if (ret != CL_SUCCESS) {
-                        cli_exe_info_destroy(peinfo);
-                        return ret;
-                    }
+            tbuff = pe_need_tail_window(ctx, map, peinfo->sections[peinfo->nsections - 1].raw, rsize,
+                                        (size_t)bw, 4096, &read_status,
+                                        "PE Magistr heuristic window could not be read completely",
+                                        "PE Magistr heuristic window is outside the input map");
+            if (tbuff == NULL) {
+                cli_exe_info_destroy(peinfo);
+                return read_status;
+            }
+            if (cli_memstr(tbuff, 4091, "\xe8\x04\x72\x00\x00", 5)) {
+                ret = cli_append_potentially_unwanted(ctx, dam ? "Heuristics.W32.Magistr.B.dam" : "Heuristics.W32.Magistr.B");
+                if (ret != CL_SUCCESS) {
+                    cli_exe_info_destroy(peinfo);
+                    return ret;
                 }
             }
         }
@@ -3400,8 +3822,17 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         if (peinfo->sections[0].rsz < 5)
             break;
-        if (!(code = fmap_need_off_once(map, peinfo->sections[0].raw, peinfo->sections[0].rsz)))
-            break;
+        {
+            cl_error_t read_status;
+
+            code = (const uint8_t *)pe_need_window(ctx, map, peinfo->sections[0].raw, peinfo->sections[0].rsz, &read_status,
+                                                   "PE Polipos code section could not be read completely",
+                                                   "PE Polipos code section is outside the input map");
+            if (code == NULL) {
+                cli_exe_info_destroy(peinfo);
+                return read_status;
+            }
+        }
 
         for (i = 0; i < peinfo->sections[0].rsz - 5; i++) {
             if ((uint8_t)(code[i] - 0xe8) > 1)
@@ -3444,8 +3875,16 @@ int cli_scanpe(cli_ctx *ctx)
 
         cli_dbgmsg("cli_scanpe: Polipos: Checking %d xsect jump(s)\n", xsjs);
         for (i = 0; i < xsjs; i++) {
-            if (!(code = fmap_need_off_once(map, jumps[i], 9)))
-                continue;
+            cl_error_t read_status;
+
+            code = (const uint8_t *)pe_need_window(ctx, map, jumps[i], 9, &read_status,
+                                                   "PE Polipos jump target could not be read completely",
+                                                   "PE Polipos jump target is outside the input map");
+            if (code == NULL) {
+                free(jumps);
+                cli_exe_info_destroy(peinfo);
+                return read_status;
+            }
 
             if ((jump = cli_readint32(code)) == 0x60ec8b55 || (code[4] == 0x0ec && ((jump == 0x83ec8b55 && code[6] == 0x60) || (jump == 0x81ec8b55 && !code[7] && !code[8])))) {
                 ret = cli_append_potentially_unwanted(ctx, "Heuristics.W32.Polipos.A");
@@ -3472,7 +3911,16 @@ int cli_scanpe(cli_ctx *ctx)
                 cli_exe_info_destroy(peinfo);
                 return CL_EMEM;
             } else {
-                cli_parseres_special(peinfo->dirs[2].VirtualAddress, peinfo->dirs[2].VirtualAddress, map, peinfo, fsize, 0, 0, &m, stats);
+                ret = cli_parseres_special(peinfo->dirs[2].VirtualAddress, peinfo->dirs[2].VirtualAddress, map, peinfo, fsize, 0, 0, &m, stats);
+                if (ret != CL_SUCCESS) {
+                    if (ret == CL_EREAD)
+                        pe_mark_scan_incomplete_specific(ctx, "PE Swizzor resource could not be read completely");
+                    else
+                        cli_mark_scan_incomplete(ctx, "PE Swizzor resource tree is malformed or out of range");
+                    free(stats);
+                    cli_exe_info_destroy(peinfo);
+                    return ret;
+                }
                 if ((ret = cli_detect_swizz(stats)) == CL_VIRUS) {
                     ret = cli_append_potentially_unwanted(ctx, "Heuristics.Trojan.Swizzor.Gen");
                     if (ret != CL_SUCCESS) {
@@ -3500,7 +3948,7 @@ int cli_scanpe(cli_ctx *ctx)
                 cli_dbgmsg("cli_scanpe: UPX/FSG/MEW: empty section found - assuming compression\n");
 
                 if (pe_json != NULL)
-                    cli_jsonbool(pe_json, "HasEmptySection", 1);
+                    PE_RECORD_PACKER_JSON(cli_jsonbool(pe_json, "HasEmptySection", 1));
 
                 break;
             }
@@ -3517,13 +3965,16 @@ int cli_scanpe(cli_ctx *ctx)
         fileoffset = (peinfo->vep + cli_readint32(epbuff + 1) + 5);
         while (fileoffset == 0x154 || fileoffset == 0x158) {
             char *src;
-            uint32_t offdiff, uselzma;
+            uint32_t offdiff, uselzma, combined_size;
 
             cli_dbgmsg("cli_scanpe: MEW: found MEW characteristics %08X + %08X + 5 = %08X\n",
                        cli_readint32(epbuff + 1), peinfo->vep, cli_readint32(epbuff + 1) + peinfo->vep + 5);
 
-            if (!(tbuff = fmap_need_off_once(map, fileoffset, 0xb0)))
-                break;
+            if (!(tbuff = fmap_need_off_once(map, fileoffset, 0xb0))) {
+                cli_mark_scan_incomplete(ctx, "PE MEW loader metadata could not be read completely");
+                cli_exe_info_destroy(peinfo);
+                return CL_EREAD;
+            }
 
             if (fileoffset == 0x154)
                 cli_dbgmsg("cli_scanpe: MEW: Win9x compatibility was set!\n");
@@ -3547,43 +3998,48 @@ int cli_scanpe(cli_ctx *ctx)
             ssize = peinfo->sections[i + 1].vsz;
             dsize = peinfo->sections[i].vsz;
 
-            /* Guard against integer overflow */
-            if ((ssize + dsize < ssize) || (ssize + dsize < dsize)) {
+            if (cli_pe_add_u32(ssize, dsize, &combined_size) < 0) {
                 cli_dbgmsg("cli_scanpe: MEW: section size (%08x) + diff size (%08x) exceeds max size of unsigned int (%08x)\n", ssize, dsize, UINT32_MAX);
+                cli_mark_scan_incomplete(ctx, "PE MEW unpacker size arithmetic overflowed");
                 break;
             }
 
             /* Verify that offdiff does not exceed the ssize + sdiff */
-            if (offdiff >= ssize + dsize) {
-                cli_dbgmsg("cli_scanpe: MEW: offdiff (%08x) exceeds section size + diff size (%08x)\n", offdiff, ssize + dsize);
+            if (offdiff >= combined_size) {
+                cli_dbgmsg("cli_scanpe: MEW: offdiff (%08x) exceeds section size + diff size (%08x)\n", offdiff, combined_size);
                 break;
             }
 
             cli_dbgmsg("cli_scanpe: MEW: ssize %08x dsize %08x offdiff: %08x\n", ssize, dsize, offdiff);
 
             CLI_UNPSIZELIMITS("cli_scanpe: MEW", MAX(ssize, dsize));
-            CLI_UNPSIZELIMITS("cli_scanpe: MEW", MAX((uint64_t)ssize + (uint64_t)dsize, (uint64_t)peinfo->sections[i + 1].rsz));
+            CLI_UNPSIZELIMITS("cli_scanpe: MEW", MAX((uint64_t)combined_size, (uint64_t)peinfo->sections[i + 1].rsz));
 
-            if (peinfo->sections[i + 1].rsz < offdiff + 12 || peinfo->sections[i + 1].rsz > ssize) {
+            if (offdiff > UINT32_MAX - 12 || peinfo->sections[i + 1].rsz < offdiff + 12 || peinfo->sections[i + 1].rsz > ssize) {
                 cli_dbgmsg("cli_scanpe: MEW: Size mismatch: %08x\n", peinfo->sections[i + 1].rsz);
                 break;
             }
 
             /* allocate needed buffer */
-            if (!(src = cli_max_calloc(ssize + dsize, sizeof(char)))) {
+            if (!(src = cli_max_calloc(combined_size, sizeof(char)))) {
                 cli_exe_info_destroy(peinfo);
                 return CL_EMEM;
             }
 
-            bytes = fmap_readn(map, src + dsize, peinfo->sections[i + 1].raw, peinfo->sections[i + 1].rsz);
-            if (bytes != peinfo->sections[i + 1].rsz) {
-                cli_dbgmsg("cli_scanpe: MEW: Can't read %u bytes [read: %zu]\n", peinfo->sections[i + 1].rsz, bytes);
+            ret = pe_readn_full(ctx,
+                                map,
+                                src + dsize,
+                                peinfo->sections[i + 1].raw,
+                                peinfo->sections[i + 1].rsz,
+                                "PE MEW compressed section could not be read completely");
+            if (ret != CL_SUCCESS) {
+                cli_dbgmsg("cli_scanpe: MEW: Can't read %u bytes\n", peinfo->sections[i + 1].rsz);
                 cli_exe_info_destroy(peinfo);
                 free(src);
-                return CL_EREAD;
+                return ret;
             }
 
-            cli_dbgmsg("cli_scanpe: MEW: %zu (%08zx) bytes read\n", bytes, bytes);
+            cli_dbgmsg("cli_scanpe: MEW: %u bytes read\n", peinfo->sections[i + 1].rsz);
 
             /* count offset to lzma proc, if lzma used, 0xe8 -> call */
             if (tbuff[0x7b] == '\xe8') {
@@ -3599,18 +4055,21 @@ int cli_scanpe(cli_ctx *ctx)
             }
 
             if (pe_json != NULL)
-                cli_jsonstr(pe_json, "Packer", "MEW");
+                PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "MEW"));
 
             CLI_UNPTEMP("cli_scanpe: MEW", (src, 0));
-            CLI_UNPRESULTS("cli_scanpe: MEW", (unmew11(src, offdiff, ssize, dsize, EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->sections[0].rva, uselzma, ndesc)), 1, (src, 0));
+            CLI_UNPRESULTS("cli_scanpe: MEW", (unmew11(src, offdiff, ssize, dsize, EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->sections[0].rva, uselzma, ndesc, ctx)), 1, (src, 0));
             break;
         }
     }
 
-    // TODO Why do we bail here
+    /* The legacy x86 heuristics and unpackers below use fixed offsets into
+     * epbuff. A short entry-point window must skip only that optional path;
+     * returning clean here would also suppress the BC_PE_UNPACKER hook and
+     * turn an incomplete inspection into a cacheable clean result. */
     if (epsize < 168) {
-        cli_exe_info_destroy(peinfo);
-        return CL_CLEAN;
+        cli_mark_scan_incomplete(ctx, "PE legacy x86 entry-point inspection requires a larger read window");
+        goto pe_legacy_unpackers_done;
     }
 
     if (found || upack) {
@@ -3655,7 +4114,7 @@ int cli_scanpe(cli_ctx *ctx)
                   epbuff[5] == '\xad' && epbuff[6] == '\x8b' && epbuff[7] == '\xf8' /* loads;  mov edi, eax */
                   )))) {
             uint32_t vma, off;
-            int a, b, c;
+            uint32_t a, b, c;
 
             cli_dbgmsg("cli_scanpe: Upack characteristics found.\n");
             a = peinfo->sections[0].vsz;
@@ -3663,8 +4122,11 @@ int cli_scanpe(cli_ctx *ctx)
             if (upack) {
                 cli_dbgmsg("cli_scanpe: Upack: var set\n");
 
-                c     = peinfo->sections[2].vsz;
-                ssize = peinfo->sections[0].ursz + peinfo->sections[0].uraw;
+                c = peinfo->sections[2].vsz;
+                if (cli_pe_add_u32(peinfo->sections[0].ursz, peinfo->sections[0].uraw, &ssize) < 0) {
+                    cli_mark_scan_incomplete(ctx, "PE Upack source size arithmetic overflowed");
+                    break;
+                }
                 off   = peinfo->sections[0].rva;
                 vma   = EC32(peinfo->pe_opt.opt32.ImageBase) + peinfo->sections[0].rva;
             } else {
@@ -3675,7 +4137,10 @@ int cli_scanpe(cli_ctx *ctx)
                 vma   = peinfo->sections[1].rva - peinfo->sections[1].uraw;
             }
 
-            dsize = a + b + c;
+            if (cli_pe_add_u32(a, b, &dsize) < 0 || cli_pe_add_u32(dsize, c, &dsize) < 0) {
+                cli_mark_scan_incomplete(ctx, "PE Upack output size arithmetic overflowed");
+                break;
+            }
 
             CLI_UNPSIZELIMITS("cli_scanpe: Upack", MAX(MAX(dsize, ssize), peinfo->sections[1].ursz));
 
@@ -3689,26 +4154,40 @@ int cli_scanpe(cli_ctx *ctx)
                 return CL_EMEM;
             }
 
-            if (fmap_readn(map, dest, 0, ssize) != ssize) {
+            ret = pe_readn_full(ctx,
+                                map,
+                                dest,
+                                0,
+                                ssize,
+                                "PE Upack source section could not be read completely");
+            if (ret != CL_SUCCESS) {
                 cli_dbgmsg("cli_scanpe: Upack: Can't read raw data of section 0\n");
                 free(dest);
-                break;
+                cli_exe_info_destroy(peinfo);
+                return ret;
             }
 
             if (upack)
-                memmove(dest + peinfo->sections[2].rva - peinfo->sections[0].rva, dest, ssize);
+                memmove(dest + (peinfo->sections[2].rva - peinfo->sections[0].rva), dest, ssize);
 
-            if (fmap_readn(map, dest + peinfo->sections[1].rva - off, peinfo->sections[1].uraw, peinfo->sections[1].ursz) != peinfo->sections[1].ursz) {
+            ret = pe_readn_full(ctx,
+                                map,
+                                dest + (peinfo->sections[1].rva - off),
+                                peinfo->sections[1].uraw,
+                                peinfo->sections[1].ursz,
+                                "PE Upack compressed section could not be read completely");
+            if (ret != CL_SUCCESS) {
                 cli_dbgmsg("cli_scanpe: Upack: Can't read raw data of section 1\n");
                 free(dest);
-                break;
+                cli_exe_info_destroy(peinfo);
+                return ret;
             }
 
             if (pe_json != NULL)
-                cli_jsonstr(pe_json, "Packer", "Upack");
+                PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "Upack"));
 
             CLI_UNPTEMP("cli_scanpe: Upack", (dest, 0));
-            CLI_UNPRESULTS("cli_scanpe: Upack", (unupack(upack, dest, dsize, epbuff, vma, peinfo->ep, EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->sections[0].rva, ndesc)), 1, (dest, 0));
+            CLI_UNPRESULTS("cli_scanpe: Upack", (unupack(upack, dest, dsize, epbuff, vma, peinfo->ep, EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->sections[0].rva, ndesc, ctx)), 1, (dest, 0));
 
             break;
         }
@@ -3716,7 +4195,8 @@ int cli_scanpe(cli_ctx *ctx)
 
     while (found && (DCONF & PE_CONF_FSG) && epbuff[0] == '\x87' && epbuff[1] == '\x25') {
         const char *dst;
-        uint32_t newesi, newedi, newebx, newedx;
+        size_t dst_offset;
+        uint32_t newesi, newedi, newebx, newedx, fsg_input_size;
 
         /* FSG v2.0 support - thanks to aCaB ! */
 
@@ -3728,7 +4208,7 @@ int cli_scanpe(cli_ctx *ctx)
         if (ssize <= 0x19 || dsize <= ssize) {
             cli_dbgmsg("cli_scanpe: FSG: Size mismatch (ssize: %d, dsize: %d)\n", ssize, dsize);
             cli_exe_info_destroy(peinfo);
-            return CL_CLEAN;
+            return pe_reconcile_status(ctx, cli_merge_scan_status(CL_CLEAN, metadata_status));
         }
 
         newedx = cli_readint32(epbuff + 2) - EC32(peinfo->pe_opt.opt32.ImageBase);
@@ -3737,17 +4217,27 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         }
 
-        if (!peinfo->sections[i + 1].rsz || !(src = fmap_need_off_once(map, peinfo->sections[i + 1].raw, ssize))) {
+        if (!peinfo->sections[i + 1].rsz) {
+            cli_mark_scan_incomplete(ctx, "PE FSG compressed section has no raw data");
             cli_dbgmsg("cli_scanpe: Can't read raw data of section %d\n", i + 1);
             cli_exe_info_destroy(peinfo);
-            return CL_ESEEK;
+            return CL_EPARSE;
+        }
+        src = pe_need_window(ctx, map, peinfo->sections[i + 1].raw, ssize, &ret,
+                             "PE FSG compressed section could not be read completely",
+                             "PE FSG compressed section is outside the input map");
+        if (NULL == src) {
+            cli_dbgmsg("cli_scanpe: Can't read raw data of section %d\n", i + 1);
+            cli_exe_info_destroy(peinfo);
+            return ret;
         }
 
-        dst = src + newedx - peinfo->sections[i + 1].rva;
-        if (newedx < peinfo->sections[i + 1].rva || !CLI_ISCONTAINED(src, ssize, dst, 4)) {
+        if (cli_pe_relative_window_offset(peinfo->sections[i + 1].rva, newedx,
+                                           ssize, 4, &dst_offset) < 0) {
             cli_dbgmsg("cli_scanpe: FSG: New ESP out of bounds\n");
             break;
         }
+        dst = src + dst_offset;
 
         newedx = cli_readint32(dst) - EC32(peinfo->pe_opt.opt32.ImageBase);
         if (!CLI_ISCONTAINED(peinfo->sections[i + 1].rva, peinfo->sections[i + 1].rsz, newedx, 4)) {
@@ -3755,11 +4245,12 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         }
 
-        dst = src + newedx - peinfo->sections[i + 1].rva;
-        if (!CLI_ISCONTAINED(src, ssize, dst, 32)) {
+        if (cli_pe_relative_window_offset(peinfo->sections[i + 1].rva, newedx,
+                                           ssize, 32, &dst_offset) < 0) {
             cli_dbgmsg("cli_scanpe: FSG: New stack out of bounds\n");
             break;
         }
+        dst = src + dst_offset;
 
         newedi = cli_readint32(dst) - EC32(peinfo->pe_opt.opt32.ImageBase);
         newesi = cli_readint32(dst + 4) - EC32(peinfo->pe_opt.opt32.ImageBase);
@@ -3776,13 +4267,20 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         }
 
-        if (!CLI_ISCONTAINED(peinfo->sections[i + 1].rva, peinfo->sections[i + 1].rsz, newebx, 16)) {
+        if (cli_pe_relative_window_offset(peinfo->sections[i + 1].rva, newebx,
+                                           ssize, 16, &dst_offset) < 0) {
             cli_dbgmsg("cli_scanpe: FSG: Array of functions out of bounds\n");
             break;
         }
 
-        newedx = cli_readint32(newebx + 12 - peinfo->sections[i + 1].rva + src) - EC32(peinfo->pe_opt.opt32.ImageBase);
+        newedx = cli_readint32(src + dst_offset + 12) - EC32(peinfo->pe_opt.opt32.ImageBase);
         cli_dbgmsg("cli_scanpe: FSG: found old EP @%x\n", newedx);
+
+        if (cli_pe_add_u32(ssize, peinfo->sections[i + 1].rva, &fsg_input_size) < 0 || fsg_input_size < newesi) {
+            cli_mark_scan_incomplete(ctx, "PE FSG input coordinate arithmetic overflowed");
+            break;
+        }
+        fsg_input_size -= newesi;
 
         if ((dest = (char *)cli_max_calloc(dsize, sizeof(char))) == NULL) {
             cli_exe_info_destroy(peinfo);
@@ -3790,17 +4288,18 @@ int cli_scanpe(cli_ctx *ctx)
         }
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "FSG");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "FSG"));
 
         CLI_UNPTEMP("cli_scanpe: FSG", (dest, 0));
-        CLI_UNPRESULTSFSG2("cli_scanpe: FSG", (unfsg_200(newesi - peinfo->sections[i + 1].rva + src, dest, ssize + peinfo->sections[i + 1].rva - newesi, dsize, newedi, EC32(peinfo->pe_opt.opt32.ImageBase), newedx, ndesc)), 1, (dest, 0));
+        CLI_UNPRESULTSFSG2("cli_scanpe: FSG", (unfsg_200(newesi - peinfo->sections[i + 1].rva + src, dest, fsg_input_size, dsize, newedi, EC32(peinfo->pe_opt.opt32.ImageBase), newedx, ndesc, ctx)), 1, (dest, 0));
         break;
     }
 
     while (found && (DCONF & PE_CONF_FSG) && epbuff[0] == '\xbe' && cli_readint32(epbuff + 1) - EC32(peinfo->pe_opt.opt32.ImageBase) < peinfo->min) {
         int sectcnt = 0;
         const char *support;
-        uint32_t newesi, newedi, oldep, gp, t;
+        uint32_t newesi, newedi, oldep, gp, t, fsg_input_size;
+        size_t section_bytes;
         struct cli_exe_section *sections;
 
         /* FSG support - v. 1.33 (thx trog for the many samples) */
@@ -3813,7 +4312,7 @@ int cli_scanpe(cli_ctx *ctx)
         if (ssize <= 0x19 || dsize <= ssize) {
             cli_dbgmsg("cli_scanpe: FSG: Size mismatch (ssize: %d, dsize: %d)\n", ssize, dsize);
             cli_exe_info_destroy(peinfo);
-            return CL_CLEAN;
+            return pe_reconcile_status(ctx, cli_merge_scan_status(CL_CLEAN, metadata_status));
         }
 
         if (!(t = cli_rawaddr(cli_readint32(epbuff + 1) - EC32(peinfo->pe_opt.opt32.ImageBase), NULL, 0, &err, fsize, peinfo->hdr_size)) && err) {
@@ -3825,10 +4324,13 @@ int cli_scanpe(cli_ctx *ctx)
 
         CLI_UNPSIZELIMITS("cli_scanpe: FSG", gp);
 
-        if (!(support = fmap_need_off_once(map, t, gp))) {
+        support = pe_need_window(ctx, map, t, gp, &ret,
+                                 "PE FSG support data could not be read completely",
+                                 "PE FSG support data is outside the input map");
+        if (NULL == support) {
             cli_dbgmsg("cli_scanpe: Can't read %d bytes from padding area\n", gp);
             cli_exe_info_destroy(peinfo);
-            return CL_EREAD;
+            return ret;
         }
 
         /* newebx = cli_readint32(support) - EC32(peinfo->pe_opt.opt32.ImageBase);  Unused */
@@ -3868,8 +4370,14 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         }
 
-        if ((sections = (struct cli_exe_section *)cli_max_malloc((sectcnt + 1) * sizeof(struct cli_exe_section))) == NULL) {
-            cli_errmsg("cli_scanpe: FSG: Unable to allocate memory for sections %llu\n", (long long unsigned)((sectcnt + 1) * sizeof(struct cli_exe_section)));
+        if (cli_pe_fsg_section_table_size((size_t)sectcnt + 1, &section_bytes) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PE FSG section table exceeds allocation limits");
+            cli_exe_info_destroy(peinfo);
+            return CL_ERESOURCE;
+        }
+
+        if ((sections = (struct cli_exe_section *)cli_max_malloc(section_bytes)) == NULL) {
+            cli_errmsg("cli_scanpe: FSG: Unable to allocate memory for sections %llu\n", (long long unsigned)section_bytes);
             cli_exe_info_destroy(peinfo);
             return CL_EMEM;
         }
@@ -3878,11 +4386,21 @@ int cli_scanpe(cli_ctx *ctx)
         for (t = 1; t <= (uint32_t)sectcnt; t++)
             sections[t].rva = cli_readint32(support + 8 + t * 4) - 1 - EC32(peinfo->pe_opt.opt32.ImageBase);
 
-        if (!peinfo->sections[i + 1].rsz || !(src = fmap_need_off_once(map, peinfo->sections[i + 1].raw, ssize))) {
+        if (!peinfo->sections[i + 1].rsz) {
+            cli_mark_scan_incomplete(ctx, "PE FSG compressed section has no raw data");
             cli_dbgmsg("cli_scanpe: Can't read raw data of section %d\n", i);
             cli_exe_info_destroy(peinfo);
             free(sections);
-            return CL_EREAD;
+            return CL_EPARSE;
+        }
+        src = pe_need_window(ctx, map, peinfo->sections[i + 1].raw, ssize, &ret,
+                             "PE FSG compressed section could not be read completely",
+                             "PE FSG compressed section is outside the input map");
+        if (NULL == src) {
+            cli_dbgmsg("cli_scanpe: Can't read raw data of section %d\n", i);
+            cli_exe_info_destroy(peinfo);
+            free(sections);
+            return ret;
         }
 
         if ((dest = (char *)cli_max_calloc(dsize, sizeof(char))) == NULL) {
@@ -3894,18 +4412,27 @@ int cli_scanpe(cli_ctx *ctx)
         oldep = peinfo->vep + 161 + 6 + cli_readint32(epbuff + 163);
         cli_dbgmsg("cli_scanpe: FSG: found old EP @%x\n", oldep);
 
+        if (cli_pe_add_u32(ssize, peinfo->sections[i + 1].rva, &fsg_input_size) < 0 || fsg_input_size < newesi) {
+            cli_mark_scan_incomplete(ctx, "PE FSG input coordinate arithmetic overflowed");
+            free(sections);
+            break;
+        }
+        fsg_input_size -= newesi;
+
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "FSG");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "FSG"));
 
         CLI_UNPTEMP("cli_scanpe: FSG", (dest, sections, 0));
-        CLI_UNPRESULTSFSG1("cli_scanpe: FSG", (unfsg_133(src + newesi - peinfo->sections[i + 1].rva, dest, ssize + peinfo->sections[i + 1].rva - newesi, dsize, sections, sectcnt, EC32(peinfo->pe_opt.opt32.ImageBase), oldep, ndesc)), 1, (dest, sections, 0));
+        CLI_UNPRESULTSFSG1("cli_scanpe: FSG", (unfsg_133(src + (newesi - peinfo->sections[i + 1].rva), dest, fsg_input_size, dsize, sections, sectcnt, EC32(peinfo->pe_opt.opt32.ImageBase), oldep, ndesc, ctx)), 1, (dest, sections, 0));
         break; /* were done with 1.33 */
     }
 
     while (found && (DCONF & PE_CONF_FSG) && epbuff[0] == '\xbb' && cli_readint32(epbuff + 1) - EC32(peinfo->pe_opt.opt32.ImageBase) < peinfo->min && epbuff[5] == '\xbf' && epbuff[10] == '\xbe' && peinfo->vep >= peinfo->sections[i + 1].rva && peinfo->vep - peinfo->sections[i + 1].rva > peinfo->sections[i + 1].rva - 0xe0) {
         int sectcnt = 0;
         uint32_t gp, t = cli_rawaddr(cli_readint32(epbuff + 1) - EC32(peinfo->pe_opt.opt32.ImageBase), NULL, 0, &err, fsize, peinfo->hdr_size);
+        uint32_t fsg_input_size;
         const char *support;
+        size_t section_bytes;
         uint32_t newesi = cli_readint32(epbuff + 11) - EC32(peinfo->pe_opt.opt32.ImageBase);
         uint32_t newedi = cli_readint32(epbuff + 6) - EC32(peinfo->pe_opt.opt32.ImageBase);
         uint32_t oldep  = peinfo->vep - peinfo->sections[i + 1].rva;
@@ -3936,17 +4463,20 @@ int cli_scanpe(cli_ctx *ctx)
         if (ssize <= 0x19 || dsize <= ssize) {
             cli_dbgmsg("cli_scanpe: FSG: Size mismatch (ssize: %d, dsize: %d)\n", ssize, dsize);
             cli_exe_info_destroy(peinfo);
-            return CL_CLEAN;
+            return pe_reconcile_status(ctx, cli_merge_scan_status(CL_CLEAN, metadata_status));
         }
 
         gp = peinfo->sections[i + 1].raw - t;
 
         CLI_UNPSIZELIMITS("cli_scanpe: FSG", gp);
 
-        if (!(support = fmap_need_off_once(map, t, gp))) {
+        support = pe_need_window(ctx, map, t, gp, &ret,
+                                 "PE FSG support data could not be read completely",
+                                 "PE FSG support data is outside the input map");
+        if (NULL == support) {
             cli_dbgmsg("cli_scanpe: Can't read %d bytes from padding area\n", gp);
             cli_exe_info_destroy(peinfo);
-            return CL_EREAD;
+            return ret;
         }
 
         /* Counting original sections */
@@ -3968,8 +4498,14 @@ int cli_scanpe(cli_ctx *ctx)
         if (t >= gp - 10 || cli_readint32(support + t + 6) != 2)
             break;
 
-        if ((sections = (struct cli_exe_section *)cli_max_malloc((sectcnt + 1) * sizeof(struct cli_exe_section))) == NULL) {
-            cli_errmsg("cli_scanpe: FSG: Unable to allocate memory for sections %llu\n", (long long unsigned)((sectcnt + 1) * sizeof(struct cli_exe_section)));
+        if (cli_pe_fsg_section_table_size((size_t)sectcnt + 1, &section_bytes) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PE FSG section table exceeds allocation limits");
+            cli_exe_info_destroy(peinfo);
+            return CL_ERESOURCE;
+        }
+
+        if ((sections = (struct cli_exe_section *)cli_max_malloc(section_bytes)) == NULL) {
+            cli_errmsg("cli_scanpe: FSG: Unable to allocate memory for sections %llu\n", (long long unsigned)section_bytes);
             cli_exe_info_destroy(peinfo);
             return CL_EMEM;
         }
@@ -3978,11 +4514,21 @@ int cli_scanpe(cli_ctx *ctx)
         for (t = 0; t < (uint32_t)sectcnt; t++)
             sections[t + 1].rva = (((support[t * 2] | (support[t * 2 + 1] << 8)) - 2) << 12) - EC32(peinfo->pe_opt.opt32.ImageBase);
 
-        if (!peinfo->sections[i + 1].rsz || !(src = fmap_need_off_once(map, peinfo->sections[i + 1].raw, ssize))) {
+        if (!peinfo->sections[i + 1].rsz) {
+            cli_mark_scan_incomplete(ctx, "PE FSG compressed section has no raw data");
             cli_dbgmsg("cli_scanpe: FSG: Can't read raw data of section %d\n", i);
             cli_exe_info_destroy(peinfo);
             free(sections);
-            return CL_EREAD;
+            return CL_EPARSE;
+        }
+        src = pe_need_window(ctx, map, peinfo->sections[i + 1].raw, ssize, &ret,
+                             "PE FSG compressed section could not be read completely",
+                             "PE FSG compressed section is outside the input map");
+        if (NULL == src) {
+            cli_dbgmsg("cli_scanpe: FSG: Can't read raw data of section %d\n", i);
+            cli_exe_info_destroy(peinfo);
+            free(sections);
+            return ret;
         }
 
         if ((dest = (char *)cli_max_calloc(dsize, sizeof(char))) == NULL) {
@@ -3995,18 +4541,29 @@ int cli_scanpe(cli_ctx *ctx)
         oldep = peinfo->vep + gp + 6 + cli_readint32(src + gp + 2 + oldep);
         cli_dbgmsg("cli_scanpe: FSG: found old EP @%x\n", oldep);
 
+        if (cli_pe_add_u32(ssize, peinfo->sections[i + 1].rva, &fsg_input_size) < 0 || fsg_input_size < newesi) {
+            cli_mark_scan_incomplete(ctx, "PE FSG input coordinate arithmetic overflowed");
+            free(sections);
+            break;
+        }
+        fsg_input_size -= newesi;
+
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "FSG");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "FSG"));
 
         CLI_UNPTEMP("cli_scanpe: FSG", (dest, sections, 0));
-        CLI_UNPRESULTSFSG1("cli_scanpe: FSG", (unfsg_133(src + newesi - peinfo->sections[i + 1].rva, dest, ssize + peinfo->sections[i + 1].rva - newesi, dsize, sections, sectcnt, EC32(peinfo->pe_opt.opt32.ImageBase), oldep, ndesc)), 1, (dest, sections, 0));
+        CLI_UNPRESULTSFSG1("cli_scanpe: FSG", (unfsg_133(src + (newesi - peinfo->sections[i + 1].rva), dest, fsg_input_size, dsize, sections, sectcnt, EC32(peinfo->pe_opt.opt32.ImageBase), oldep, ndesc, ctx)), 1, (dest, sections, 0));
 
         break; /* were done with 1.31 */
     }
 
     if (found && (DCONF & PE_CONF_UPX)) {
         ssize = peinfo->sections[i + 1].rsz;
-        dsize = peinfo->sections[i].vsz + peinfo->sections[i + 1].vsz;
+        if (cli_pe_add_u32(peinfo->sections[i].vsz, peinfo->sections[i + 1].vsz, &dsize) < 0) {
+            cli_mark_scan_incomplete(ctx, "PE UPX output size arithmetic overflowed");
+            cli_exe_info_destroy(peinfo);
+            return CL_EPARSE;
+        }
 
         /*
          * UPX support
@@ -4020,13 +4577,21 @@ int cli_scanpe(cli_ctx *ctx)
         if (ssize <= 0x19 || dsize <= ssize || dsize > CLI_MAX_ALLOCATION) {
             cli_dbgmsg("cli_scanpe: UPX: Size mismatch or dsize too big (ssize: %d, dsize: %d)\n", ssize, dsize);
             cli_exe_info_destroy(peinfo);
-            return CL_CLEAN;
+            return pe_reconcile_status(ctx, cli_merge_scan_status(CL_CLEAN, metadata_status));
         }
 
-        if (!peinfo->sections[i + 1].rsz || !(src = fmap_need_off_once(map, peinfo->sections[i + 1].raw, ssize))) {
+        if (!peinfo->sections[i + 1].rsz) {
+            cli_mark_scan_incomplete(ctx, "PE UPX compressed section has no raw data");
+            cli_exe_info_destroy(peinfo);
+            return CL_EPARSE;
+        }
+        src = pe_need_window(ctx, map, peinfo->sections[i + 1].raw, ssize, &ret,
+                             "PE UPX compressed section could not be read completely",
+                             "PE UPX compressed section is outside the input map");
+        if (NULL == src) {
             cli_dbgmsg("cli_scanpe: UPX: Can't read raw data of section %d\n", i + 1);
             cli_exe_info_destroy(peinfo);
-            return CL_EREAD;
+            return ret;
         }
 
         if ((dest = (char *)cli_max_calloc(dsize + 8192, sizeof(char))) == NULL) {
@@ -4060,11 +4625,11 @@ int cli_scanpe(cli_ctx *ctx)
             }
 
             /* Try skewed first (skew may be zero) */
-            if (upxfn(src + skew, ssize - skew, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - skew) >= 0) {
+            if (upxfn(src + skew, ssize - skew, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - skew, ctx) >= 0) {
                 upx_success = 1;
             }
             /* If skew not successful and non-zero, try no skew */
-            else if (skew && (upxfn(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep) >= 0)) {
+            else if (skew && (upxfn(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, ctx) >= 0)) {
                 upx_success = 1;
             }
 
@@ -4075,7 +4640,7 @@ int cli_scanpe(cli_ctx *ctx)
         }
 
         if (!upx_success && upxfn != upx_inflate2b) {
-            if (upx_inflate2b(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep) == -1 && upx_inflate2b(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15) == -1) {
+            if (upx_inflate2b(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, ctx) == -1 && upx_inflate2b(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15, ctx) == -1) {
 
                 cli_dbgmsg("cli_scanpe: UPX: NRV2B decompressor failed\n");
             } else {
@@ -4085,7 +4650,7 @@ int cli_scanpe(cli_ctx *ctx)
         }
 
         if (!upx_success && upxfn != upx_inflate2d) {
-            if (upx_inflate2d(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep) == -1 && upx_inflate2d(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15) == -1) {
+            if (upx_inflate2d(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, ctx) == -1 && upx_inflate2d(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15, ctx) == -1) {
 
                 cli_dbgmsg("cli_scanpe: UPX: NRV2D decompressor failed\n");
             } else {
@@ -4095,7 +4660,7 @@ int cli_scanpe(cli_ctx *ctx)
         }
 
         if (!upx_success && upxfn != upx_inflate2e) {
-            if (upx_inflate2e(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep) == -1 && upx_inflate2e(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15) == -1) {
+            if (upx_inflate2e(src, ssize, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, ctx) == -1 && upx_inflate2e(src + 0x15, ssize - 0x15, dest, &dsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep - 0x15, ctx) == -1) {
                 cli_dbgmsg("cli_scanpe: UPX: NRV2E decompressor failed\n");
             } else {
                 upx_success = 1;
@@ -4106,30 +4671,32 @@ int cli_scanpe(cli_ctx *ctx)
         if (cli_memstr(UPX_LZMA2, 20, epbuff + 0x2f, 20)) {
             uint32_t strictdsize = cli_readint32(epbuff + 0x21), skew = 0;
             if (ssize > 0x15 && epbuff[0] == '\x60' && epbuff[1] == '\xbe') {
-                // TODO Add EC32
-                skew = cli_readint32(epbuff + 2) - peinfo->sections[i + 1].rva - peinfo->pe_opt.opt32.ImageBase;
-                if (skew != 0x15)
-                    skew = 0;
+                (void)cli_upx_lzma_skew_offset(
+                    EC32(peinfo->pe_opt.opt32.ImageBase),
+                    peinfo->sections[i + 1].rva,
+                    cli_readint32(epbuff + 2), ssize, &skew);
             }
 
             if (strictdsize <= dsize)
-                upx_success = upx_inflatelzma(src + skew, ssize - skew, dest, &strictdsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, 0x20003) >= 0;
+                upx_success = upx_inflatelzma(src + skew, ssize - skew, dest, &strictdsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, 0x20003, ctx) >= 0;
         } else if (cli_memstr(UPX_LZMA1_FIRST, 8, epbuff + 0x39, 8) && cli_memstr(UPX_LZMA1_SECOND, 8, epbuff + 0x45, 8)) {
             uint32_t strictdsize = cli_readint32(epbuff + 0x2b), skew = 0;
             uint32_t properties = cli_readint32(epbuff + 0x41);
             if (ssize > 0x15 && epbuff[0] == '\x60' && epbuff[1] == '\xbe') {
-                // TODO Add EC32
-                skew = cli_readint32(epbuff + 2) - peinfo->sections[i + 1].rva - peinfo->pe_opt.opt32.ImageBase;
-                if (skew != 0x15)
-                    skew = 0;
+                (void)cli_upx_lzma_skew_offset(
+                    EC32(peinfo->pe_opt.opt32.ImageBase),
+                    peinfo->sections[i + 1].rva,
+                    cli_readint32(epbuff + 2), ssize, &skew);
             }
 
             if (strictdsize <= dsize)
-                upx_success = upx_inflatelzma(src + skew, ssize - skew, dest, &strictdsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, properties) >= 0;
+                upx_success = upx_inflatelzma(src + skew, ssize - skew, dest, &strictdsize, peinfo->sections[i].rva, peinfo->sections[i + 1].rva, peinfo->vep, properties, ctx) >= 0;
         }
 
         if (!upx_success) {
             cli_dbgmsg("cli_scanpe: UPX: All decompressors failed\n");
+            cli_mark_scan_incomplete(ctx, "PE UPX decompressor did not complete");
+            ret = cli_merge_scan_status(ret, CL_EUNPACK);
             free(dest);
         }
     }
@@ -4140,28 +4707,38 @@ int cli_scanpe(cli_ctx *ctx)
         CLI_UNPTEMP("cli_scanpe: UPX/FSG", (dest, 0));
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "UPX");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "UPX"));
 
-        if ((unsigned int)write(ndesc, dest, dsize) != dsize) {
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PE UPX/FSG output reached the configured time limit");
+            free(dest);
+            CLI_UNP_RELEASE();
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);
+            free(tempfile);
+            tempfile = NULL;
+            return ret;
+        }
+
+        if (cli_writen(ndesc, dest, (size_t)dsize) != (size_t)dsize) {
             cli_dbgmsg("cli_scanpe: UPX/FSG: Can't write %d bytes\n", dsize);
             cli_mark_scan_incomplete(ctx, "PE UPX/FSG unpacked output could not be written completely");
             free(dest);
-            close(ndesc);
-            if (!ctx->engine->keeptmp && cli_unlink(tempfile))
-                cli_mark_scan_incomplete(ctx, "PE unpacked output temporary file could not be removed");
             CLI_UNP_RELEASE();
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, CL_EWRITE);
             free(tempfile);
-            return CL_EWRITE;
+            tempfile = NULL;
+            return ret;
         }
 
         free(dest);
         if (lseek(ndesc, 0, SEEK_SET) == -1) {
             cli_dbgmsg("cli_scanpe: UPX/FSG: lseek() failed\n");
-            close(ndesc);
-            CLI_TMPUNLK();
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, CL_ESEEK);
             free(tempfile);
+            tempfile = NULL;
             CLI_UNP_RELEASE();
-            return CL_ESEEK;
+            return ret;
         }
 
         if (ctx->engine->keeptmp)
@@ -4174,23 +4751,22 @@ int cli_scanpe(cli_ctx *ctx)
             ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
         CLI_UNP_RELEASE();
         if (CL_SUCCESS != ret) {
-            close(ndesc);
-            CLI_TMPUNLK();
+            ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);
             free(tempfile);
             return ret;
         }
 
-        close(ndesc);
-        CLI_TMPUNLK();
+        ret = cli_pe_cleanup_temp(ctx, &ndesc, &tempfile, ret);
         free(tempfile);
+        tempfile = NULL;
         return ret;
     }
 
     /* Petite */
 
     if (epsize < 200) {
-        cli_exe_info_destroy(peinfo);
-        return CL_CLEAN;
+        cli_mark_scan_incomplete(ctx, "PE Petite inspection requires a larger entry-point read window");
+        goto pe_petite_done;
     }
 
     found = 2;
@@ -4220,8 +4796,6 @@ int cli_scanpe(cli_ctx *ctx)
 
             for (i = 0; i < peinfo->nsections; i++) {
                 if (peinfo->sections[i].raw) {
-                    size_t r_ret;
-
                     if (!peinfo->sections[i].rsz) {
                         cli_mark_scan_incomplete(ctx, "PE Petite section has no raw data");
                         cli_exe_info_destroy(peinfo);
@@ -4229,32 +4803,35 @@ int cli_scanpe(cli_ctx *ctx)
                         return CL_EFORMAT;
                     }
 
-                    if (!CLI_ISCONTAINED(dest, dsize,
-                                         dest + peinfo->sections[i].rva - peinfo->min,
-                                         peinfo->sections[i].ursz)) {
+                    if (peinfo->sections[i].rva < peinfo->min ||
+                        !CLI_ISCONTAINED_0_TO(dsize,
+                                              peinfo->sections[i].rva - peinfo->min,
+                                              peinfo->sections[i].ursz)) {
                         cli_mark_scan_incomplete(ctx, "PE Petite section output range is invalid");
                         cli_exe_info_destroy(peinfo);
                         free(dest);
                         return CL_EFORMAT;
                     }
 
-                    r_ret = fmap_readn(map, dest + peinfo->sections[i].rva - peinfo->min,
-                                       peinfo->sections[i].raw,
-                                       peinfo->sections[i].ursz);
-                    if (r_ret != peinfo->sections[i].ursz) {
-                        cli_mark_scan_incomplete(ctx, "PE Petite section could not be read completely");
+                    ret = pe_readn_full(ctx,
+                                        map,
+                                        dest + (peinfo->sections[i].rva - peinfo->min),
+                                        peinfo->sections[i].raw,
+                                        peinfo->sections[i].ursz,
+                                        "PE Petite section could not be read completely");
+                    if (ret != CL_SUCCESS) {
                         cli_exe_info_destroy(peinfo);
                         free(dest);
-                        return CL_EREAD;
+                        return ret;
                     }
                 }
             }
 
             if (pe_json != NULL)
-                cli_jsonstr(pe_json, "Packer", "Petite");
+                PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "Petite"));
 
             CLI_UNPTEMP("cli_scanpe: Petite", (dest, 0));
-            CLI_UNPRESULTS("Petite", (petite_inflate2x_1to9(dest, peinfo->min, peinfo->max - peinfo->min, peinfo->sections, peinfo->nsections - (found == 1 ? 1 : 0), EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->vep, ndesc, found, peinfo->dirs[2].VirtualAddress, peinfo->dirs[2].Size)), 0, (dest, 0));
+            CLI_UNPRESULTS("Petite", (petite_inflate2x_1to9(dest, peinfo->min, peinfo->max - peinfo->min, peinfo->sections, peinfo->nsections - (found == 1 ? 1 : 0), EC32(peinfo->pe_opt.opt32.ImageBase), peinfo->vep, ndesc, found, peinfo->dirs[2].VirtualAddress, peinfo->dirs[2].Size, ctx)), 0, (dest, 0));
         }
     }
 
@@ -4286,10 +4863,10 @@ int cli_scanpe(cli_ctx *ctx)
         }
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "PEspin");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "PEspin"));
 
         CLI_UNPTEMP("cli_scanpe: PESpin", (spinned, 0));
-        CLI_UNPRESULTS_("cli_scanpe: PEspin", SPINCASE(), (unspin(spinned, fsize, peinfo->sections, peinfo->nsections - 1, peinfo->vep, ndesc, ctx)), 0, (spinned, 0));
+            CLI_UNPRESULTS_("cli_scanpe: PEspin", SPINCASE(), (unspin(spinned, fsize, peinfo->sections, peinfo->nsections - 1, peinfo->vep, ndesc, ctx)), 0, (spinned, 0));
     }
 
     /* yC 1.3 & variants */
@@ -4298,6 +4875,7 @@ int cli_scanpe(cli_ctx *ctx)
 
         uint32_t ecx = 0;
         int16_t offset;
+        size_t yc_code_window_offset;
 
         /* yC 1.3 */
         if (!memcmp(epbuff, "\x55\x8B\xEC\x53\x56\x57\x60\xE8\x00\x00\x00\x00\x5D\x81\xED", 15) &&
@@ -4334,37 +4912,29 @@ int cli_scanpe(cli_ctx *ctx)
 
         if (ecx > 0x800 && ecx < 0x2000 &&
             !memcmp(epbuff + 0x63 + offset, "\xaa\xe2\xcc", 3) &&
-            (fsize >= peinfo->sections[peinfo->nsections - 1].raw + 0xC6 + ecx + offset)) {
+            cli_yc_adjusted_window_offset(peinfo->sections[peinfo->nsections - 1].raw,
+                                          offset, fsize, 0xc6 + (size_t)ecx,
+                                          &yc_code_window_offset) == 0) {
 
             size_t num_alerts;
-            char *spinned;
+            cl_error_t ycs_limit_status = cli_checklimits("cli_scanpe: yC", ctx, fsize, 0, 0);
 
-            CLI_UNPSIZELIMITS("cli_scanpe: yC", fsize);
-
-            if ((spinned = (char *)cli_max_malloc(fsize)) == NULL) {
-                cli_errmsg("cli_scanpe: yC: Unable to allocate memory for spinned %lu\n", (unsigned long)fsize);
-                cli_mark_scan_incomplete(ctx, "yC contiguous working buffer could not be allocated");
+            if (ycs_limit_status != CL_CLEAN) {
+                if (ycs_limit_status != CL_ERESOURCE)
+                    cli_mark_scan_incomplete(ctx, "yC output exceeded configured scan limits");
                 cli_exe_info_destroy(peinfo);
-                return CL_EMEM;
-            }
-
-            if (fmap_readn(map, spinned, 0, fsize) != fsize) {
-                cli_dbgmsg("cli_scanpe: yC: Can't read %lu bytes\n", (unsigned long)fsize);
-                cli_mark_scan_incomplete(ctx, "yC input could not be read completely");
-                free(spinned);
-                cli_exe_info_destroy(peinfo);
-                return CL_EREAD;
+                return ycs_limit_status;
             }
 
             if (pe_json != NULL)
-                cli_jsonstr(pe_json, "Packer", "yC");
+                PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "yC"));
 
             // record number of alerts before unpacking and scanning
             num_alerts = evidence_num_alerts(ctx->this_layer_evidence);
 
             cli_dbgmsg("%d,%d,%d,%d\n", peinfo->nsections - 1, peinfo->e_lfanew, ecx, offset);
-            CLI_UNPTEMP("cli_scanpe: yC", (spinned, 0));
-            CLI_UNPRESULTS("cli_scanpe: yC", (yc_decrypt(ctx, spinned, fsize, peinfo->sections, peinfo->nsections - 1, peinfo->e_lfanew, ndesc, ecx, offset)), 0, (spinned, 0));
+            CLI_UNPTEMP_SIZE("cli_scanpe: yC", fsize, (NULL, NULL));
+            CLI_UNPRESULTS("cli_scanpe: yC", (yc_decrypt(ctx, map, fsize, peinfo->sections, peinfo->nsections - 1, peinfo->e_lfanew, ndesc, &temporary_reserved, ecx, offset)), 0, (NULL, NULL));
 
             // Unpacking may have added new alerts if the bounds-check failed.
             // Compare number of alerts now with number of alerts before unpacking/scanning.
@@ -4397,8 +4967,16 @@ int cli_scanpe(cli_ctx *ctx)
             if (i + 1 == peinfo->nsections)
                 break;
 
-            if (ssize < peinfo->sections[i].rva + peinfo->sections[i].vsz)
-                ssize = peinfo->sections[i].rva + peinfo->sections[i].vsz;
+            {
+                uint32_t section_end;
+                if (cli_pe_add_u32(peinfo->sections[i].rva, peinfo->sections[i].vsz, &section_end) < 0) {
+                    cli_mark_scan_incomplete(ctx, "PE WWPack coordinate arithmetic overflowed");
+                    ssize = 0;
+                    break;
+                }
+                if (ssize < section_end)
+                    ssize = section_end;
+            }
         }
 
         if (!head || !ssize || head > ssize)
@@ -4411,28 +4989,49 @@ int cli_scanpe(cli_ctx *ctx)
             return CL_EMEM;
         }
 
-        if (fmap_readn(map, src, 0, head) != head) {
+        ret = pe_readn_full(ctx,
+                            map,
+                            src,
+                            0,
+                            head,
+                            "PE WWPack header region could not be read completely");
+        if (ret != CL_SUCCESS) {
             cli_dbgmsg("cli_scanpe: WWPack: Can't read %d bytes from headers\n", head);
             free(src);
             cli_exe_info_destroy(peinfo);
-            return CL_EREAD;
+            return ret;
         }
 
         for (i = 0; i < (unsigned int)peinfo->nsections - 1; i++) {
             if (!peinfo->sections[i].rsz)
                 continue;
 
-            if (!CLI_ISCONTAINED(src, ssize, src + peinfo->sections[i].rva, peinfo->sections[i].rsz))
-                break;
+            if (!CLI_ISCONTAINED_0_TO(ssize, peinfo->sections[i].rva, peinfo->sections[i].rsz)) {
+                cli_mark_scan_incomplete(ctx, "PE WWPack section output range is invalid");
+                free(src);
+                cli_exe_info_destroy(peinfo);
+                return CL_EPARSE;
+            }
 
-            if (fmap_readn(map, src + peinfo->sections[i].rva, peinfo->sections[i].raw, peinfo->sections[i].rsz) != peinfo->sections[i].rsz)
-                break;
+            ret = pe_readn_full(ctx,
+                                map,
+                                src + peinfo->sections[i].rva,
+                                peinfo->sections[i].raw,
+                                peinfo->sections[i].rsz,
+                                "PE WWPack section could not be read completely");
+            if (ret != CL_SUCCESS) {
+                free(src);
+                cli_exe_info_destroy(peinfo);
+                return ret;
+            }
         }
 
         if (i + 1 != peinfo->nsections) {
             cli_dbgmsg("cli_scanpe: WWpack: Probably hacked/damaged file.\n");
+            cli_mark_scan_incomplete(ctx, "PE WWPack section reconstruction was incomplete");
             free(src);
-            break;
+            cli_exe_info_destroy(peinfo);
+            return CL_EPARSE;
         }
 
         if ((packer = (uint8_t *)cli_max_calloc(peinfo->sections[peinfo->nsections - 1].rsz, sizeof(char))) == NULL) {
@@ -4441,19 +5040,34 @@ int cli_scanpe(cli_ctx *ctx)
             return CL_EMEM;
         }
 
-        if (!peinfo->sections[peinfo->nsections - 1].rsz || fmap_readn(map, packer, peinfo->sections[peinfo->nsections - 1].raw, peinfo->sections[peinfo->nsections - 1].rsz) != peinfo->sections[peinfo->nsections - 1].rsz) {
+        if (!peinfo->sections[peinfo->nsections - 1].rsz) {
+            cli_dbgmsg("cli_scanpe: WWPack: Can't read %d bytes from wwpack sect\n", peinfo->sections[peinfo->nsections - 1].rsz);
+            cli_mark_scan_incomplete(ctx, "PE WWPack compressed section is empty");
+            free(src);
+            free(packer);
+            cli_exe_info_destroy(peinfo);
+            return CL_EPARSE;
+        }
+
+        ret = pe_readn_full(ctx,
+                            map,
+                            packer,
+                            peinfo->sections[peinfo->nsections - 1].raw,
+                            peinfo->sections[peinfo->nsections - 1].rsz,
+                            "PE WWPack compressed section could not be read completely");
+        if (ret != CL_SUCCESS) {
             cli_dbgmsg("cli_scanpe: WWPack: Can't read %d bytes from wwpack sect\n", peinfo->sections[peinfo->nsections - 1].rsz);
             free(src);
             free(packer);
             cli_exe_info_destroy(peinfo);
-            return CL_EREAD;
+            return ret;
         }
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "WWPack");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "WWPack"));
 
         CLI_UNPTEMP("cli_scanpe: WWPack", (src, packer, 0));
-        CLI_UNPRESULTS("cli_scanpe: WWPack", (wwunpack((uint8_t *)src, ssize, packer, peinfo->sections, peinfo->nsections - 1, peinfo->e_lfanew, ndesc)), 0, (src, packer, 0));
+            CLI_UNPRESULTS("cli_scanpe: WWPack", (wwunpack((uint8_t *)src, ssize, packer, peinfo->sections, peinfo->nsections - 1, peinfo->e_lfanew, ndesc, ctx)), 0, (src, packer, 0));
         break;
     }
 
@@ -4479,9 +5093,16 @@ int cli_scanpe(cli_ctx *ctx)
             break;
         }
         ssize = 0;
-        for (i = 0; i < peinfo->nsections; i++)
-            if (ssize < peinfo->sections[i].rva + peinfo->sections[i].vsz)
-                ssize = peinfo->sections[i].rva + peinfo->sections[i].vsz;
+        for (i = 0; i < peinfo->nsections; i++) {
+            uint32_t section_end;
+            if (cli_pe_add_u32(peinfo->sections[i].rva, peinfo->sections[i].vsz, &section_end) < 0) {
+                cli_mark_scan_incomplete(ctx, "PE Aspack coordinate arithmetic overflowed");
+                ssize = 0;
+                break;
+            }
+            if (ssize < section_end)
+                ssize = section_end;
+        }
 
         if (!ssize)
             break;
@@ -4496,24 +5117,39 @@ int cli_scanpe(cli_ctx *ctx)
             if (!peinfo->sections[i].rsz)
                 continue;
 
-            if (!CLI_ISCONTAINED(src, ssize, src + peinfo->sections[i].rva, peinfo->sections[i].rsz))
-                break;
+            if (!CLI_ISCONTAINED_0_TO(ssize, peinfo->sections[i].rva, peinfo->sections[i].rsz)) {
+                cli_mark_scan_incomplete(ctx, "PE Aspack section output range is invalid");
+                free(src);
+                cli_exe_info_destroy(peinfo);
+                return CL_EPARSE;
+            }
 
-            if (fmap_readn(map, src + peinfo->sections[i].rva, peinfo->sections[i].raw, peinfo->sections[i].rsz) != peinfo->sections[i].rsz)
-                break;
+            ret = pe_readn_full(ctx,
+                                map,
+                                src + peinfo->sections[i].rva,
+                                peinfo->sections[i].raw,
+                                peinfo->sections[i].rsz,
+                                "PE Aspack section could not be read completely");
+            if (ret != CL_SUCCESS) {
+                free(src);
+                cli_exe_info_destroy(peinfo);
+                return ret;
+            }
         }
 
         if (i != peinfo->nsections) {
             cli_dbgmsg("cli_scanpe: Aspack: Probably hacked/damaged Aspack file.\n");
+            cli_mark_scan_incomplete(ctx, "PE Aspack section reconstruction was incomplete");
             free(src);
-            break;
+            cli_exe_info_destroy(peinfo);
+            return CL_EPARSE;
         }
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "Aspack");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "Aspack"));
 
         CLI_UNPTEMP("cli_scanpe: Aspack", (src, 0));
-        CLI_UNPRESULTS("cli_scanpe: Aspack", (unaspack((uint8_t *)src, ssize, peinfo->sections, peinfo->nsections, peinfo->vep - 1, EC32(peinfo->pe_opt.opt32.ImageBase), ndesc, aspack_ver)), 1, (src, 0));
+        CLI_UNPRESULTS("cli_scanpe: Aspack", (unaspack((uint8_t *)src, ssize, peinfo->sections, peinfo->nsections, peinfo->vep - 1, EC32(peinfo->pe_opt.opt32.ImageBase), ndesc, aspack_ver, ctx)), 1, (src, 0));
         break;
     }
 
@@ -4522,17 +5158,25 @@ int cli_scanpe(cli_ctx *ctx)
     while (DCONF & PE_CONF_NSPACK) {
         uint32_t eprva = peinfo->vep;
         uint32_t start_of_stuff, rep = peinfo->ep;
+        uint32_t unpack_result;
         unsigned int nowinldr;
         const char *nbuff;
 
         src = epbuff;
         if (*epbuff == '\xe9') { /* bitched headers */
+            cl_error_t read_status;
+
             eprva = cli_readint32(epbuff + 1) + peinfo->vep + 5;
             if (!(rep = cli_rawaddr(eprva, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size)) && err)
                 break;
 
-            if (!(nbuff = fmap_need_off_once(map, rep, 24)))
-                break;
+            nbuff = pe_need_window(ctx, map, rep, 24, &read_status,
+                                   "PE NsPack entry metadata could not be read completely",
+                                   "PE NsPack entry metadata is outside the input map");
+            if (nbuff == NULL) {
+                cli_exe_info_destroy(peinfo);
+                return read_status;
+            }
 
             src = nbuff;
         }
@@ -4543,12 +5187,18 @@ int cli_scanpe(cli_ctx *ctx)
         nowinldr = 0x54 - cli_readint32(src + 17);
         cli_dbgmsg("cli_scanpe: NsPack: Found *start_of_stuff @delta-%x\n", nowinldr);
 
-        if (!(nbuff = fmap_need_off_once(map, rep - nowinldr, 4)))
-            break;
+        if (!(nbuff = fmap_need_off_once(map, rep - nowinldr, 4))) {
+            pe_mark_scan_incomplete_specific(ctx, "PE NsPack loader metadata could not be read completely");
+            cli_exe_info_destroy(peinfo);
+            return CL_EREAD;
+        }
 
         start_of_stuff = rep + cli_readint32(nbuff);
-        if (!(nbuff = fmap_need_off_once(map, start_of_stuff, 20)))
-            break;
+        if (!(nbuff = fmap_need_off_once(map, start_of_stuff, 20))) {
+            pe_mark_scan_incomplete_specific(ctx, "PE NsPack loader metadata could not be read completely");
+            cli_exe_info_destroy(peinfo);
+            return CL_EREAD;
+        }
 
         src = nbuff;
         if (!cli_readint32(nbuff)) {
@@ -4566,48 +5216,63 @@ int cli_scanpe(cli_ctx *ctx)
 
         if (!(dest = cli_max_malloc(dsize))) {
             cli_errmsg("cli_scanpe: NsPack: Unable to allocate memory for dest %u\n", dsize);
-            break;
+            pe_mark_scan_incomplete_specific(ctx, "PE NsPack output buffer could not be allocated");
+            cli_exe_info_destroy(peinfo);
+            return CL_EMEM;
         }
         /* memset(dest, 0xfc, dsize); */
 
         if (!(src = fmap_need_off(map, start_of_stuff, ssize))) {
+            cli_mark_scan_incomplete(ctx, "PE NsPack compressed data could not be read completely");
             free(dest);
-            break;
+            cli_exe_info_destroy(peinfo);
+            return CL_EREAD;
         }
         /* memset(src, 0x00, ssize); */
 
         eprva += 0x27a;
         if (!(rep = cli_rawaddr(eprva, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size)) && err) {
+            fmap_unneed_off(map, start_of_stuff, ssize);
             free(dest);
             break;
         }
 
         if (!(nbuff = fmap_need_off_once(map, rep, 5))) {
+            fmap_unneed_off(map, start_of_stuff, ssize);
+            cli_mark_scan_incomplete(ctx, "PE NsPack OEP metadata could not be read completely");
             free(dest);
-            break;
+            cli_exe_info_destroy(peinfo);
+            return CL_EREAD;
         }
 
-        fmap_unneed_off(map, start_of_stuff, ssize);
         eprva = eprva + 5 + cli_readint32(nbuff + 1);
         cli_dbgmsg("cli_scanpe: NsPack: OEP = %08x\n", eprva);
 
         if (pe_json != NULL)
-            cli_jsonstr(pe_json, "Packer", "NsPack");
+            PE_RECORD_PACKER_JSON(cli_jsonstr(pe_json, "Packer", "NsPack"));
 
         CLI_UNPTEMP("cli_scanpe: NsPack", (dest, 0));
-        CLI_UNPRESULTS("cli_scanpe: NsPack", (unspack(src, dest, ctx, peinfo->sections[0].rva, EC32(peinfo->pe_opt.opt32.ImageBase), eprva, ndesc)), 0, (dest, 0));
+        /* Keep the bounded source window locked until unspack() has consumed
+         * it. Release it before the result macro because that macro may
+         * return directly on every unpacking outcome. */
+        unpack_result = unspack(src, dest, ctx, peinfo->sections[0].rva, EC32(peinfo->pe_opt.opt32.ImageBase), eprva, ndesc);
+        fmap_unneed_off(map, start_of_stuff, ssize);
+        CLI_UNPRESULTS("cli_scanpe: NsPack", unpack_result, 0, (dest, 0));
         break;
     }
 
+pe_petite_done:
     /* to be continued ... */
 
     /* !!!!!!!!!!!!!!    PACKERS END HERE    !!!!!!!!!!!!!! */
+pe_legacy_unpackers_done:
     ctx->corrupted_input = corrupted_cur;
 
     /* Bytecode BC_PE_UNPACKER hook */
     bc_ctx = cli_bytecode_context_alloc();
     if (!bc_ctx) {
         cli_errmsg("cli_scanpe: can't allocate memory for bc_ctx\n");
+        cli_mark_scan_incomplete(ctx, "PE bytecode unpacker context could not be allocated"); cli_exe_info_destroy(peinfo);
         return CL_EMEM;
     }
 
@@ -4643,8 +5308,11 @@ int cli_scanpe(cli_ctx *ctx)
     if (cli_json_timeout_cycle_check(ctx, &toval) != CL_SUCCESS)
         return CL_ETIMEOUT;
 
-    return CL_SUCCESS;
+    ret = cli_merge_scan_status(ret, metadata_status);
+    return pe_reconcile_status(ctx, ret);
 }
+
+#undef PE_RECORD_PACKER_JSON
 
 cl_error_t cli_pe_targetinfo(cli_ctx *ctx, struct cli_exe_info *peinfo)
 {
@@ -4727,11 +5395,11 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     unsigned int err;
     uint32_t salign, falign;
     size_t fsize;
-    ssize_t at;
+    size_t at;
+    size_t nt_header_offset;
     uint32_t is_dll = 0;
     uint32_t is_exe = 0;
     int native      = 0;
-    size_t read;
     uint32_t temp;
 
     fmap_t *map = NULL;
@@ -4740,33 +5408,76 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     struct json_object *pe_json = NULL;
     char jsonbuf[128];
 
+#define PE_RECORD_HEADER_JSON(call)                                                \
+    do {                                                                            \
+        cl_error_t json_status = (call);                                           \
+        if (json_status != CL_SUCCESS) {                                           \
+            cli_mark_scan_incomplete(ctx, "PE header metadata JSON could not be recorded"); \
+            ret = cli_merge_scan_status(ret, json_status);                         \
+            goto done;                                                              \
+        }                                                                           \
+    } while (0)
+
     if (ctx == NULL) {
         cli_errmsg("cli_peheader: ctx can't be NULL\n");
         ret = CL_EARG;
         goto done;
     }
+    if (peinfo == NULL) {
+        cli_errmsg("cli_peheader: peinfo can't be NULL\n");
+        ret = CL_ENULLARG;
+        goto done;
+    }
 
     map = ctx->fmap;
+    if (map == NULL) {
+        cli_mark_scan_incomplete(ctx, "PE input map is unavailable");
+        ret = CL_EPARSE;
+        goto done;
+    }
+    if (peinfo->offset > map->len) {
+        cli_mark_scan_incomplete(ctx, "PE header offset is outside the input map");
+        ret = CL_EPARSE;
+        goto done;
+    }
 
     if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
         pe_json = get_pe_property(ctx);
+        if (!pe_json) {
+            cli_mark_scan_incomplete(ctx, "PE header metadata JSON could not be recorded");
+            ret = CL_EMEM;
+            goto done;
+        }
     }
 
     fsize = map->len - peinfo->offset;
-    if (fmap_readn(map, &e_magic, peinfo->offset, sizeof(e_magic)) != sizeof(e_magic)) {
+    ret = pe_header_readn_full(ctx, map, &e_magic, peinfo->offset, sizeof(e_magic), CL_ERROR,
+                               "PE DOS signature could not be read completely");
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("cli_peheader: Can't read DOS signature\n");
         goto done;
     }
 
     if (EC16(e_magic) != PE_IMAGE_DOS_SIGNATURE && EC16(e_magic) != PE_IMAGE_DOS_SIGNATURE_OLD) {
         cli_dbgmsg("cli_peheader: Invalid DOS signature\n");
+        ret = CL_EFORMAT;
         goto done;
     }
 
-    if (fmap_readn(map, &(peinfo->e_lfanew), peinfo->offset + 58 + sizeof(e_magic), sizeof(peinfo->e_lfanew)) != sizeof(peinfo->e_lfanew)) {
+    if (cli_pe_add_u64_to_size((uint64_t)peinfo->offset,
+                               UINT64_C(58) + sizeof(e_magic), &at) < 0) {
+        cli_mark_scan_incomplete(ctx, "PE e_lfanew coordinate overflowed");
+        ret = CL_EPARSE;
+        goto done;
+    }
+
+    ret = pe_header_readn_full(ctx, map, &(peinfo->e_lfanew),
+                               at,
+                               sizeof(peinfo->e_lfanew), CL_EFORMAT,
+                               "PE e_lfanew field could not be read completely");
+    if (ret != CL_SUCCESS) {
         /* truncated header? */
         cli_dbgmsg("cli_peheader: Unable to read e_lfanew - truncated header?\n");
-        ret = CL_EFORMAT;
         goto done;
     }
 
@@ -4777,10 +5488,23 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     }
     if (!peinfo->e_lfanew) {
         cli_dbgmsg("cli_peheader: Not a PE file - e_lfanew == 0\n");
+        ret = CL_EFORMAT;
         goto done;
     }
 
-    if (fmap_readn(map, &(peinfo->file_hdr), peinfo->offset + peinfo->e_lfanew, sizeof(struct pe_image_file_hdr)) != sizeof(struct pe_image_file_hdr)) {
+    if (cli_pe_add_u64_to_size((uint64_t)peinfo->offset,
+                               (uint64_t)peinfo->e_lfanew,
+                               &nt_header_offset) < 0) {
+        cli_mark_scan_incomplete(ctx, "PE NT header coordinate overflowed");
+        ret = CL_EPARSE;
+        goto done;
+    }
+
+    ret = pe_header_readn_full(ctx, map, &(peinfo->file_hdr),
+                               nt_header_offset,
+                               sizeof(struct pe_image_file_hdr), CL_ERROR,
+                               "PE NT file header could not be read completely");
+    if (ret != CL_SUCCESS) {
         /* bad information in e_lfanew - probably not a PE file */
         cli_dbgmsg("cli_peheader: Can't read file header\n");
         goto done;
@@ -4790,13 +5514,14 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
 
     if (EC32(file_hdr->Magic) != PE_IMAGE_NT_SIGNATURE) {
         cli_dbgmsg("cli_peheader: Invalid PE signature (probably NE file)\n");
+        ret = CL_EFORMAT;
         goto done;
     }
 
     if (EC16(file_hdr->Characteristics) & 0x2000) {
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON)
-            cli_jsonstr(pe_json, "Type", "DLL");
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "Type", "DLL"));
 
         if (opts & CLI_PEHEADER_OPT_DBG_PRINT_INFO) {
             cli_dbgmsg("File type: DLL\n");
@@ -4806,7 +5531,7 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     } else if (EC16(file_hdr->Characteristics) & 0x0002) {
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON)
-            cli_jsonstr(pe_json, "Type", "EXE");
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "Type", "EXE"));
 
         if (opts & CLI_PEHEADER_OPT_DBG_PRINT_INFO) {
             cli_dbgmsg("File type: Executable\n");
@@ -4939,14 +5664,15 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
             cli_dbgmsg("Machine type: %s\n", archtype);
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON)
-            cli_jsonstr(pe_json, "ArchType", archtype);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "ArchType", archtype));
     }
 
     peinfo->nsections = EC16(file_hdr->NumberOfSections);
     if (peinfo->nsections == 0) {
 
+        ret = CL_EFORMAT;
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-            pe_add_heuristic_property(ctx, "BadNumberOfSections");
+            ret = cli_merge_scan_status(ret, pe_add_heuristic_property(ctx, "BadNumberOfSections"));
         }
 
         if ((opts & CLI_PEHEADER_OPT_DBG_PRINT_INFO) && !ctx->corrupted_input) {
@@ -4954,7 +5680,6 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
                 cli_dbgmsg("cli_peheader: Invalid NumberOfSections (0)\n");
             }
         }
-        ret = CL_EFORMAT;
         goto done;
     }
 
@@ -4968,10 +5693,10 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     }
 
     if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-        cli_jsonint(pe_json, "NumberOfSections", peinfo->nsections);
+        PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "NumberOfSections", peinfo->nsections));
         /* NOTE: the TimeDateStamp value will look like "Wed Dec 31 19:00:00 1969\n" */
-        cli_jsonstr(pe_json, "TimeDateStamp", cli_ctime(&timestamp, timestr, sizeof(timestr)));
-        cli_jsonint(pe_json, "SizeOfOptionalHeader", opt_hdr_size);
+        PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "TimeDateStamp", cli_ctime(&timestamp, timestr, sizeof(timestr))));
+        PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfOptionalHeader", opt_hdr_size));
     }
 
     // Ensure there are enough bytes to cover the full optional header,
@@ -4981,17 +5706,24 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         cli_dbgmsg("cli_peheader: SizeOfOptionalHeader too small\n");
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-            pe_add_heuristic_property(ctx, "BadOptionalHeaderSize");
+            ret = cli_merge_scan_status(ret, pe_add_heuristic_property(ctx, "BadOptionalHeaderSize"));
         }
 
-        ret = CL_EFORMAT;
+        ret = cli_merge_scan_status(ret, CL_EFORMAT);
         goto done;
     }
 
-    at = peinfo->offset + peinfo->e_lfanew + sizeof(struct pe_image_file_hdr);
-    if (fmap_readn(map, &(peinfo->pe_opt.opt32), at, sizeof(struct pe_image_optional_hdr32)) != sizeof(struct pe_image_optional_hdr32)) {
+    if (cli_pe_add_u64_to_size((uint64_t)nt_header_offset,
+                               sizeof(struct pe_image_file_hdr), &at) < 0) {
+        cli_mark_scan_incomplete(ctx, "PE optional-header coordinate overflowed");
+        ret = CL_EPARSE;
+        goto done;
+    }
+    ret = pe_header_readn_full(ctx, map, &(peinfo->pe_opt.opt32), at,
+                               sizeof(struct pe_image_optional_hdr32), CL_EFORMAT,
+                               "PE optional header could not be read completely");
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("cli_peheader: Can't read optional file header\n");
-        ret = CL_EFORMAT;
         goto done;
     }
     stored_opt_hdr_size = sizeof(struct pe_image_optional_hdr32);
@@ -5007,16 +5739,22 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
             cli_dbgmsg("cli_peheader: Incorrect SizeOfOptionalHeader for PE32+\n");
 
             if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-                pe_add_heuristic_property(ctx, "BadOptionalHeaderSizePE32Plus");
+                ret = cli_merge_scan_status(ret, pe_add_heuristic_property(ctx, "BadOptionalHeaderSizePE32Plus"));
             }
 
-            ret = CL_EFORMAT;
+            ret = cli_merge_scan_status(ret, CL_EFORMAT);
             goto done;
         }
 
-        if (fmap_readn(map, (void *)((size_t)&peinfo->pe_opt.opt64 + sizeof(struct pe_image_optional_hdr32)), at, OPT_HDR_SIZE_DIFF) != OPT_HDR_SIZE_DIFF) {
+        ret = pe_header_readn_full(ctx,
+                                   map,
+                                   (void *)((size_t)&peinfo->pe_opt.opt64 + sizeof(struct pe_image_optional_hdr32)),
+                                   at,
+                                   OPT_HDR_SIZE_DIFF,
+                                   CL_EFORMAT,
+                                   "PE PE32+ optional-header extension could not be read completely");
+        if (ret != CL_SUCCESS) {
             cli_dbgmsg("cli_peheader: Can't read additional optional file header bytes\n");
-            ret = CL_EFORMAT;
             goto done;
         }
 
@@ -5049,32 +5787,32 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         }
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-            cli_jsonint(pe_json, "MajorLinkerVersion", opt64->MajorLinkerVersion);
-            cli_jsonint(pe_json, "MinorLinkerVersion", opt64->MinorLinkerVersion);
-            cli_jsonint(pe_json, "SizeOfCode", EC32(opt64->SizeOfCode));
-            cli_jsonint(pe_json, "SizeOfInitializedData", EC32(opt64->SizeOfInitializedData));
-            cli_jsonint(pe_json, "SizeOfUninitializedData", EC32(opt64->SizeOfUninitializedData));
-            cli_jsonint(pe_json, "NumberOfRvaAndSizes", EC32(opt64->NumberOfRvaAndSizes));
-            cli_jsonint(pe_json, "MajorSubsystemVersion", EC16(opt64->MajorSubsystemVersion));
-            cli_jsonint(pe_json, "MinorSubsystemVersion", EC16(opt64->MinorSubsystemVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MajorLinkerVersion", opt64->MajorLinkerVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MinorLinkerVersion", opt64->MinorLinkerVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfCode", EC32(opt64->SizeOfCode)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfInitializedData", EC32(opt64->SizeOfInitializedData)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfUninitializedData", EC32(opt64->SizeOfUninitializedData)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "NumberOfRvaAndSizes", EC32(opt64->NumberOfRvaAndSizes)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MajorSubsystemVersion", EC16(opt64->MajorSubsystemVersion)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MinorSubsystemVersion", EC16(opt64->MinorSubsystemVersion)));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", peinfo->vep);
-            cli_jsonstr(pe_json, "EntryPoint", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "EntryPoint", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt64->BaseOfCode));
-            cli_jsonstr(pe_json, "BaseOfCode", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "BaseOfCode", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt64->SectionAlignment));
-            cli_jsonstr(pe_json, "SectionAlignment", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SectionAlignment", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt64->FileAlignment));
-            cli_jsonstr(pe_json, "FileAlignment", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "FileAlignment", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt64->SizeOfImage));
-            cli_jsonstr(pe_json, "SizeOfImage", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SizeOfImage", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", peinfo->hdr_size);
-            cli_jsonstr(pe_json, "SizeOfHeaders", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SizeOfHeaders", jsonbuf));
         }
 
     } else { /* PE */
@@ -5102,32 +5840,32 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         }
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-            cli_jsonint(pe_json, "MajorLinkerVersion", opt32->MajorLinkerVersion);
-            cli_jsonint(pe_json, "MinorLinkerVersion", opt32->MinorLinkerVersion);
-            cli_jsonint(pe_json, "SizeOfCode", EC32(opt32->SizeOfCode));
-            cli_jsonint(pe_json, "SizeOfInitializedData", EC32(opt32->SizeOfInitializedData));
-            cli_jsonint(pe_json, "SizeOfUninitializedData", EC32(opt32->SizeOfUninitializedData));
-            cli_jsonint(pe_json, "NumberOfRvaAndSizes", EC32(opt32->NumberOfRvaAndSizes));
-            cli_jsonint(pe_json, "MajorSubsystemVersion", EC16(opt32->MajorSubsystemVersion));
-            cli_jsonint(pe_json, "MinorSubsystemVersion", EC16(opt32->MinorSubsystemVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MajorLinkerVersion", opt32->MajorLinkerVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MinorLinkerVersion", opt32->MinorLinkerVersion));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfCode", EC32(opt32->SizeOfCode)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfInitializedData", EC32(opt32->SizeOfInitializedData)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "SizeOfUninitializedData", EC32(opt32->SizeOfUninitializedData)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "NumberOfRvaAndSizes", EC32(opt32->NumberOfRvaAndSizes)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MajorSubsystemVersion", EC16(opt32->MajorSubsystemVersion)));
+            PE_RECORD_HEADER_JSON(cli_jsonint(pe_json, "MinorSubsystemVersion", EC16(opt32->MinorSubsystemVersion)));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", peinfo->vep);
-            cli_jsonstr(pe_json, "EntryPoint", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "EntryPoint", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt32->BaseOfCode));
-            cli_jsonstr(pe_json, "BaseOfCode", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "BaseOfCode", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt32->SectionAlignment));
-            cli_jsonstr(pe_json, "SectionAlignment", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SectionAlignment", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt32->FileAlignment));
-            cli_jsonstr(pe_json, "FileAlignment", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "FileAlignment", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", EC32(opt32->SizeOfImage));
-            cli_jsonstr(pe_json, "SizeOfImage", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SizeOfImage", jsonbuf));
 
             snprintf(jsonbuf, sizeof(jsonbuf), "0x%x", peinfo->hdr_size);
-            cli_jsonstr(pe_json, "SizeOfHeaders", jsonbuf);
+            PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "SizeOfHeaders", jsonbuf));
         }
     }
 
@@ -5188,7 +5926,7 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     }
 
     if (opts & CLI_PEHEADER_OPT_COLLECT_JSON)
-        cli_jsonstr(pe_json, "Subsystem", subsystem);
+        PE_RECORD_HEADER_JSON(cli_jsonstr(pe_json, "Subsystem", subsystem));
 
     if (!native && (!salign || (salign % 0x1000))) {
         cli_dbgmsg("cli_peheader: Bad section alignment\n");
@@ -5235,8 +5973,9 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         goto done;
     }
 
-    read = fmap_readn(map, peinfo->dirs, at, data_dirs_size);
-    if ((read == (size_t)-1) || (read != data_dirs_size)) {
+    ret = pe_header_readn_full(ctx, map, peinfo->dirs, at, data_dirs_size, CL_EFORMAT,
+                               "PE data directories could not be read completely");
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("cli_peheader: Can't read optional file header data dirs\n");
         goto done;
     }
@@ -5284,6 +6023,13 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         goto done;
     }
 
+    peinfo->sections64 = (struct cli_exe_section64 *)cli_max_calloc(peinfo->nsections, sizeof(struct cli_exe_section64));
+    if (!peinfo->sections64) {
+        cli_dbgmsg("cli_peheader: Can't allocate native-width section headers\n");
+        goto done;
+    }
+    peinfo->has_native_coordinates = 1;
+
     section_hdrs = (struct pe_image_section_hdr *)cli_max_calloc(peinfo->nsections, sizeof(struct pe_image_section_hdr));
 
     if (!section_hdrs) {
@@ -5291,10 +6037,15 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         goto done;
     }
 
-    read = fmap_readn(map, section_hdrs, at, peinfo->nsections * sizeof(struct pe_image_section_hdr));
-    if ((read == (size_t)-1) || (read != peinfo->nsections * sizeof(struct pe_image_section_hdr))) {
+    ret = pe_header_readn_full(ctx,
+                               map,
+                               section_hdrs,
+                               at,
+                               peinfo->nsections * sizeof(struct pe_image_section_hdr),
+                               CL_EFORMAT,
+                               "PE section headers could not be read completely");
+    if (ret != CL_SUCCESS) {
         cli_dbgmsg("cli_peheader: Can't read section header - possibly broken PE file\n");
-        ret = CL_EFORMAT;
         goto done;
     }
     at += sizeof(struct pe_image_section_hdr) * peinfo->nsections;
@@ -5320,23 +6071,41 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         struct cli_exe_section *section          = &(peinfo->sections[i]);
         struct pe_image_section_hdr *section_hdr = &(section_hdrs[i]);
         char sname[9];
+        uint64_t section_rva64;
+        uint64_t section_vsz64;
+        uint64_t section_raw64;
+        uint64_t section_rsz64;
+        uint64_t section_urva64;
+        uint64_t section_uvsz64;
+        uint64_t section_uraw64;
+        uint64_t section_ursz64;
+        uint32_t section_rva_end;
 
         // TODO I don't see any documentation that says VirtualAddress and VirtualSize must be aligned
-        section->rva  = PEALIGN(EC32(section_hdr->VirtualAddress), salign);
-        section->vsz  = PESALIGN(EC32(section_hdr->VirtualSize), salign);
-        section->raw  = PEALIGN(EC32(section_hdr->PointerToRawData), falign);
-        section->rsz  = PESALIGN(EC32(section_hdr->SizeOfRawData), falign);
+        section_urva64 = EC32(section_hdr->VirtualAddress);
+        section_uvsz64 = EC32(section_hdr->VirtualSize);
+        section_uraw64 = EC32(section_hdr->PointerToRawData);
+        section_ursz64 = EC32(section_hdr->SizeOfRawData);
+        section_rva64  = cli_pe_align_down_u64(section_urva64, salign);
+        section_vsz64  = cli_pe_align_up_u64(section_uvsz64, salign);
+        section_raw64  = cli_pe_align_down_u64(section_uraw64, falign);
+        section_rsz64  = cli_pe_align_up_u64(section_ursz64, falign);
+
+        section->rva  = (uint32_t)section_rva64;
+        section->vsz  = section_vsz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)section_vsz64;
+        section->raw  = (uint32_t)section_raw64;
+        section->rsz  = section_rsz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)section_rsz64;
         section->chr  = EC32(section_hdr->Characteristics);
-        section->urva = EC32(section_hdr->VirtualAddress); /* Just in case */
-        section->uvsz = EC32(section_hdr->VirtualSize);
-        section->uraw = EC32(section_hdr->PointerToRawData);
-        section->ursz = EC32(section_hdr->SizeOfRawData);
+        section->urva = (uint32_t)section_urva64; /* Just in case */
+        section->uvsz = (uint32_t)section_uvsz64;
+        section->uraw = (uint32_t)section_uraw64;
+        section->ursz = (uint32_t)section_ursz64;
 
         /* First, if a section exists totally outside of a file, remove the
          * section from the list or zero out its size. */
-        if (section->rsz) { /* Don't bother with virtual only sections */
-            if (section->raw >= fsize || section->uraw >= fsize) {
-                cli_dbgmsg("cli_peheader: Broken PE file - Section %zu starts or exists beyond the end of file (Offset@ %lu, Total filesize %lu)\n", section_pe_idx, (unsigned long)section->raw, (unsigned long)fsize);
+        if (section_rsz64) { /* Don't bother with virtual only sections */
+            if (section_raw64 >= fsize || section_uraw64 >= fsize) {
+                cli_dbgmsg("cli_peheader: Broken PE file - Section %zu starts or exists beyond the end of file (Offset@ " STDu64 ", Total filesize %lu)\n", section_pe_idx, section_raw64, (unsigned long)fsize);
 
                 if (opts & CLI_PEHEADER_OPT_REMOVE_MISSING_SECTIONS) {
                     if (peinfo->nsections == 1) {
@@ -5348,6 +6117,9 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
                         memcpy(&(peinfo->sections[j]), &(peinfo->sections[j + 1]), sizeof(struct cli_exe_section));
 
                     for (j = i; j < (size_t)(peinfo->nsections - 1); j++)
+                        memcpy(&(peinfo->sections64[j]), &(peinfo->sections64[j + 1]), sizeof(struct cli_exe_section64));
+
+                    for (j = i; j < (size_t)(peinfo->nsections - 1); j++)
                         memcpy(&section_hdrs[j], &section_hdrs[j + 1], sizeof(struct pe_image_section_hdr));
 
                     peinfo->nsections--;
@@ -5357,29 +6129,36 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
                     continue;
 
                 } else {
+                    section_rsz64  = 0;
+                    section_ursz64 = 0;
                     section->rsz  = 0;
                     section->ursz = 0;
                 }
             } else {
 
                 /* If a section is truncated, adjust its size value */
-                if (!CLI_ISCONTAINED_0_TO(fsize, section->raw, section->rsz)) {
-                    cli_dbgmsg("cli_peheader: PE Section %zu raw+rsz extends past the end of the file by %lu bytes\n", section_pe_idx, (section->raw + section->rsz) - fsize);
-                    section->rsz = fsize - section->raw;
+                if (section_rsz64 > (uint64_t)fsize - section_raw64) {
+                    cli_dbgmsg("cli_peheader: PE Section %zu raw+rsz extends past the end of the file by " STDu64 " bytes\n",
+                               section_pe_idx, section_rsz64 - ((uint64_t)fsize - section_raw64));
+                    section_rsz64 = (uint64_t)fsize - section_raw64;
                 }
 
-                if (!CLI_ISCONTAINED_0_TO(fsize, section->uraw, section->ursz)) {
-                    cli_dbgmsg("cli_peheader: PE Section %zu uraw+ursz extends past the end of the file by %lu bytes\n", section_pe_idx, (section->uraw + section->ursz) - fsize);
-                    section->ursz = fsize - section->uraw;
+                if (section_ursz64 > (uint64_t)fsize - section_uraw64) {
+                    cli_dbgmsg("cli_peheader: PE Section %zu uraw+ursz extends past the end of the file by " STDu64 " bytes\n",
+                               section_pe_idx, section_ursz64 - ((uint64_t)fsize - section_uraw64));
+                    section_ursz64 = (uint64_t)fsize - section_uraw64;
                 }
             }
         }
+
+        section->rsz  = section_rsz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)section_rsz64;
+        section->ursz = section_ursz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)section_ursz64;
 
         strncpy(sname, (char *)section_hdr->Name, 8);
         sname[8] = '\0';
 
         if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-            add_section_info(ctx, &peinfo->sections[i]);
+            PE_RECORD_HEADER_JSON(add_section_info(ctx, &peinfo->sections[i]));
 
             if (cli_json_timeout_cycle_check(ctx, &toval) != CL_SUCCESS) {
                 ret = CL_ETIMEOUT;
@@ -5389,8 +6168,25 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
 
         // TODO Why do we do this
         // TODO Should this be done before we dump the json
-        if (!section->vsz && section->rsz)
-            section->vsz = PESALIGN(section->ursz, salign);
+        if (!section_vsz64 && section_rsz64)
+            section_vsz64 = cli_pe_align_up_u64(section_ursz64, salign);
+
+        if (section_vsz64 > UINT32_MAX || section_rsz64 > UINT32_MAX) {
+            cli_dbgmsg("cli_peheader: Aligned PE section metadata exceeds the legacy 32-bit range; PE-specific legacy analysis will be skipped\n");
+            peinfo->legacy_metadata_incomplete = 1;
+        }
+
+        section->vsz = section_vsz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)section_vsz64;
+
+        peinfo->sections64[i].rva  = section_rva64;
+        peinfo->sections64[i].vsz  = section_vsz64;
+        peinfo->sections64[i].raw  = section_raw64;
+        peinfo->sections64[i].rsz  = section_rsz64;
+        peinfo->sections64[i].chr  = section->chr;
+        peinfo->sections64[i].urva = section_urva64;
+        peinfo->sections64[i].uvsz = section_uvsz64;
+        peinfo->sections64[i].uraw = section_uraw64;
+        peinfo->sections64[i].ursz = section_ursz64;
 
         if (opts & CLI_PEHEADER_OPT_DBG_PRINT_INFO) {
             cli_dbgmsg("Section %zu\n", section_pe_idx);
@@ -5430,12 +6226,22 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
             }
         }
 
-        // TODO should we skip all of these checks if it's an empty
-        // section? Why the exception for uraw?
+        // These are unsigned PE format fields. Older PE-specific code uses
+        // signed-coordinate assumptions, but the native section view can
+        // preserve the values without treating a legal high bit as a broken
+        // header.
         if (section->urva >> 31 || section->uvsz >> 31 || (section->rsz && section->uraw >> 31) || peinfo->sections[i].ursz >> 31) {
-            cli_dbgmsg("cli_peheader: Found PE values with sign bit set\n");
-            ret = CL_EFORMAT;
-            goto done;
+            cli_dbgmsg("cli_peheader: PE section fields exceed legacy signed-coordinate assumptions; PE-specific legacy analysis will be skipped\n");
+            peinfo->legacy_metadata_incomplete = 1;
+        }
+
+        if (section_rva64 > UINT32_MAX || section_rsz64 > UINT32_MAX ||
+            section_rva64 > UINT32_MAX - section_rsz64) {
+            cli_dbgmsg("cli_peheader: PE section RVA extent exceeds the legacy 32-bit coordinate range\n");
+            peinfo->legacy_metadata_incomplete = 1;
+            section_rva_end = UINT32_MAX;
+        } else {
+            section_rva_end = (uint32_t)(section_rva64 + section_rsz64);
         }
 
         if (!i) {
@@ -5448,9 +6254,9 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
             }
 
             peinfo->min = section->rva;
-            peinfo->max = section->rva + section->rsz;
+            peinfo->max = section_rva_end;
         } else {
-            size_t section_end = (size_t)section->raw + (size_t)section->rsz;
+            uint64_t section_end = section_raw64 + section_rsz64;
 
             if (section->urva - peinfo->sections[i - 1].urva != peinfo->sections[i - 1].vsz) { /* No holes, no overlapping, no virtual disorder */
                 cli_dbgmsg("cli_peheader: Virtually misplaced section (wrong order, overlapping, non contiguous)\n");
@@ -5463,35 +6269,56 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
             if (section->rva < peinfo->min)
                 peinfo->min = section->rva;
 
-            if (section->rva + section->rsz > peinfo->max) {
-                peinfo->max = section->rva + section->rsz;
+            if (section_rva_end > peinfo->max) {
+                peinfo->max = section_rva_end;
             }
 
             // TODO This case might be possible, which would lead to us
             // mislabelling the overlay
-            if (section_end > (size_t)peinfo->max) {
+            if (section_end > (uint64_t)peinfo->max) {
                 cli_dbgmsg("cli_peheader: Assumption Violated: Last section end RVA isn't tied to the last section\n");
             }
         }
     }
 
-    ret = cli_pe_calculate_overlay_range(peinfo->sections, peinfo->nsections, fsize,
-                                         &peinfo->overlay_start, &peinfo->overlay_size);
+    ret = cli_pe_calculate_overlay_range64(peinfo->sections64, peinfo->nsections, fsize,
+                                           &peinfo->overlay_start, &peinfo->overlay_size);
     if (CL_SUCCESS != ret) {
         cli_mark_scan_incomplete(ctx, "PE overlay offset is outside the mapped file");
         goto done;
     }
+    /* Section raw coordinates can overlap the section-header table in a
+     * malformed but still scannable PE.  Those already-read header bytes are
+     * not an overlay: handing them to an optional embedded parser can turn a
+     * weak false candidate into a sticky incomplete result.  Keep a genuine
+     * appended overlay visible after the table. */
+    if (at < peinfo->offset || at - peinfo->offset > fsize) {
+        cli_mark_scan_incomplete(ctx, "PE section header range is outside the mapped file");
+        ret = CL_EPARSE;
+        goto done;
+    }
+    if (peinfo->overlay_start < at - peinfo->offset) {
+        peinfo->overlay_start = at - peinfo->offset;
+        peinfo->overlay_size  = fsize - peinfo->overlay_start;
+    }
 
     // NOTE: For DLLs the entrypoint is likely to be zero
     // TODO Should this offset include peinfo->offset?
-    if (!(peinfo->ep = cli_rawaddr(peinfo->vep, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size)) && err) {
+    peinfo->ep64 = cli_rawaddr64(peinfo->vep, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
+    if (!peinfo->ep64 && err) {
         cli_dbgmsg("cli_peheader: Broken PE file - Can't map EntryPoint to a file offset\n");
         ret = CL_EFORMAT;
         goto done;
     }
+    if (peinfo->ep64 <= UINT32_MAX) {
+        peinfo->ep = (uint32_t)peinfo->ep64;
+    } else {
+        peinfo->ep = 0;
+        peinfo->legacy_metadata_incomplete = 1;
+    }
 
     if (opts & CLI_PEHEADER_OPT_COLLECT_JSON) {
-        cli_jsonint(pe_json, "EntryPointOffset", peinfo->ep);
+        PE_RECORD_HEADER_JSON(cli_jsonint64(pe_json, "EntryPointOffset", (int64_t)peinfo->ep64));
 
         if (cli_json_timeout_cycle_check(ctx, &toval) != CL_SUCCESS) {
             ret = CL_ETIMEOUT;
@@ -5500,7 +6327,7 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     }
 
     if (opts & CLI_PEHEADER_OPT_DBG_PRINT_INFO) {
-        cli_dbgmsg("EntryPoint offset: 0x%x (%d)\n", peinfo->ep, peinfo->ep);
+        cli_dbgmsg("EntryPoint offset: 0x" STDx64 "\n", peinfo->ep64);
     }
 
     if (is_dll || peinfo->ndatadirs < 3 || !peinfo->dirs[2].Size)
@@ -5513,6 +6340,7 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         struct vinfo_list vlist;
         const uint8_t *vptr, *baseptr;
         uint32_t rva, res_sz;
+        cl_error_t resource_status;
 
         // TODO This code assumes peinfo->offset == 0, which might not always
         // be the case.
@@ -5521,7 +6349,17 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         }
 
         memset(&vlist, 0, sizeof(vlist));
-        findres(0x10, 0xffffffff, map, peinfo, versioninfo_cb, &vlist);
+        resource_status = findres_ex_ctx(0x10, 0xffffffff, map, peinfo, ctx, versioninfo_cb, &vlist);
+        if (resource_status != CL_SUCCESS) {
+            if (resource_status == CL_EREAD)
+                cli_mark_scan_incomplete(ctx, "PE version resource tree could not be read completely");
+            else if (resource_status == CL_ETIMEOUT)
+                cli_mark_scan_incomplete(ctx, "PE version resource inspection reached the configured time limit");
+            else
+                cli_mark_scan_incomplete(ctx, "PE version resource tree is malformed or out of range");
+            ret = resource_status;
+            goto done;
+        }
         if (!vlist.count)
             break; /* No version_information */
 
@@ -5534,21 +6372,43 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
         for (i = 0; i < vlist.count; i++) { /* enum all version_information res - RESUMABLE */
             cli_dbgmsg("cli_peheader: parsing version info @ rva %x (%zu/%u)\n", vlist.rvas[i], i + 1, vlist.count);
             rva = cli_rawaddr(vlist.rvas[i], peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
-            if (err)
-                continue;
+            if (err) {
+                cli_mark_scan_incomplete(ctx, "PE version resource entry has invalid coordinates");
+                ret = CL_EFORMAT;
+                goto done;
+            }
 
-            if (!(vptr = fmap_need_off_once(map, rva, 16)))
-                continue;
+            if (rva > fsize || 16 > fsize - (size_t)rva) {
+                cli_mark_scan_incomplete(ctx, "PE version resource entry is outside the input map");
+                ret = CL_EFORMAT;
+                goto done;
+            }
+            if (!(vptr = fmap_need_off_once(map, rva, 16))) {
+                cli_mark_scan_incomplete(ctx, "PE version resource entry could not be read completely");
+                ret = CL_EREAD;
+                goto done;
+            }
 
             baseptr = vptr - rva;
             /* parse resource */
             rva    = cli_readint32(vptr);     /* ptr to version_info */
             res_sz = cli_readint32(vptr + 4); /* sizeof(resource) */
             rva    = cli_rawaddr(rva, peinfo->sections, peinfo->nsections, &err, fsize, peinfo->hdr_size);
-            if (err)
-                continue;
-            if (!(vptr = fmap_need_off_once(map, rva, res_sz)))
-                continue;
+            if (err) {
+                cli_mark_scan_incomplete(ctx, "PE version resource data has invalid coordinates");
+                ret = CL_EFORMAT;
+                goto done;
+            }
+            if (!res_sz || rva > fsize || (size_t)res_sz > fsize - (size_t)rva) {
+                cli_mark_scan_incomplete(ctx, "PE version resource data is outside the input map");
+                ret = CL_EFORMAT;
+                goto done;
+            }
+            if (!(vptr = fmap_need_off_once(map, rva, res_sz))) {
+                cli_mark_scan_incomplete(ctx, "PE version resource data could not be read completely");
+                ret = CL_EREAD;
+                goto done;
+            }
 
             while (res_sz > 4) { /* look for version_info - NOT RESUMABLE (expecting exactly one versioninfo) */
                 uint32_t vinfo_sz, vinfo_val_sz, got_varfileinfo = 0;
@@ -5698,6 +6558,10 @@ cl_error_t cli_peheader(cli_ctx *ctx, struct cli_exe_info *peinfo, uint32_t opts
     peinfo->is_dll = is_dll;
 
     ret = CL_SUCCESS;
+    if (peinfo->legacy_metadata_incomplete) {
+        cli_mark_scan_incomplete(ctx, "PE coordinates exceed the legacy 32-bit metadata ABI");
+        ret = CL_EPARSE;
+    }
 
 done:
     /* In the fail case, peinfo will get destroyed by the caller */
@@ -5709,13 +6573,47 @@ done:
     return ret;
 }
 
+#undef PE_RECORD_HEADER_JSON
+
 // TODO We should sort based on VirtualAddress instead, since PointerToRawData
 // will be zero for sections where SizeOfRawData is zero.  This also aligns
 // with what tools like pefile do.
 static int sort_sects(const void *first, const void *second)
 {
     const struct cli_exe_section *a = first, *b = second;
-    return (a->raw - b->raw);
+
+    if (a->raw < b->raw)
+        return -1;
+    if (a->raw > b->raw)
+        return 1;
+    return 0;
+}
+
+cl_error_t cli_pe_calculate_overlay_range64(const struct cli_exe_section64 *sections, uint16_t nsections, size_t file_size, size_t *overlay_start, size_t *overlay_size)
+{
+    size_t end = 0;
+    uint16_t i;
+
+    if ((0 != nsections && NULL == sections) || NULL == overlay_start || NULL == overlay_size)
+        return CL_ENULLARG;
+
+    for (i = 0; i < nsections; i++) {
+        uint64_t section_end64;
+        size_t section_end;
+
+        section_end64 = (uint64_t)sections[i].raw + (uint64_t)sections[i].rsz;
+        if (section_end64 > (uint64_t)SIZE_MAX)
+            return CL_EFORMAT;
+        section_end = (size_t)section_end64;
+        if (section_end > file_size)
+            return CL_EFORMAT;
+        if (section_end > end)
+            end = section_end;
+    }
+
+    *overlay_start = end;
+    *overlay_size  = file_size - end;
+    return CL_SUCCESS;
 }
 
 cl_error_t cli_pe_calculate_overlay_range(const struct cli_exe_section *sections, uint16_t nsections, size_t file_size, size_t *overlay_start, size_t *overlay_size)
@@ -5766,7 +6664,7 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
     size_t hlen;
     unsigned int i;
     size_t fsize;
-    fmap_t *map   = ctx->fmap;
+    fmap_t *map;
     void *hashctx = NULL;
     struct pe_certificate_hdr cert_hdr;
     struct cli_mapped_region *regions = NULL;
@@ -5779,6 +6677,17 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
 
     char *source      = NULL;
     size_t source_len = 0;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "PE input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (ctx->engine == NULL)
+        return CL_ENULLARG;
+
+    map = ctx->fmap;
 
     // If Authenticode parsing has been disabled via DCONF or an engine
     // option, then don't continue on.
@@ -5808,10 +6717,13 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
     // the section hashes), bail out if we don't have any Authenticode hashes
     // loaded from .cat files. The value 2 in these calls is the sentinel value
     // for the 'PE' .cat Authenticode hash file type.
-    if (sec_dir_size < 8 &&
+    if (sec_dir_size == 0 &&
         !cli_hm_have_size(ctx->engine->hm_fp, CLI_HASH_SHA1, 2) &&
         !cli_hm_have_size(ctx->engine->hm_fp, CLI_HASH_SHA2_256, 2)) {
-        ret = CL_BREAK;
+        /* No certificate or catalog hash is a lack of trust evidence, not an
+         * application abort. Preserve the caller's normal scan path so
+         * embedded SFX content is still admitted and inspected. */
+        ret = CL_EVERIFY;
         goto finish;
     }
     fsize = map->len;
@@ -5888,6 +6800,8 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
 
         if ((size_t)sec_dir_size < sizeof(cert_hdr)) {
             cli_dbgmsg("cli_check_auth_header: authenticode data is shorter than its header\n");
+            cli_mark_scan_incomplete(ctx, "Authenticode certificate header is truncated");
+            ret = CL_EPARSE;
             goto finish;
         }
 
@@ -5905,8 +6819,19 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
 
         // Parse the security directory header
 
-        if (fmap_readn(map, &cert_hdr, sec_dir_offset, sizeof(cert_hdr)) != sizeof(cert_hdr)) {
-            goto finish;
+        {
+            size_t cert_hdr_read = fmap_readn_full(map, &cert_hdr, sec_dir_offset, sizeof(cert_hdr));
+
+            if (cert_hdr_read != sizeof(cert_hdr)) {
+                if (cert_hdr_read == (size_t)-1) {
+                    cli_mark_scan_incomplete(ctx, "Authenticode certificate header could not be read completely");
+                    ret = CL_EREAD;
+                } else {
+                    cli_mark_scan_incomplete(ctx, "Authenticode certificate header is truncated");
+                    ret = CL_EPARSE;
+                }
+                goto finish;
+            }
         }
 
         if (EC16(cert_hdr.revision) != WIN_CERT_REV_2) {
@@ -5943,6 +6868,12 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
             goto finish;
         } else if (CL_VIRUS == ret) {
             // A block list rule hit - don't continue on to check hm_fp for a match
+            goto finish;
+        } else if (CL_EVERIFY != ret) {
+            /* A confirmed certificate table that could not be parsed or
+             * verified operationally is not a catalog-verification miss.
+             * Preserve the concrete failure instead of continuing into a
+             * possibly clean-looking catalog path. */
             goto finish;
         }
 
@@ -5989,7 +6920,12 @@ cl_error_t cli_check_auth_header(cli_ctx *ctx, struct cli_exe_info *peinfo)
             goto finish;
         }
 
-        cl_finish_hash(hashctx, authsha);
+        if (cl_finish_hash(hashctx, authsha) != 0) {
+            hashctx = NULL;
+            cli_mark_scan_incomplete(ctx, "Authenticode catalog hash could not be finalized completely");
+            ret = CL_EREAD;
+            goto finish;
+        }
         hashctx = NULL;
 
         if (cli_hm_scan(authsha, 2, NULL, ctx->engine->hm_fp, hashtype) == CL_VIRUS) {
@@ -6071,6 +7007,7 @@ cl_error_t cli_genhash_pe(cli_ctx *ctx, unsigned int class, cli_hash_type_t type
     uint8_t *hashset[CLI_HASH_AVAIL_TYPES] = {NULL};
     bool genhash[CLI_HASH_AVAIL_TYPES]     = {false};
     int hlen                               = 0;
+    cl_error_t result                      = CL_SUCCESS;
 
     if (hashes) {
         hashes->sections = NULL;
@@ -6091,6 +7028,12 @@ cl_error_t cli_genhash_pe(cli_ctx *ctx, unsigned int class, cli_hash_type_t type
     if (cli_peheader(ctx, peinfo, CLI_PEHEADER_OPT_NONE) != CL_SUCCESS) {
         cli_exe_info_destroy(peinfo);
         return CL_EFORMAT;
+    }
+
+    if (peinfo->legacy_metadata_incomplete) {
+        cli_mark_scan_incomplete(ctx, "PE section metadata exceeds the legacy 32-bit ABI");
+        cli_exe_info_destroy(peinfo);
+        return CL_EPARSE;
     }
 
     cli_qsort(peinfo->sections, peinfo->nsections, sizeof(*(peinfo->sections)), sort_sects);
@@ -6168,6 +7111,8 @@ cl_error_t cli_genhash_pe(cli_ctx *ctx, unsigned int class, cli_hash_type_t type
             }
         } else {
             cli_dbgmsg("Imphash: failed to generate hash for import table (%d)\n", ret);
+            if (ret != CL_BREAK)
+                result = ret;
         }
     } else {
         cli_dbgmsg("cli_genhash_pe: unknown pe genhash class: %u\n", class);
@@ -6175,5 +7120,5 @@ cl_error_t cli_genhash_pe(cli_ctx *ctx, unsigned int class, cli_hash_type_t type
 
     free(hash);
     cli_exe_info_destroy(peinfo);
-    return CL_SUCCESS;
+    return result;
 }

@@ -229,12 +229,11 @@ typedef enum {
      */
     JPEG_MARKER_SEGMENT_EOI_END_OF_IMAGE = 0xD9,
 
-    /* Entropy-encoded (aka compressed) data markers.
-     *
-     * These aren't referenced since we don't parse the image data.
-     */
+    /* Entropy-encoded (aka compressed) data markers consumed while
+     * traversing scan data. */
     JPEG_MARKER_NOT_A_MARKER_0x00 = 0x00,
     JPEG_MARKER_NOT_A_MARKER_0xFF = 0xFF,
+    JPEG_MARKER_ENTROPY_TEM       = 0x01,
 
     /* Reset entropy-markers are inserted every r macroblocks, where r is the restart interval set by a DRI marker.
      * Not used if there was no DRI segment-marker.
@@ -254,6 +253,16 @@ typedef enum {
 
 static cl_error_t jpeg_parse_error(cli_ctx *ctx, const char *reason);
 
+#define JPEG_ENTROPY_READ_SIZE (8U * 1024U)
+
+static size_t jpeg_readn(fmap_t *map, void *dst, size_t at, size_t len)
+{
+    if (at > map->len || len > map->len - at)
+        return 0;
+
+    return fmap_readn(map, dst, at, len);
+}
+
 static cl_error_t jpeg_read_status(cli_ctx *ctx, size_t bytes_read, size_t expected, const char *reason)
 {
     if (bytes_read == expected)
@@ -265,7 +274,93 @@ static cl_error_t jpeg_read_status(cli_ctx *ctx, size_t bytes_read, size_t expec
     return jpeg_parse_error(ctx, reason);
 }
 
-static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off)
+static cl_error_t jpeg_read_segment_probe(cli_ctx *ctx, size_t offset, size_t segment_end,
+                                          void *dst, size_t length, const char *reason)
+{
+    size_t bytes_read;
+
+    if (offset > segment_end || length > segment_end - offset)
+        return CL_BREAK;
+
+    bytes_read = jpeg_readn(ctx->fmap, dst, offset, length);
+    if (bytes_read == length)
+        return CL_SUCCESS;
+    if (bytes_read == (size_t)-1)
+        return jpeg_read_status(ctx, bytes_read, length, reason);
+    return jpeg_parse_error(ctx, reason);
+}
+
+static cl_error_t jpeg_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
+static cl_error_t jpeg_find_next_entropy_marker(cli_ctx *ctx, size_t *offset)
+{
+    uint8_t buffer[JPEG_ENTROPY_READ_SIZE];
+    size_t cursor;
+    size_t marker_start = 0;
+    bool saw_marker_prefix = false;
+
+    if (ctx == NULL || ctx->fmap == NULL || offset == NULL)
+        return CL_ENULLARG;
+
+    cursor = *offset;
+    while (cursor < ctx->fmap->len) {
+        cl_error_t status;
+        size_t chunk = MIN(sizeof(buffer), ctx->fmap->len - cursor);
+        size_t bytes_read;
+        size_t i;
+
+        status = jpeg_checktimelimit(ctx, "JPEG entropy traversal reached the configured time limit");
+        if (status != CL_SUCCESS)
+            return status;
+
+        bytes_read = jpeg_readn(ctx->fmap, buffer, cursor, chunk);
+        if (bytes_read != chunk) {
+            cli_mark_scan_incomplete(ctx, "JPEG entropy-coded data could not be read completely");
+            return CL_EREAD;
+        }
+
+        for (i = 0; i < chunk; i++) {
+            uint8_t byte = buffer[i];
+
+            if (!saw_marker_prefix) {
+                if (byte == JPEG_MARKER_NOT_A_MARKER_0xFF) {
+                    marker_start      = cursor + i;
+                    saw_marker_prefix = true;
+                }
+                continue;
+            }
+
+            if (byte == JPEG_MARKER_NOT_A_MARKER_0x00) {
+                saw_marker_prefix = false;
+                continue;
+            }
+            if (byte == JPEG_MARKER_NOT_A_MARKER_0xFF)
+                continue;
+            if ((byte >= JPEG_MARKER_ENTROPY_RST0_RESET && byte <= JPEG_MARKER_ENTROPY_RST7_RESET) ||
+                byte == JPEG_MARKER_ENTROPY_TEM) {
+                saw_marker_prefix = false;
+                continue;
+            }
+
+            *offset = marker_start;
+            return CL_SUCCESS;
+        }
+
+        cursor += chunk;
+    }
+
+    return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.EntropyDataEndedBeforeEOI");
+}
+
+static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off, size_t segment_end)
 {
     cl_error_t retval;
     const unsigned char *buf;
@@ -273,23 +368,28 @@ static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off)
     uint8_t nlength, id[2];
     uint32_t raw_size;
     uint64_t size;
+    size_t resource_end;
     size_t offset = *off;
     fmap_t *map   = ctx->fmap;
 
-    /* Reaching the exact end means that the resource list has ended. Any
-     * bytes still inside the map must contain a complete resource header; a
-     * failed fmap read here is not an ordinary end-of-list condition. */
-    if (offset > map->len || offset == map->len) {
-        return (offset == map->len)
-                   ? CL_BREAK
-                   : jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceHeader");
-    }
-    if (map->len - offset < 4 + 2 + 1)
+    retval = jpeg_checktimelimit(ctx, "JPEG Photoshop-resource traversal reached the configured time limit");
+    if (retval != CL_SUCCESS)
+        return retval;
+
+    /* Reaching the exact segment end means that the resource list has ended.
+     * Any bytes still inside the segment must contain a complete resource
+     * header; bytes in later JPEG segments are not Photoshop resources. */
+    if (segment_end > map->len || offset > segment_end)
+        return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceHeader");
+    if (offset == segment_end)
+        return CL_BREAK;
+    if (segment_end - offset < 4 + 2 + 1)
         return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceHeader");
 
     if (!(buf = fmap_need_off_once(map, offset, 4 + 2 + 1))) {
         cli_dbgmsg("read bim failed\n");
-        return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceRead");
+        return jpeg_read_status(ctx, (size_t)-1, 4 + 2 + 1,
+                                "Heuristics.Broken.Media.JPEG.PhotoshopResourceRead");
     }
     if (memcmp(buf, "8BIM", 4) != 0) {
         cli_dbgmsg("missed 8bim\n");
@@ -301,15 +401,15 @@ static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off)
     cli_dbgmsg("ID: 0x%.2x%.2x\n", id[0], id[1]);
     nlength = buf[6];
     ntmp    = nlength + ((((uint16_t)nlength) + 1) & 0x01);
-    if ((size_t)ntmp > map->len - offset - (4 + 2 + 1))
+    if ((size_t)ntmp > segment_end - offset - (4 + 2 + 1))
         return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceName");
     offset += 4 + 2 + 1 + ntmp;
 
-    if (offset > map->len || map->len - offset < sizeof(raw_size)) {
+    if (offset > segment_end || segment_end - offset < sizeof(raw_size)) {
         return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceSize");
     }
     {
-        size_t bytes_read = fmap_readn(map, &raw_size, offset, sizeof(raw_size));
+        size_t bytes_read = jpeg_readn(map, &raw_size, offset, sizeof(raw_size));
         if (bytes_read != sizeof(raw_size))
             return jpeg_read_status(ctx, bytes_read, sizeof(raw_size),
                                     "Heuristics.Broken.Media.JPEG.PhotoshopResourceSize");
@@ -322,11 +422,12 @@ static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off)
         size++;
     }
 
-    if (offset > map->len || map->len - offset < sizeof(raw_size) ||
-        size > (uint64_t)(map->len - offset - sizeof(raw_size)))
+    if (offset > segment_end || segment_end - offset < sizeof(raw_size) ||
+        size > (uint64_t)(segment_end - offset - sizeof(raw_size)))
         return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceData");
 
-    *off = offset + sizeof(raw_size) + (size_t)size;
+    resource_end = offset + sizeof(raw_size) + (size_t)size;
+    *off        = resource_end;
     /* Is it a thumbnail image: 0x0409 or 0x040c */
     if ((id[0] == 0x04) && ((id[1] == 0x09) || (id[1] == 0x0c))) {
         /* Yes */
@@ -336,11 +437,21 @@ static cl_error_t jpeg_check_photoshop_8bim(cli_ctx *ctx, size_t *off)
         return CL_CLEAN;
     }
 
-    /* Jump past header */
+    /* Jump past the thumbnail header. */
+    if (size < 28)
+        return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceData");
     offset += 4 + 28;
+    if (offset > resource_end)
+        return jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.PhotoshopResourceData");
+    if (offset == resource_end)
+        return CL_CLEAN;
 
     /* Scan the thumbnail JPEG */
-    retval = cli_magic_scan_nested_fmap_type(map, offset, 0, ctx, CL_TYPE_JPEG,
+    if (ctx->engine == NULL) {
+        cli_mark_scan_incomplete(ctx, "JPEG thumbnail scan requires an owning engine");
+        return CL_ENULLARG;
+    }
+    retval = cli_magic_scan_nested_fmap_type(map, offset, resource_end - offset, ctx, CL_TYPE_JPEG,
                                              "photoshop-thumbnail", LAYER_ATTRIBUTES_NONE);
 
     return retval;
@@ -362,39 +473,57 @@ static cl_error_t jpeg_parse_error(cli_ctx *ctx, const char *reason)
 cl_error_t cli_parsejpeg(cli_ctx *ctx)
 {
     cl_error_t status = CL_SUCCESS;
+    cl_error_t probe_status;
 
     fmap_t *map          = NULL;
     jpeg_marker_t marker = JPEG_MARKER_NOT_A_MARKER_0x00, prev_marker, prev_segment = JPEG_MARKER_NOT_A_MARKER_0x00;
     uint8_t buff[50]; /* 50 should be sufficient for now */
     uint16_t len_u16;
     size_t offset = 0;
-    unsigned int i, len, segment = 0;
+    unsigned int i, len;
+    uint64_t segment = 0;
     bool found_comment = false;
     bool found_app     = false;
+    bool found_scan    = false;
 
-    uint32_t num_JFIF  = 0;
-    uint32_t num_Exif  = 0;
-    uint32_t num_SPIFF = 0;
+    uint64_t num_JFIF  = 0;
+    uint64_t num_Exif  = 0;
+    uint64_t num_SPIFF = 0;
 
     cli_dbgmsg("in cli_parsejpeg()\n");
 
     if (NULL == ctx) {
         cli_dbgmsg("passed context was NULL\n");
-        status = CL_EARG;
+        status = CL_ENULLARG;
         goto done;
     }
     map = ctx->fmap;
+    if (map == NULL) {
+        status = jpeg_parse_error(ctx, "JPEG input map is unavailable");
+        goto done;
+    }
+
+    status = jpeg_checktimelimit(ctx, "JPEG inspection reached the configured time limit");
+    if (status != CL_SUCCESS)
+        goto done;
 
     {
-        size_t bytes_read = fmap_readn(map, buff, offset, 4);
+        size_t bytes_read = jpeg_readn(map, buff, offset, 4);
         if (bytes_read != 4) {
             if (bytes_read == (size_t)-1) {
                 status = jpeg_read_status(ctx, bytes_read, 4,
                                            "Heuristics.Broken.Media.JPEG.CantReadHeader");
                 goto done;
             }
-            if ((map->len >= 3) && (fmap_readn(map, buff, offset, 3) == 3) &&
-                !memcmp(buff, "\xff\xd8\xff", 3)) {
+            if (map->len >= 2) {
+                bytes_read = jpeg_readn(map, buff, offset, 2);
+                if (bytes_read == (size_t)-1) {
+                    status = jpeg_read_status(ctx, bytes_read, 2,
+                                               "Heuristics.Broken.Media.JPEG.CantReadHeader");
+                    goto done;
+                }
+            }
+            if ((bytes_read == 2) && !memcmp(buff, "\xff\xd8", 2)) {
                 status = jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.TruncatedHeader");
             }
             goto done;
@@ -410,14 +539,18 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
     }
 
     while (1) {
-        status = cli_checktimelimit(ctx);
+        status = jpeg_checktimelimit(ctx, "JPEG segment traversal reached the configured time limit");
         if (status != CL_SUCCESS)
             goto done;
+        if (offset == map->len) {
+            status = jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.EndedBeforeEOI");
+            goto done;
+        }
         segment++;
         prev_marker = JPEG_MARKER_NOT_A_MARKER_0x00;
         for (i = 0; offset < map->len && i < 16; i++) {
             uint8_t marker_u8;
-            size_t bytes_read = fmap_readn(map, &marker_u8, offset, sizeof(marker_u8));
+            size_t bytes_read = jpeg_readn(map, &marker_u8, offset, sizeof(marker_u8));
             if (bytes_read == sizeof(marker_u8)) {
                 offset += sizeof(marker_u8);
             } else {
@@ -434,10 +567,10 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
         }
         if (i == 16) {
             if (SCAN_HEURISTIC_BROKEN_MEDIA) {
-                cli_warnmsg("JPEG: Spurious bytes before segment %u\n", segment);
+                cli_warnmsg("JPEG: Spurious bytes before segment " STDu64 "\n", segment);
                 status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.SpuriousBytesBeforeSegment");
             } else {
-                cli_dbgmsg("Spurious bytes before segment %u\n", segment);
+                cli_dbgmsg("Spurious bytes before segment " STDu64 "\n", segment);
             }
             goto done;
         }
@@ -448,7 +581,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
          * Checking here because the exploit PoC will fail our length check, below.
          */
         if (JPEG_MARKER_SEGMENT_COM_COMMENT == marker) {
-            if (fmap_readn(map, buff, offset, 2) == 2) {
+            size_t exploit_probe_read = jpeg_readn(map, buff, offset, 2);
+
+            if (exploit_probe_read == (size_t)-1) {
+                status = jpeg_read_status(ctx, exploit_probe_read, 2,
+                                           "Heuristics.Broken.Media.JPEG.ExploitProbeRead");
+                goto done;
+            }
+            if (exploit_probe_read == 2) {
                 if (buff[0] == 0x00) {
                     if ((buff[1] == 0x00) || (buff[1] == 0x01)) {
                         /* Found exploit */
@@ -459,8 +599,15 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
             }
         }
 
+        if (JPEG_MARKER_SEGMENT_EOI_END_OF_IMAGE == marker) {
+            cli_dbgmsg(" End of Image (EOI) segment marker\n");
+            if (!found_scan)
+                status = jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.NoImages");
+            goto done;
+        }
+
         {
-            size_t bytes_read = fmap_readn(map, &len_u16, offset, sizeof(len_u16));
+            size_t bytes_read = jpeg_readn(map, &len_u16, offset, sizeof(len_u16));
             if (bytes_read != sizeof(len_u16)) {
                 cli_errmsg("JPEG: Failed to read the segment size, file corrupted?\n");
                 status = jpeg_read_status(ctx, bytes_read, sizeof(len_u16),
@@ -469,7 +616,7 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
             }
         }
         len = (unsigned int)be16_to_host(len_u16);
-        cli_dbgmsg("segment[%d] = 0x%02x, Length %u\n", segment, marker, len);
+        cli_dbgmsg("segment[" STDu64 "] = 0x%02x, Length %u\n", segment, marker, len);
 
         if (len < 2) {
             cli_warnmsg("JPEG: Invalid segment size\n");
@@ -488,7 +635,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 /*
                  * JFIF, maybe
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("JFIF") + 1) == strlen("JFIF") + 1) &&
+                probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                        strlen("JFIF") + 1,
+                                                        "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                    status = probe_status;
+                    goto done;
+                }
+                if (probe_status == CL_SUCCESS &&
                     (0 == memcmp(buff, "JFIF\0", strlen("JFIF") + 1))) {
                     /* Found a JFIF marker */
                     cli_dbgmsg(" JFIF application marker\n");
@@ -496,7 +650,8 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                     if (SCAN_HEURISTIC_BROKEN_MEDIA) {
                         if (found_app && num_JFIF > 0) {
                             cli_warnmsg("JPEG: Duplicate Application Marker found (JFIF)\n");
-                            cli_warnmsg("JPEG: Already observed JFIF: %d, Exif: %d, SPIFF: %d\n", num_JFIF, num_Exif, num_SPIFF);
+                            cli_warnmsg("JPEG: Already observed JFIF: " STDu64 ", Exif: " STDu64 ", SPIFF: " STDu64 "\n",
+                                        num_JFIF, num_Exif, num_SPIFF);
                             status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.JFIFdupAppMarker");
                             goto done;
                         }
@@ -507,8 +662,9 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                             /* The JFIF segment is technically required to appear first, though it has been observed
                              * appearing in segment 2 in functional images when segment 1 is a comment or an Exif segment.
                              * If segment 1 wasn't a comment or Exif, then the file structure is unusual. */
-                            cli_warnmsg("JPEG: JFIF marker at wrong position, found in segment # %d\n", segment);
-                            cli_warnmsg("JPEG: Already observed JFIF: %d, Exif: %d, SPIFF: %d\n", num_JFIF, num_Exif, num_SPIFF);
+                            cli_warnmsg("JPEG: JFIF marker at wrong position, found in segment # " STDu64 "\n", segment);
+                            cli_warnmsg("JPEG: Already observed JFIF: " STDu64 ", Exif: " STDu64 ", SPIFF: " STDu64 "\n",
+                                        num_JFIF, num_Exif, num_SPIFF);
                             status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.JFIFmarkerBadPosition");
                             goto done;
                         }
@@ -531,7 +687,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 /*
                  * Exif, or maybe XMP data
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("Exif") + 2) == strlen("Exif") + 2) &&
+                probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                        strlen("Exif") + 2,
+                                                        "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                    status = probe_status;
+                    goto done;
+                }
+                if (probe_status == CL_SUCCESS &&
                     (0 == memcmp(buff, "Exif\0\0", strlen("Exif") + 2))) {
                     /* Found an Exif marker */
                     cli_dbgmsg(" Exif application marker\n");
@@ -539,7 +702,8 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                     if (SCAN_HEURISTIC_BROKEN_MEDIA) {
                         if (found_app && (num_Exif > 0 || num_SPIFF > 0)) {
                             cli_warnmsg("JPEG: Duplicate Application Marker found (Exif)\n");
-                            cli_warnmsg("JPEG: Already observed JFIF: %d, Exif: %d, SPIFF: %d\n", num_JFIF, num_Exif, num_SPIFF);
+                            cli_warnmsg("JPEG: Already observed JFIF: " STDu64 ", Exif: " STDu64 ", SPIFF: " STDu64 "\n",
+                                        num_JFIF, num_Exif, num_SPIFF);
                             status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.ExifDupAppMarker");
                             goto done;
                         }
@@ -557,7 +721,16 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                     }
                     found_app = true;
                     num_Exif += 1;
-                } else if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("http://")) == strlen("http://")) &&
+                } else {
+                    probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                            strlen("http://"),
+                                                            "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                    if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                        status = probe_status;
+                        goto done;
+                    }
+                }
+                if (probe_status == CL_SUCCESS &&
                            (0 == memcmp(buff, "http://", strlen("http://")))) {
                     cli_dbgmsg(" XMP metadata\n");
                     found_comment = true;
@@ -570,7 +743,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 /*
                  * ICC Profile
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("ICC_PROFILE") + 2) == strlen("ICC_PROFILE") + 2) &&
+                probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                        strlen("ICC_PROFILE") + 2,
+                                                        "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                    status = probe_status;
+                    goto done;
+                }
+                if (probe_status == CL_SUCCESS &&
                     (0 == memcmp(buff, "ICC_PROFILE\0", strlen("ICC_PROFILE") + 1))) {
                     /* Found ICC Profile Chunk. Let's print out the chunk #, which follows "ICC_PROFILE\0"... */
                     uint8_t chunk_no = buff[strlen("ICC_PROFILE") + 1];
@@ -584,7 +764,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 /*
                  * SPIFF
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("SPIFF") + 1) == strlen("SPIFF") + 1) &&
+                probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                        strlen("SPIFF") + 1,
+                                                        "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                    status = probe_status;
+                    goto done;
+                }
+                if (probe_status == CL_SUCCESS &&
                     (0 == memcmp(buff, "SPIFF\0", strlen("SPIFF") + 1))) {
                     /* Found SPIFF application marker */
                     cli_dbgmsg(" SPIFF application marker\n");
@@ -592,7 +779,8 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                     if (SCAN_HEURISTIC_BROKEN_MEDIA) {
                         if (found_app) {
                             cli_warnmsg("JPEG: Duplicate Application Marker found (SPIFF)\n");
-                            cli_warnmsg("JPEG: Already observed JFIF: %d, Exif: %d, SPIFF: %d\n", num_JFIF, num_Exif, num_SPIFF);
+                            cli_warnmsg("JPEG: Already observed JFIF: " STDu64 ", Exif: " STDu64 ", SPIFF: " STDu64 "\n",
+                                        num_JFIF, num_Exif, num_SPIFF);
                             status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.SPIFFdupAppMarker");
                             goto done;
                         }
@@ -619,25 +807,47 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                  * Check for Photoshop information
                  * Example file to test with: 2c5883a964917aa54c8b3e2c70dabf0a7b06ba8c21bcbaf6f1c19501be9d9196
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("Photoshop 3.0") + 1) == strlen("Photoshop 3.0") + 1) &&
-                    (0 == memcmp(buff, "Photoshop 3.0\0", strlen("Photoshop 3.0") + 1))) {
-                    /* Found a Photoshop file */
-                    size_t photoshop_data_offset = offset - len + sizeof(len_u16) + strlen("Photoshop 3.0") + 1;
-                    size_t old_offset;
+                {
+                    const size_t photoshop_marker_length = strlen("Photoshop 3.0") + 1;
+                    size_t photoshop_marker_read        = 0;
 
-                    cli_dbgmsg("Found Photoshop segment\n");
-                    do {
-                        old_offset = photoshop_data_offset;
-                        status     = jpeg_check_photoshop_8bim(ctx, &photoshop_data_offset);
-                        if (photoshop_data_offset <= old_offset)
-                            break;
-                    } while (status == CL_CLEAN);
-
-                    if (status == CL_BREAK) {
-                        status = CL_CLEAN;
+                    /* Do not inspect beyond this segment while deciding
+                     * whether its optional payload is Photoshop data. Once
+                     * the segment range is admitted, a failed in-range fmap
+                     * callback is an operational read failure, not an
+                     * unfamiliar application marker. */
+                    if ((size_t)len >= sizeof(len_u16) + photoshop_marker_length) {
+                        photoshop_marker_read = jpeg_readn(map, buff, offset - len + sizeof(len_u16),
+                                                           photoshop_marker_length);
+                        if (photoshop_marker_read == (size_t)-1) {
+                            status = jpeg_read_status(ctx, photoshop_marker_read, photoshop_marker_length,
+                                                      "Heuristics.Broken.Media.JPEG.PhotoshopMarkerRead");
+                            goto done;
+                        }
                     }
-                } else {
-                    cli_dbgmsg(" Unfamiliar use of application marker: 0x%02x\n", marker);
+
+                    if (photoshop_marker_read == photoshop_marker_length &&
+                        (0 == memcmp(buff, "Photoshop 3.0\0", photoshop_marker_length))) {
+                        /* Found a Photoshop file */
+                        size_t photoshop_data_offset = offset - len + sizeof(len_u16) + photoshop_marker_length;
+                        size_t old_offset;
+
+                        cli_dbgmsg("Found Photoshop segment\n");
+                        do {
+                            old_offset = photoshop_data_offset;
+                            status     = jpeg_check_photoshop_8bim(ctx, &photoshop_data_offset, offset);
+                            if (photoshop_data_offset <= old_offset)
+                                break;
+                        } while (status == CL_CLEAN);
+
+                        if (status == CL_BREAK) {
+                            status = CL_CLEAN;
+                        }
+                        if (status != CL_SUCCESS)
+                            goto done;
+                    } else {
+                        cli_dbgmsg(" Unfamiliar use of application marker: 0x%02x\n", marker);
+                    }
                 }
                 found_comment = true;
                 break;
@@ -646,7 +856,14 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 /*
                  * Adobe RGB, probably
                  */
-                if ((fmap_readn(map, buff, offset - len + sizeof(len_u16), strlen("Adobe") + 1) == strlen("Adobe") + 1) &&
+                probe_status = jpeg_read_segment_probe(ctx, offset - len + sizeof(len_u16), offset, buff,
+                                                        strlen("Adobe") + 1,
+                                                        "Heuristics.Broken.Media.JPEG.ApplicationMarkerRead");
+                if (probe_status != CL_SUCCESS && probe_status != CL_BREAK) {
+                    status = probe_status;
+                    goto done;
+                }
+                if (probe_status == CL_SUCCESS &&
                     (0 == memcmp(buff, "Adobe\0", strlen("Adobe") + 1))) {
                     cli_dbgmsg(" AdobeRGB application marker\n");
                 } else {
@@ -708,25 +925,36 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
                 goto done;
 
             case JPEG_MARKER_SEGMENT_SOS_START_OF_SCAN: /* SOS */
+                {
+                    uint8_t components;
+                    size_t scan_header_offset = offset - len + sizeof(len_u16);
+                    size_t expected_length;
+
+                    probe_status = jpeg_read_segment_probe(ctx, scan_header_offset, offset,
+                                                            &components, sizeof(components),
+                                                            "Heuristics.Broken.Media.JPEG.ScanHeaderRead");
+                    if (probe_status != CL_SUCCESS) {
+                        status = (probe_status == CL_BREAK)
+                                     ? jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.InvalidScanHeader")
+                                     : probe_status;
+                        goto done;
+                    }
+                    expected_length = 6U + 2U * (size_t)components;
+                    if (components == 0 || (size_t)len != expected_length) {
+                        status = jpeg_parse_error(ctx, "Heuristics.Broken.Media.JPEG.InvalidScanHeader");
+                        goto done;
+                    }
+                }
                 cli_dbgmsg(" Start of Scan (SOS) segment marker\n");
                 if (!found_app) {
                     cli_dbgmsg(" Found the Start-of-Scan segment without identifying the JPEG application type.\n");
                 }
-                /* What follows would be scan data (compressed image data),
-                 * parsing is not presently required for validation purposes
-                 * so we'll just call it quits. */
-                goto done;
-
-            case JPEG_MARKER_SEGMENT_EOI_END_OF_IMAGE: /* EOI (End of Image) */
-                cli_dbgmsg(" End of Image (EOI) segment marker\n");
-                /*
-                 * We shouldn't reach this marker because we exit out when we hit the Start of Scan marker.
-                 */
-                if (SCAN_HEURISTIC_BROKEN_MEDIA) {
-                    cli_warnmsg("JPEG: No image in jpeg\n");
-                    status = cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Media.JPEG.NoImages");
-                }
-                goto done;
+                found_scan = true;
+                status     = jpeg_find_next_entropy_marker(ctx, &offset);
+                if (status != CL_SUCCESS)
+                    goto done;
+                prev_segment = marker;
+                continue;
 
             case JPEG_MARKER_SEGMENT_COM_COMMENT: /* COM (comment) */
                 cli_dbgmsg(" Comment (COM) segment marker\n");
@@ -757,5 +985,8 @@ cl_error_t cli_parsejpeg(cli_ctx *ctx)
     }
 
 done:
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
+
     return status;
 }

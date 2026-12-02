@@ -17,7 +17,7 @@ limitations under the License.
 #ifndef YR_EXEC_H
 #define YR_EXEC_H
 
-#if REAL_YARA
+#if defined(REAL_YARA) && REAL_YARA
 #include <yara/hash.h>
 #include <yara/scan.h>
 #include <yara/types.h>
@@ -85,9 +85,12 @@ limitations under the License.
 #define OP_MATCHES        54
 #define OP_IMPORT         55
 
+/* The bundled executor receives one contiguous code page per rule. */
+#define YARA_MAX_INSTRUCTION_STREAM_SIZE 65536U
+
 
 int yr_execute_code(
-#if REAL_YARA
+#if defined(REAL_YARA) && REAL_YARA
     YR_RULES* rules,
 #else
     struct cli_ac_lsig * aclsig,

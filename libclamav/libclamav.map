@@ -82,6 +82,7 @@ CLAMAV_PUBLIC {
     cl_scan_report_get_limits;
     cl_scan_report_get_reason;
     cl_scan_report_get_last_alert;
+    cl_scan_report_get_last_alert_offset;
     cl_scan_report_get_target;
     cl_scan_report_get_file_type;
     cl_scan_report_to_json;
@@ -272,6 +273,9 @@ CLAMAV_PRIVATE {
     cli_unrar_peek_file_header;
     cli_unrar_extract_file;
     cli_unrar_skip_file;
+    cli_unrar_extract_file_ex;
+    cli_unrar_skip_file_ex;
+    cli_unrar_close_ex;
     cli_unrar_close;
     have_rar;
     have_clamjit;
@@ -369,12 +373,40 @@ CLAMAV_PRIVATE {
     cli_scan_result_should_halt;
     cli_scan_report_create;
     cli_scan_report_finish;
+    cli_scan_report_set_fallback_details;
+    cli_scan_report_set_root_size;
     cli_scan_report_set_target;
+    cli_scan_report_note_post_scan_failure;
+    cli_scan_report_note_required_cleanup_failure;
     cli_scan_report_merge;
     cli_scan_reserve_temporary;
     cli_scan_release_temporary;
+    cli_scan_reserve_contiguous;
+    cli_scan_release_contiguous;
+    cli_mark_scan_incomplete;
     cli_magic_scan_desc_type_reserved;
+    cli_scanfile_ex2_with_temporary_bytes;
     cli_scandesc_ex2_with_temporary_bytes;
+    /* Private shared-library bridge for the explicit consumed-RAM CLI. */
+    /* Exact internal worker bridge; NOT a public generic embedding API. */
+    fmap_consumed_worker_begin;
+    fmap_consumed_worker_quarantine;
+    fmap_consumed_worker_end;
+    cli_scan_consumed_ram_ex2;
+    cli_scan_consumed_ram_profile_ex2;
+    fmap_close_consumed_ram;
+    roi_take_fd;
+    roi_take_fd_sealed;
+    roi_check_domain_fd;
+    roi_take_fd_domain;
+    roi_check_domain_health;
+    roi_fd_check_kernel_seals;
+    roi_close;
+    cli_ram_residency_configure_owned;
+    cli_ram_residency_observe;
+    cli_ram_residency_is_terminal;
+    cli_ram_residency_terminal_snapshot;
+    cli_scan_report_capture_ram_residency;
     cli_matchmeta;
     cli_cvdunpack_and_verify;
     cli_cvdverify;

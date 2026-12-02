@@ -18,6 +18,10 @@ limitations under the License.
 #include <assert.h>
 #include <time.h>
 
+#ifndef REAL_YARA
+#define REAL_YARA 0
+#endif
+
 #if REAL_YARA
 #include <yara/exec.h>
 #include <yara/limits.h>
@@ -60,12 +64,23 @@ typedef struct _YR_MATCH
 
 #define push(x)  \
     do { \
-      if (sp < STACK_SIZE) stack[sp++] = (x); \
+      if (sp < STACK_SIZE) stack[sp++] = (int64_t)(x); \
       else return ERROR_EXEC_STACK_OVERFLOW; \
     } while(0)
 
 
-#define pop(x)  x = stack[--sp]
+#define pop(x)  \
+    do { \
+      if (sp <= 0) return ERROR_EXEC_STACK_OVERFLOW; \
+      (x) = stack[--sp]; \
+    } while(0)
+
+
+#define check_mem_index(x)  \
+    do { \
+      if ((x) < 0 || (uint64_t)(x) >= (uint64_t)MEM_SIZE) \
+        return ERROR_EXEC_STACK_OVERFLOW; \
+    } while(0)
 
 
 #define operation(operator, op1, op2) \
@@ -95,6 +110,13 @@ typedef struct _YR_MATCH
 #else
 #define YARA_READ_ERROR ((int64_t)0xFFFABADAFABADAFE)
 
+int64_t read_uint8_t(fmap_t *fmap, size_t offset);
+int64_t read_uint16_t(fmap_t *fmap, size_t offset);
+int64_t read_uint32_t(fmap_t *fmap, size_t offset);
+int64_t read_int8_t(fmap_t *fmap, size_t offset);
+int64_t read_int16_t(fmap_t *fmap, size_t offset);
+int64_t read_int32_t(fmap_t *fmap, size_t offset);
+
 static const void *yara_need_value(fmap_t *fmap, size_t offset, size_t length, int *read_error)
 {
     const void *data;
@@ -116,15 +138,18 @@ static const void *yara_need_value(fmap_t *fmap, size_t offset, size_t length, i
 #define function_read(type) \
     int64_t read_##type(fmap_t * fmap, size_t offset) \
     { \
+      type value;                                                         \
       const void *data = yara_need_value(fmap, offset, sizeof(type), NULL); \
       if (!data)                                                           \
           return UNDEFINED;                                                \
-      return *((type *) data);                                             \
+      memcpy(&value, data, sizeof(value));                                 \
+      return (int64_t)value;                                                \
     }                                                                      \
     static int64_t read_##type##_context(YR_SCAN_CONTEXT * context, size_t offset) \
     {                                                                       \
       int read_error = 0;                                                   \
       const void *data;                                                      \
+      type value;                                                            \
       if (context == NULL)                                                   \
           return YARA_READ_ERROR;                                           \
       data = yara_need_value(context->fmap, offset, sizeof(type), &read_error); \
@@ -132,7 +157,8 @@ static const void *yara_need_value(fmap_t *fmap, size_t offset, size_t length, i
           return YARA_READ_ERROR;                                           \
       if (!data)                                                             \
           return UNDEFINED;                                                  \
-      return *((type *) data);                                               \
+      memcpy(&value, data, sizeof(value));                                   \
+      return (int64_t)value;                                                  \
     };
 #endif
 
@@ -157,6 +183,7 @@ int yr_execute_code(
   int64_t r1;
   int64_t r2;
   int64_t r3;
+  uint64_t pointer_value;
   int64_t mem[MEM_SIZE];
   int64_t stack[STACK_SIZE];
   int64_t args[MAX_FUNCTION_ARGS];
@@ -184,8 +211,8 @@ int yr_execute_code(
 
   uint32_t i_u32;
   int64_t i_i64;
-  int found;
-  int count;
+  size_t found;
+  size_t count;
   int result = -1;
   int cycle = 0;
 #if !REAL_YARA
@@ -195,23 +222,27 @@ int yr_execute_code(
   int tidx = yr_get_tidx();
 #else
 
-  cli_dbgmsg("yara_exec: beginning execution for lsig %u (%s)\n", aclsig->id, aclsig->virname);
+  cli_dbgmsg_no_inline("yara_exec: beginning execution for lsig %u (%s)\n", aclsig->id, aclsig->virname);
 #endif
 
   #ifdef PROFILING_ENABLED
   clock_t start = clock();
   #endif
 
+  /* The compiler normally emits CLEAR_M for every local, but malformed or
+   * partially loaded bytecode must not expose uninitialized VM state. */
+  memset(mem, 0, sizeof(mem));
+
   while(1)
   {
-    cli_dbgmsg("yara_exec: executing %d\n", *ip);
+    cli_dbgmsg_no_inline("yara_exec: executing %d\n", *ip);
     switch(*ip)
     {
       case OP_HALT:
         // When the halt instruction is reached the stack
         // should be empty.
         if (sp != 0) {
-          cli_dbgmsg("error executing yara rule, stack should be empty when halt instruction reached\n");
+          cli_dbgmsg_no_inline("error executing yara rule, stack should be empty when halt instruction reached\n");
           return CL_EPARSE;
         }
 #if REAL_YARA
@@ -235,12 +266,14 @@ int yr_execute_code(
       case OP_CLEAR_M:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         mem[r1] = 0;
         break;
 
       case OP_ADD_M:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         pop(r2);
         mem[r1] += r2;
         break;
@@ -248,24 +281,28 @@ int yr_execute_code(
       case OP_INCR_M:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         mem[r1]++;
         break;
 
       case OP_PUSH_M:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         push(mem[r1]);
         break;
 
       case OP_POP_M:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         pop(mem[r1]);
         break;
 
       case OP_SWAPUNDEF:
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
+        check_mem_index(r1);
         pop(r2);
         if (r2 != UNDEFINED)
           push(r2);
@@ -279,7 +316,8 @@ int yr_execute_code(
 
         if (r1 != UNDEFINED)
         {
-          ip = *(uint8_t**)(ip + 1);
+          memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+          ip = UINT64_TO_PTR(uint8_t*, pointer_value);
           // ip will be incremented at the end of the loop,
           // decrement it here to compensate.
           ip--;
@@ -298,7 +336,8 @@ int yr_execute_code(
 
         if (r1 <= r2)
         {
-          ip = *(uint8_t**)(ip + 1);
+          memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+          ip = UINT64_TO_PTR(uint8_t*, pointer_value);
           // ip will be incremented at the end of the loop,
           // decrement it here to compensate.
           ip--;
@@ -426,13 +465,23 @@ int yr_execute_code(
       case OP_DIV:
         pop(r2);
         pop(r1);
-        push(operation(/, r1, r2));
+        if (IS_UNDEFINED(r1) || IS_UNDEFINED(r2))
+          push(UNDEFINED);
+        else if (r2 == 0 || (r1 == INT64_MIN && r2 == -1))
+          return CL_EPARSE;
+        else
+          push(r1 / r2);
         break;
 
       case OP_MOD:
         pop(r2);
         pop(r1);
-        push(operation(%, r1, r2));
+        if (IS_UNDEFINED(r1) || IS_UNDEFINED(r2))
+          push(UNDEFINED);
+        else if (r2 == 0 || (r1 == INT64_MIN && r2 == -1))
+          return CL_EPARSE;
+        else
+          push(r1 % r2);
         break;
 
       case OP_NEG:
@@ -443,13 +492,23 @@ int yr_execute_code(
       case OP_SHR:
         pop(r2);
         pop(r1);
-        push(operation(>>, r1, r2));
+        if (IS_UNDEFINED(r1) || IS_UNDEFINED(r2))
+          push(UNDEFINED);
+        else if (r2 < 0 || r2 >= (int64_t)(sizeof(r1) * 8))
+          return CL_EPARSE;
+        else
+          push(r1 >> r2);
         break;
 
       case OP_SHL:
         pop(r2);
         pop(r1);
-        push(operation(<<, r1, r2));
+        if (IS_UNDEFINED(r1) || IS_UNDEFINED(r2))
+          push(UNDEFINED);
+        else if (r2 < 0 || r2 >= (int64_t)(sizeof(r1) * 8))
+          return CL_EPARSE;
+        else
+          push((int64_t)((uint64_t)r1 << r2));
         break;
 
       case OP_XOR:
@@ -459,7 +518,8 @@ int yr_execute_code(
         break;
 
       case OP_PUSH_RULE:
-        rule = *(YR_RULE**)(ip + 1);
+        memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+        rule = UINT64_TO_PTR(YR_RULE*, pointer_value);
         ip += sizeof(uint64_t);
 #if REAL_YARA
         push(rule->t_flags[tidx] & RULE_TFLAGS_MATCH ? 1 : 0);
@@ -470,7 +530,8 @@ int yr_execute_code(
 
       case OP_MATCH_RULE:
         pop(r1);
-        rule = *(YR_RULE**)(ip + 1);
+        memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+        rule = UINT64_TO_PTR(YR_RULE*, pointer_value);
         ip += sizeof(uint64_t);
 
         if (!IS_UNDEFINED(r1) && r1)
@@ -490,7 +551,8 @@ int yr_execute_code(
         break;
 
       case OP_OBJ_LOAD:
-        identifier = *(char**)(ip + 1);
+        memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+        identifier = UINT64_TO_PTR(char*, pointer_value);
         ip += sizeof(uint64_t);
 
         object = (YR_OBJECT*) yr_hash_table_lookup(
@@ -506,7 +568,8 @@ int yr_execute_code(
       case OP_OBJ_FIELD:
         pop(r1);
 
-        identifier = *(char**)(ip + 1);
+        memcpy(&pointer_value, ip + 1, sizeof(pointer_value));
+        identifier = UINT64_TO_PTR(char*, pointer_value);
         ip += sizeof(uint64_t);
 
         if (IS_UNDEFINED(r1))
@@ -582,6 +645,9 @@ int yr_execute_code(
         memcpy(&r1, ip + 1, sizeof(uint64_t));
         ip += sizeof(uint64_t);
 
+        if (r1 < 0 || r1 > MAX_FUNCTION_ARGS || sp < r1 + 1)
+          return ERROR_EXEC_STACK_OVERFLOW;
+
         // pop arguments from stack and copy them to args array
 
         while (r1 > 0)
@@ -649,12 +715,12 @@ int yr_execute_code(
             if (ss_matches != NULL) {
                 offs = ss_matches->offsets;
                 for (i_u32 = 0; i_u32 < ss_matches->next; i_u32++) {
-                    if (offs[i_u32] == r1) {
+                    if (r1 >= 0 && offs[i_u32] == (uint64_t)r1) {
                         push(1);
                         found = 1;
                         break;
                     }
-                    if (r1 < offs[i_u32])
+                    if (r1 < 0 || (uint64_t)r1 < offs[i_u32])
                         break;
                 }
             }
@@ -703,13 +769,14 @@ int yr_execute_code(
             if (ss_matches != NULL) {
                 offs = ss_matches->offsets;
                 for (i_u32 = 0; i_u32 < ss_matches->next; i_u32++) {
-                    if (offs[i_u32] >= r1 &&
-                        offs[i_u32] <= r2) {
+                    if (r2 >= 0 &&
+                        (r1 < 0 || offs[i_u32] >= (uint64_t)r1) &&
+                        offs[i_u32] <= (uint64_t)r2) {
                         push(1);
                         found = TRUE;
                         break;
                     }
-                    if (r2 < offs[i_u32])
+                    if (r2 < 0 || (uint64_t)r2 < offs[i_u32])
                         break;
                 }
             }
@@ -796,7 +863,7 @@ int yr_execute_code(
         while (r1 != UNDEFINED)
         {
           string = UINT64_TO_PTR(YR_STRING*, r1);
-          lsig_id = string->subsig_id;
+          lsig_id = (uint32_t)string->subsig_id;
           if (acdata->lsigsuboff_first[aclsig->id][lsig_id] != CLI_OFF_NONE64)
             found++;
           count++;
@@ -807,7 +874,7 @@ int yr_execute_code(
         pop(r2);
 
         if (r2 != UNDEFINED)
-          push(found >= r2 ? 1 : 0);
+          push(r2 < 0 || found >= (size_t)r2 ? 1 : 0);
         else
           push(found >= count ? 1 : 0);
 
@@ -854,7 +921,7 @@ int yr_execute_code(
 #else
       case OP_INT8:
         pop(r1);
-        r1 = read_int8_t_context(context, r1);
+          r1 = read_int8_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -862,7 +929,7 @@ int yr_execute_code(
 
       case OP_INT16:
         pop(r1);
-        r1 = read_int16_t_context(context, r1);
+          r1 = read_int16_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -870,7 +937,7 @@ int yr_execute_code(
 
       case OP_INT32:
         pop(r1);
-        r1 = read_int32_t_context(context, r1);
+          r1 = read_int32_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -878,7 +945,7 @@ int yr_execute_code(
 
       case OP_UINT8:
         pop(r1);
-        r1 = read_uint8_t_context(context, r1);
+          r1 = read_uint8_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -886,7 +953,7 @@ int yr_execute_code(
 
       case OP_UINT16:
         pop(r1);
-        r1 = read_uint16_t_context(context, r1);
+          r1 = read_uint16_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -894,7 +961,7 @@ int yr_execute_code(
 
       case OP_UINT32:
         pop(r1);
-        r1 = read_uint32_t_context(context, r1);
+          r1 = read_uint32_t_context(context, (size_t)r1);
         if (r1 == YARA_READ_ERROR)
           return CL_EREAD;
         push(r1);
@@ -949,8 +1016,8 @@ int yr_execute_code(
         break;
 
       default:
-        // Unknown instruction, this shouldn't happen.
-        assert(FALSE);
+        cli_dbgmsg_no_inline("yara_exec: unknown YARA opcode %u\n", (unsigned int)*ip);
+        return CL_EPARSE;
     }
 
     if (timeout > 0)  // timeout == 0 means no timeout

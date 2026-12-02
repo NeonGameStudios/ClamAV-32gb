@@ -61,6 +61,24 @@
 #define PEALIGN(o, a) (((a)) ? (((o) / (a)) * (a)) : (o))
 #define PESALIGN(o, a) (((a)) ? (((o) / (a) + ((o) % (a) != 0)) * (a)) : (o))
 
+static int mew_lzma_checktimelimit(struct lzmastate *p)
+{
+    if (p->ctx == NULL)
+        return 0;
+
+    p->ticks++;
+    if (p->ticks < 4096)
+        return 0;
+
+    p->ticks = 0;
+    if (cli_checktimelimit(p->ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(p->ctx, "MEW LZMA decompression reached the configured time limit");
+        return 1;
+    }
+
+    return 0;
+}
+
 /* modifies all parameters */
 /* northfox does this shitty way,
  * this should be done with just a bswap
@@ -103,6 +121,10 @@ static const char *lzma_bswap_4861dc(struct lzmastate *p, const char *old_edx)
 static uint32_t lzma_486248(struct lzmastate *p, const char **old_ecx, char *src, uint32_t size)
 {
     uint32_t loc_esi, loc_edi, loc_eax, loc_ecx, ret;
+
+    if (mew_lzma_checktimelimit(p))
+        return 0xffffffff;
+
     if (!CLI_ISCONTAINED(src, size, *old_ecx, 4) || !CLI_ISCONTAINED(src, size, p->p0, 1))
         return 0xffffffff;
     loc_esi = p->p1;
@@ -164,6 +186,8 @@ static uint32_t lzma_48635C(uint8_t znaczek, const char **old_ecx, struct lzmast
     loc_ebx = ret | 2;
 
     while (loc_esi == ret) {
+        if (mew_lzma_checktimelimit(p))
+            return 0xffffffff;
         if (loc_ebx >= 0x100) {
             ret     = (ret & 0xffffff00) | (loc_ebx & 0xff);
             *retval = ret;
@@ -180,6 +204,8 @@ static uint32_t lzma_48635C(uint8_t znaczek, const char **old_ecx, struct lzmast
     }
     loc_esi = 0x100;
     while (loc_ebx < loc_esi) {
+        if (mew_lzma_checktimelimit(p))
+            return 0xffffffff;
         loc_ebx += loc_ebx;
         *old_ecx = loc_edi + loc_ebx;
         if ((ret = lzma_486248(p, old_ecx, src, size)) == 0xffffffff)
@@ -203,6 +229,8 @@ static uint32_t lzma_4862e0(struct lzmastate *p, const char **old_ecx, uint32_t 
         /* loc_4862f1 */
         stack_ecx = loc_ebx;
         do {
+            if (mew_lzma_checktimelimit(p))
+                return 0xffffffff;
             loc_esi  = ret + ret;
             *old_ecx = loc_edi + loc_esi;
             if ((ret = lzma_486248(p, old_ecx, src, size)) == 0xffffffff)
@@ -274,6 +302,8 @@ static uint32_t lzma_486204(struct lzmastate *p, uint32_t old_edx, uint32_t *ret
         /* loc_4866212 */
         loc_ebx = old_edx;
         do {
+            if (mew_lzma_checktimelimit(p))
+                return 0xffffffff;
             loc_esi >>= 1;
             loc_eax <<= 1;
             if (loc_edi >= loc_esi) {
@@ -317,6 +347,8 @@ static uint32_t lzma_48631a(struct lzmastate *p, const char **old_ecx, uint32_t 
     }
 
     do {
+        if (mew_lzma_checktimelimit(p))
+            return 0xffffffff;
         loc_esi  = *old_edx + *old_edx;
         *old_ecx = loc_esi + loc_ebx;
         if ((ret = lzma_486248(p, old_ecx, src, size)) == 0xffffffff)
@@ -333,7 +365,7 @@ static uint32_t lzma_48631a(struct lzmastate *p, const char **old_ecx, uint32_t 
     return 0;
 }
 
-int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, uint32_t special)
+int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, uint32_t special, cli_ctx *ctx)
 {
     uint32_t var08, var0C, var10, var14, var20, var24, var28, var34;
     struct lzmastate var40;
@@ -352,6 +384,14 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
     uint32_t loc_esi, loc_edi;
     uint8_t *var18;
 
+    var40.ctx   = ctx;
+    var40.ticks = 0;
+
+    if (ctx != NULL && cli_checktimelimit(ctx) != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "MEW LZMA decompression reached the configured time limit");
+        return -1;
+    }
+
     if (special) {
         pushed_edx = cli_readint32(source);
         source += 4;
@@ -362,8 +402,12 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
     new_ebx = orgsource + temp;
 
     do {
+        if (mew_lzma_checktimelimit(&var40))
+            return -1;
         mainloop = 1;
         do {
+            if (mew_lzma_checktimelimit(&var40))
+                return -1;
             /* loc_486450 */
             if (!special) {
                 source = pushed_ebx;
@@ -398,6 +442,8 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
             if (!CLI_ISCONTAINED(orgsource, size_sum, dest, 0x6E6C))
                 return -1;
             for (i = 0; i < 0x1b9b; i++) {
+                if (mew_lzma_checktimelimit(&var40))
+                    return -1;
                 cli_writeint32(dest, 0x4000400);
                 dest += 4;
             }
@@ -414,6 +460,8 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
 
         cli_dbgmsg("MEWlzma: entering do while loop\n");
         do {
+            if (mew_lzma_checktimelimit(&var40))
+                return -1;
             /* loc_4864a5 */
             new_eax = var08 & 3;
             new_ecx = (((loc_esi << 4) + new_eax) * 2) + new_ebx;
@@ -562,6 +610,8 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
                          !CLI_ISCONTAINED(orgsource, size_sum, (char *)(new_ecx + new_edx), var28 - new_edx)))
                         return -1;
                     do {
+                        if (mew_lzma_checktimelimit(&var40))
+                            return -1;
                         var1                            = *(uint8_t *)(new_ecx + new_eax);
                         *(uint8_t *)(new_ecx + new_edx) = var1;
 
@@ -594,6 +644,8 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
                     /* loc_48651D */
                     new_eax = 1;
                     do {
+                        if (mew_lzma_checktimelimit(&var40))
+                            return -1;
                         /* loc_486525 */
                         /*new_ecx = var0C_ecxcopy;*/
                         new_eax += new_eax;
@@ -651,6 +703,8 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
                 return 0; /* No point in full failing just because we can't fixxup the calls */
 
             for (loc_ecx = 0; loc_ecx < pushed_edx - 5; loc_ecx++) {
+                if (mew_lzma_checktimelimit(&var40))
+                    return -1;
                 /* 0xe8, 0xe9 call opcodes */
                 if (pushed_esi[loc_ecx] == '\xe8' || pushed_esi[loc_ecx] == '\xe9') {
                     char *adr = (char *)(pushed_esi + loc_ecx + 1);
@@ -667,6 +721,27 @@ int mew_lzma(char *orgsource, const char *buf, uint32_t size_sum, uint32_t vma, 
 }
 
 /* UPack lzma */
+
+static char *mew_upack_buffer_window(char *buf, uint32_t available, char *base,
+                                     uint64_t offset, size_t needed)
+{
+    uintptr_t buf_address;
+    uintptr_t base_address;
+    size_t base_offset;
+
+    if (buf == NULL || base == NULL)
+        return NULL;
+    buf_address  = (uintptr_t)buf;
+    base_address = (uintptr_t)base;
+    if (base_address < buf_address || base_address - buf_address > available)
+        return NULL;
+    base_offset = (size_t)(base_address - buf_address);
+    if (offset > (size_t)available - base_offset ||
+        needed > (size_t)available - base_offset - (size_t)offset)
+        return NULL;
+
+    return buf + base_offset + (size_t)offset;
+}
 
 /* compare with 486248 */
 uint32_t lzma_upack_esi_00(struct lzmastate *p, char *old_ecx, char *bb, uint32_t bl)
@@ -712,8 +787,13 @@ uint32_t lzma_upack_esi_50(struct lzmastate *p, uint32_t old_eax, uint32_t old_e
 {
     uint32_t loc_eax = old_eax, ret;
 
+    if (p == NULL || old_edx == NULL || old_ebp == NULL || retval == NULL || bs == NULL || bl == 0)
+        return 0xffffffff;
+
     do {
-        *old_edx = old_ebp + (loc_eax << 2);
+        *old_edx = mew_upack_buffer_window(bs, bl, old_ebp, (uint64_t)loc_eax * 4, 4);
+        if (*old_edx == NULL)
+            return 0xffffffff;
         if ((ret = lzma_upack_esi_00(p, *old_edx, bs, bl)) == 0xffffffff)
             return 0xffffffff;
         loc_eax += loc_eax;
@@ -728,12 +808,21 @@ uint32_t lzma_upack_esi_54(struct lzmastate *p, uint32_t old_eax, uint32_t *old_
 {
     uint32_t ret, loc_eax = old_eax;
 
+    if (p == NULL || old_ecx == NULL || old_edx == NULL || retval == NULL || bs == NULL || bl == 0 || *old_edx == NULL)
+        return 0xffffffff;
+
     *old_ecx = ((*old_ecx) & 0xffffff00) | 8;
     ret      = lzma_upack_esi_00(p, *old_edx, bs, bl);
-    *old_edx = ((*old_edx) + 4);
+    if (ret == 0xffffffff)
+        return 0xffffffff;
+    *old_edx = mew_upack_buffer_window(bs, bl, *old_edx, 4, 4);
+    if (*old_edx == NULL)
+        return 0xffffffff;
     loc_eax  = (loc_eax & 0xffffff00) | 1;
     if (ret) {
         ret = lzma_upack_esi_00(p, *old_edx, bs, bl);
+        if (ret == 0xffffffff)
+            return 0xffffffff;
         loc_eax |= 8; /* mov al, 9 */
         if (ret) {
             *old_ecx <<= 5;
@@ -741,11 +830,31 @@ uint32_t lzma_upack_esi_54(struct lzmastate *p, uint32_t old_eax, uint32_t *old_
         }
     }
     ret = loc_eax;
-    if (lzma_upack_esi_50(p, 1, *old_ecx, old_edx, *old_edx + (loc_eax << 2), &loc_eax, bs, bl) == 0xffffffff)
-        return 0xffffffff;
+    {
+        char *probability_table = mew_upack_buffer_window(bs, bl, *old_edx,
+                                                           (uint64_t)loc_eax * 4, 4);
+
+        if (probability_table == NULL ||
+            lzma_upack_esi_50(p, 1, *old_ecx, old_edx, probability_table,
+                              &loc_eax, bs, bl) == 0xffffffff)
+            return 0xffffffff;
+    }
 
     *retval = ret + loc_eax;
     return 0;
+}
+
+cl_error_t cli_mew_section_table_size(size_t section_count, size_t *bytes)
+{
+    if (bytes == NULL || section_count == 0)
+        return CL_EARG;
+
+    if (section_count > SIZE_MAX / sizeof(struct cli_exe_section) ||
+        section_count > CLI_MAX_ALLOCATION / sizeof(struct cli_exe_section))
+        return CL_ERESOURCE;
+
+    *bytes = section_count * sizeof(struct cli_exe_section);
+    return CL_SUCCESS;
 }
 
 /**
@@ -757,11 +866,11 @@ uint32_t lzma_upack_esi_54(struct lzmastate *p, uint32_t old_eax, uint32_t *old_
  * @param dsize 	diff size
  * @param base 		OPTIONAL_HEADER32.ImageBase
  * @param vadd 		RVA of pe section
- * @param uselzma 	Bool - use LZMA
+ * @param uselzma 	Offset of the LZMA tag, or zero when LZMA is not used
  * @param filedesc 	File descriptor
  * @return int 		Returns -1 on failure, 1 on success.
  */
-int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t base, uint32_t vadd, int uselzma, int filedesc)
+int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t base, uint32_t vadd, uint32_t uselzma, int filedesc, cli_ctx *ctx)
 {
     uint32_t entry_point, newedi, loc_ds = dsize, loc_ss = ssize;
     char *source     = NULL;
@@ -770,9 +879,12 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
     const char *f1;
     char *f2;
     int i;
+    size_t section_bytes;
     struct cli_exe_section *section = NULL;
     uint32_t vma                    = base + vadd;
     uint32_t size_sum               = ssize + dsize;
+    size_t source_offset;
+    size_t destination_offset;
 
     /* Guard against integer overflows */
     if (base + vadd < base) {
@@ -792,24 +904,44 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
         return -1;
     }
 
-    /* Ensure that off + required data exists within buffer */
-    if (!CLI_ISCONTAINED(src, size_sum, src + off, 12)) {
+    /* off is relative to the compressed section, which begins after the
+     * reconstructed destination prefix. Keep it zero-based until after the
+     * complete loader window has been admitted. */
+    if (cli_pe_relative_window_offset(0, off, ssize, 12, &source_offset) != 0 ||
+        (size_t)dsize > (size_t)size_sum ||
+        source_offset > (size_t)size_sum - dsize ||
+        source_offset + dsize > (size_t)size_sum - 12U) {
         cli_dbgmsg("MEW: Data reference exceeds size of provided buffer.\n");
         return -1;
     }
 
-    source = src + dsize + off;
+    source = src + dsize + source_offset;
     lesi   = source + 12;
 
     entry_point = cli_readint32(source + 4);
     newedi      = cli_readint32(source + 8);
-    ledi        = src + (newedi - vma);
-    loc_ds      = size_sum - (newedi - vma);
+    if (cli_pe_relative_window_offset(vma, newedi, size_sum, 0,
+                                      &destination_offset) != 0) {
+        cli_dbgmsg("MEW: Destination reference precedes the reconstructed section or exceeds its size.\n");
+        return -1;
+    }
+    ledi   = src + destination_offset;
+    loc_ds = size_sum - destination_offset;
 
     i = 0;
-    loc_ss -= 12;
+    if (loc_ss < 12U || off > loc_ss - 12U) {
+        cli_dbgmsg("MEW: Loader offset exceeds the compressed section.\n");
+        return -1;
+    }
+    loc_ss -= 12U;
     loc_ss -= off;
     while (1) {
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "MEW section traversal reached the configured time limit");
+            if (section != NULL)
+                free(section);
+            return -1;
+        }
         cli_dbgmsg("MEW unpacking section %d (%p->%p)\n", i, lesi, ledi);
         if (!CLI_ISCONTAINED(src, size_sum, lesi, loc_ss) || !CLI_ISCONTAINED(src, size_sum, ledi, loc_ds)) {
             cli_dbgmsg("Possibly programmer error or hand-crafted PE file, report to clamav team\n");
@@ -817,7 +949,7 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
                 free(section);
             return -1;
         }
-        if (unmew(lesi, ledi, loc_ss, loc_ds, &f1, &f2)) {
+        if (unmew_ctx(lesi, ledi, loc_ss, loc_ds, &f1, &f2, ctx)) {
             free(section);
             return -1;
         }
@@ -829,11 +961,20 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
         }
 
         /* XXX */
-        loc_ss -= (f1 + 4 - lesi);
+        if (f1 + 4 < lesi || (size_t)(f1 + 4 - lesi) > loc_ss) {
+            free(section);
+            return -1;
+        }
+        loc_ss -= (uint32_t)(f1 + 4 - lesi);
         lesi = f1 + 4;
 
-        ledi   = src + (cli_readint32(f1) - vma);
-        loc_ds = size_sum - (cli_readint32(f1) - vma);
+        if (cli_pe_relative_window_offset(vma, cli_readint32(f1), size_sum, 0,
+                                          &destination_offset) != 0) {
+            free(section);
+            return -1;
+        }
+        ledi   = src + destination_offset;
+        loc_ds = size_sum - destination_offset;
 
         if (!uselzma) {
             uint32_t val = PESALIGN(f2 - src, 0x1000);
@@ -845,7 +986,14 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
                 return -1;
             }
 
-            if (!(newsect = cli_max_realloc(section, (i + 2) * sizeof(struct cli_exe_section)))) {
+            if (cli_mew_section_table_size((size_t)i + 2, &section_bytes) != CL_SUCCESS) {
+                if (ctx)
+                    cli_mark_scan_incomplete(ctx, "MEW section table exceeds allocation limits");
+                free(section);
+                return -1;
+            }
+
+            if (!(newsect = cli_max_realloc(section, section_bytes))) {
                 cli_dbgmsg("MEW: Out of memory\n");
                 free(section);
                 return -1;
@@ -855,6 +1003,10 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
             section[0].raw     = 0;
             section[0].rva     = vadd;
             section[i + 1].raw = val;
+            if (val > UINT32_MAX - vadd) {
+                free(section);
+                return -1;
+            }
             section[i + 1].rva = val + vadd;
             section[i].rsz = section[i].vsz = ((i) ? (val - section[i].raw) : val);
 
@@ -863,7 +1015,7 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
              * must validate that sections do not intersect with source
              * or, in other words, exceed the specified size of destination
              */
-            if (section[i].raw + section[i].rsz > dsize) {
+            if (section[i].raw > dsize || section[i].rsz > dsize - section[i].raw) {
                 cli_dbgmsg("MEW: Section %i [%d, %d] exceeds destination size %u\n",
                            i, section[i].raw, section[i].raw + section[i].rsz, dsize);
                 free(section);
@@ -878,22 +1030,27 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
 
     /* LZMA stuff */
     if (uselzma) {
+        char *lzma_tag;
+
         free(section);
 
         /* put everything in one section */
         i = 1;
-        if (!CLI_ISCONTAINED(src, size_sum, src + uselzma + 8, 1)) {
+        if (uselzma > UINT32_MAX - 8U ||
+            cli_pe_relative_window_offset(0, uselzma + 8U, size_sum, 1,
+                                          &destination_offset) != 0) {
             cli_dbgmsg("MEW: couldn't access lzma 'special' tag\n");
             return -1;
         }
+        lzma_tag = src + destination_offset;
         /* 0x50 -> push eax */
-        cli_dbgmsg("MEW: lzma %swas used, unpacking\n", (*(src + uselzma + 8) == '\x50') ? "special " : "");
+        cli_dbgmsg("MEW: lzma %swas used, unpacking\n", (*lzma_tag == '\x50') ? "special " : "");
         if (!CLI_ISCONTAINED(src, size_sum, f1 + 4, 20 + 4 + 5)) {
             cli_dbgmsg("MEW: lzma initialization data not available!\n");
             return -1;
         }
 
-        if (mew_lzma(src, f1 + 4, size_sum, vma, *(src + uselzma + 8) == '\x50')) {
+        if (mew_lzma(src, f1 + 4, size_sum, vma, *lzma_tag == '\x50', ctx)) {
             return -1;
         }
         loc_ds = PESALIGN(loc_ds, 0x1000);
@@ -908,7 +1065,8 @@ int unmew11(char *src, uint32_t off, uint32_t ssize, uint32_t dsize, uint32_t ba
         section[0].rva = vadd;
         section[0].rsz = section[0].vsz = dsize;
     }
-    if (!cli_rebuildpe_align(src, section, i, base, entry_point - base, 0, 0, filedesc, 0x1000)) {
+    if (entry_point < base ||
+        !cli_rebuildpe_align_ctx(ctx, src, section, i, base, entry_point - base, 0, 0, filedesc, 0x1000)) {
         cli_dbgmsg("MEW: Rebuilding failed\n");
         free(section);
         return -1;

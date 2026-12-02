@@ -3841,6 +3841,16 @@ typedef struct xlm_output_tag {
     uint64_t reserved;
 } xlm_output_t;
 
+static cl_error_t xlm_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete_specific(ctx, reason);
+
+    return status;
+}
+
 static cl_error_t xlm_output_write(xlm_output_t *output, const void *data, size_t len)
 {
     cl_error_t status;
@@ -3849,6 +3859,9 @@ static cl_error_t xlm_output_write(xlm_output_t *output, const void *data, size_
         return CL_SUCCESS;
     if (output == NULL || output->file == NULL || output->ctx == NULL || data == NULL)
         return CL_EARG;
+    status = xlm_checktimelimit(output->ctx, "XLM macro temporary output reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
     if (UINT64_MAX - output->reserved < (uint64_t)len) {
         cli_mark_scan_incomplete(output->ctx, "XLM macro temporary output size accounting overflowed");
         return CL_ERESOURCE;
@@ -3860,6 +3873,13 @@ static cl_error_t xlm_output_write(xlm_output_t *output, const void *data, size_
         return status;
     }
     output->reserved += (uint64_t)len;
+
+    status = xlm_checktimelimit(output->ctx, "XLM macro temporary output reached the configured time limit");
+    if (status != CL_SUCCESS) {
+        cli_scan_release_temporary(output->ctx, (uint64_t)len);
+        output->reserved -= (uint64_t)len;
+        return status;
+    }
 
     if (fwrite(data, 1, len, output->file) != len) {
         cli_scan_release_temporary(output->ctx, (uint64_t)len);
@@ -4398,6 +4418,9 @@ cl_error_t process_blip_record(struct OfficeArtRecordHeader_Unpacked *rh, const 
          * Always stage them through the shared temporary quota so the
          * no-keeptmp path cannot bypass resource admission with a direct
          * whole-buffer child scan. */
+        status = xlm_checktimelimit(ctx, "XLM extracted image temporary output reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
         if (cli_scan_reserve_temporary(ctx, (uint64_t)size_of_image) != CL_SUCCESS) {
             cli_mark_scan_incomplete(ctx, "XLM extracted image exceeds temporary storage limits");
             status = CL_ERESOURCE;
@@ -4413,6 +4436,9 @@ cl_error_t process_blip_record(struct OfficeArtRecordHeader_Unpacked *rh, const 
             goto done;
         }
 
+        status = xlm_checktimelimit(ctx, "XLM extracted image temporary output reached the configured time limit");
+        if (status != CL_SUCCESS)
+            goto done;
         if (cli_writen(extracted_image_tempfd, start_of_image, size_of_image) != size_of_image) {
             cli_errmsg("failed to write output file\n");
             cli_mark_scan_incomplete(ctx, "XLM extracted image could not be written completely");
@@ -4441,15 +4467,13 @@ done:
     if (-1 != extracted_image_tempfd) {
         if (close(extracted_image_tempfd) != 0) {
             cli_mark_scan_incomplete(ctx, "XLM extracted image temporary output could not be closed");
-            if (CL_SUCCESS == status || CL_VERIFIED == status || CL_BREAK == status)
-                status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
     }
     if (NULL != extracted_image_filepath) {
         if (!ctx->engine->keeptmp && cli_unlink(extracted_image_filepath) != CL_SUCCESS) {
             cli_mark_scan_incomplete(ctx, "XLM extracted image temporary output could not be removed");
-            if (CL_SUCCESS == status || CL_VERIFIED == status || CL_BREAK == status)
-                status = CL_EUNLINK;
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
         free(extracted_image_filepath);
     }
@@ -4682,6 +4706,41 @@ done:
     return status;
 }
 
+static cl_error_t xlm_append_drawing_group(unsigned char **drawinggroup,
+                                           size_t *drawinggroup_len,
+                                           const unsigned char *data,
+                                           size_t data_len,
+                                           cli_ctx *ctx)
+{
+    size_t new_len;
+    unsigned char *new_group;
+
+    if (0 == data_len)
+        return CL_SUCCESS;
+
+    if (*drawinggroup_len > CLI_MAX_ALLOCATION || data_len > CLI_MAX_ALLOCATION - *drawinggroup_len) {
+        cli_mark_scan_incomplete(ctx, "XLM drawing-group data exceeds the contiguous parser allocation ceiling");
+        return CL_EMAXSIZE;
+    }
+
+    new_len = *drawinggroup_len + data_len;
+    if (NULL == *drawinggroup)
+        new_group = cli_max_malloc(new_len);
+    else
+        new_group = cli_max_realloc(*drawinggroup, new_len);
+
+    if (NULL == new_group) {
+        cli_mark_scan_incomplete(ctx, "XLM drawing-group data could not be allocated");
+        return CL_EMEM;
+    }
+
+    memcpy(new_group + *drawinggroup_len, data, data_len);
+    *drawinggroup     = new_group;
+    *drawinggroup_len = new_len;
+
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char *hash, uint32_t which)
 {
     cl_error_t status = CL_SUCCESS;
@@ -4735,8 +4794,9 @@ cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char
     output.file = out_file;
     output.ctx  = ctx;
 
-    if ((data = malloc(BIFF8_MAX_RECORD_LENGTH)) == NULL) {
+    if ((data = cli_max_malloc(BIFF8_MAX_RECORD_LENGTH)) == NULL) {
         cli_dbgmsg("[cli_extract_xlm_macros_and_images] Failed to allocate memory for BIFF data\n");
+        cli_mark_scan_incomplete(ctx, "XLM BIFF data could not be allocated");
         status = CL_EMEM;
         goto done;
     }
@@ -4770,10 +4830,16 @@ cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char
             goto done;
         }
 
-        if (cli_readn(in_fd, data, biff_header.length) != biff_header.length) {
+        size_read = cli_readn(in_fd, data, biff_header.length);
+        if (size_read != biff_header.length) {
             cli_dbgmsg("[cli_extract_xlm_macros_and_images] Failed to read BIFF record data\n");
-            cli_mark_scan_incomplete(ctx, "XLM BIFF record data was truncated");
-            status = CL_EREAD;
+            if (size_read == (size_t)-1) {
+                cli_mark_scan_incomplete(ctx, "XLM BIFF record data could not be read completely");
+                status = CL_EREAD;
+            } else {
+                cli_mark_scan_incomplete(ctx, "XLM BIFF record data was truncated");
+                status = CL_EPARSE;
+            }
             goto done;
         }
 
@@ -4863,21 +4929,18 @@ cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char
                  */
                 if (NULL == drawinggroup) {
                     /* Found beginning of a drawing group */
-                    drawinggroup_len = (size_t)biff_header.length;
-                    drawinggroup     = malloc(drawinggroup_len);
-                    if (NULL == drawinggroup) {
-                        cli_mark_scan_incomplete(ctx, "XLM drawing-group data could not be allocated");
-                        status = CL_EMEM;
+                    status = xlm_append_drawing_group(&drawinggroup, &drawinggroup_len, (const unsigned char *)data,
+                                                      (size_t)biff_header.length, ctx);
+                    if (CL_SUCCESS != status)
                         goto done;
-                    }
-                    memcpy(drawinggroup, data, drawinggroup_len);
                     // cli_dbgmsg("Collected %zu drawing group bytes\n", drawinggroup_len);
 
                 } else {
                     /* already found the beginning of a drawing group, extract the remaining chunks */
-                    drawinggroup_len += biff_header.length;
-                    CLI_MAX_REALLOC_OR_GOTO_DONE(drawinggroup, drawinggroup_len, status = CL_EMEM);
-                    memcpy(drawinggroup + (drawinggroup_len - biff_header.length), data, biff_header.length);
+                    status = xlm_append_drawing_group(&drawinggroup, &drawinggroup_len, (const unsigned char *)data,
+                                                      (size_t)biff_header.length, ctx);
+                    if (CL_SUCCESS != status)
+                        goto done;
                     // cli_dbgmsg("Collected %d drawing group bytes\n", biff_header.length);
                 }
                 break;
@@ -4886,9 +4949,10 @@ cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char
                 if ((OPC_MSODRAWINGGROUP == previous_biff8_opcode) &&
                     (NULL != drawinggroup)) {
                     /* already found the beginning of an image, extract the remaining chunks */
-                    drawinggroup_len += biff_header.length;
-                    CLI_MAX_REALLOC_OR_GOTO_DONE(drawinggroup, drawinggroup_len, status = CL_EMEM);
-                    memcpy(drawinggroup + (drawinggroup_len - biff_header.length), data, biff_header.length);
+                    status = xlm_append_drawing_group(&drawinggroup, &drawinggroup_len, (const unsigned char *)data,
+                                                      (size_t)biff_header.length, ctx);
+                    if (CL_SUCCESS != status)
+                        goto done;
                     // cli_dbgmsg("Collected %d image bytes\n", biff_header.length);
                 }
                 break;
@@ -5091,24 +5155,24 @@ done:
     CLI_FREE_AND_SET_NULL(drawinggroup);
 
     if (in_fd != -1) {
-        if (close(in_fd) != 0 && (status == CL_SUCCESS || status == CL_VERIFIED)) {
+        if (close(in_fd) != 0) {
             cli_mark_scan_incomplete(ctx, "XLM macro input could not be closed");
-            status = CL_EREAD;
+            status = cli_merge_cleanup_status(status, CL_EREAD);
         }
         in_fd = -1;
     }
 
     if (NULL != out_file) {
-        if (fclose(out_file) != 0 && (status == CL_SUCCESS || status == CL_VERIFIED)) {
+        if (fclose(out_file) != 0) {
             cli_mark_scan_incomplete(ctx, "XLM macro temporary output could not be closed");
-            status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
         out_file = NULL;
         out_fd   = -1;
     } else if (-1 != out_fd) {
-        if (close(out_fd) != 0 && (status == CL_SUCCESS || status == CL_VERIFIED)) {
+        if (close(out_fd) != 0) {
             cli_mark_scan_incomplete(ctx, "XLM macro temporary output could not be closed");
-            status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
         out_fd = -1;
     }
@@ -5121,8 +5185,7 @@ done:
     if (tempfile && !ctx->engine->keeptmp) {
         if (remove(tempfile) != 0) {
             cli_mark_scan_incomplete(ctx, "XLM macro temporary output could not be removed");
-            if (status == CL_SUCCESS || status == CL_VERIFIED)
-                status = CL_EUNLINK;
+            status = cli_merge_cleanup_status(status, CL_EUNLINK);
         }
     }
     CLI_FREE_AND_SET_NULL(tempfile);

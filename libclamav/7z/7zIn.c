@@ -2,6 +2,7 @@
 2010-10-29 : Igor Pavlov : Public domain */
 
 #include <string.h>
+#include <limits.h>
 
 #if defined(_WIN32)
 #include <WinSock2.h>
@@ -18,6 +19,15 @@ Byte k7zSignature[k7zSignatureSize] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C};
 
 #define NUM_FOLDER_CODERS_MAX 32
 #define NUM_CODER_STREAMS_MAX 32
+
+static int SzSizeOverflow(UInt32 count, size_t itemSize, size_t extra)
+{
+  if (itemSize == 0 || extra > (size_t)CLI_MAX_ALLOCATION)
+    return 1;
+
+  return (size_t)count > ((size_t)-1 - extra) / itemSize ||
+         (size_t)count > ((size_t)CLI_MAX_ALLOCATION - extra) / itemSize;
+}
 
 void SzFolder_Free(CSzFolder *p, ISzAlloc *alloc);
 int SzFolder_FindBindPairForOutStream(CSzFolder *p, UInt32 outStreamIndex);
@@ -69,12 +79,19 @@ UInt32 SzFolder_GetNumOutStreams(CSzFolder *p)
   return result;
 }
 
+int SzSubStreamsSizeAllowed(UInt64 folderSize, UInt64 accumulatedSize, UInt64 nextSize)
+{
+  return accumulatedSize <= folderSize &&
+         nextSize <= folderSize - accumulatedSize &&
+         accumulatedSize <= (UInt64)-1 - nextSize;
+}
+
 int SzFolder_FindBindPairForInStream(CSzFolder *p, UInt32 inStreamIndex)
 {
   UInt32 i;
   for (i = 0; i < p->NumBindPairs; i++)
     if (p->BindPairs[i].InIndex == inStreamIndex)
-      return i;
+      return (i <= (UInt32)INT_MAX) ? (int)i : -1;
   return -1;
 }
 
@@ -84,18 +101,20 @@ int SzFolder_FindBindPairForOutStream(CSzFolder *p, UInt32 outStreamIndex)
   UInt32 i;
   for (i = 0; i < p->NumBindPairs; i++)
     if (p->BindPairs[i].OutIndex == outStreamIndex)
-      return i;
+      return (i <= (UInt32)INT_MAX) ? (int)i : -1;
   return -1;
 }
 
 UInt64 SzFolder_GetUnpackSize(CSzFolder *p)
 {
-  int i = (int)SzFolder_GetNumOutStreams(p);
+  UInt32 i = SzFolder_GetNumOutStreams(p);
   if (i == 0)
     return 0;
-  for (i--; i >= 0; i--)
+  while (i > 0) {
+    i--;
     if (SzFolder_FindBindPairForOutStream(p, i) < 0)
       return p->UnpackSizes[i];
+  }
   /* throw 1; */
   return 0;
 }
@@ -181,8 +200,17 @@ UInt64 GetFilePackSize(int fileIndex) const
 }
 */
 
-#define MY_ALLOC(T, p, size, alloc) { if ((size) == 0) p = 0; else \
-  if ((p = (T *)IAlloc_Alloc(alloc, (size) * sizeof(T))) == 0) return SZ_ERROR_MEM; }
+#define MY_ALLOC(T, p, size, alloc) do { \
+  size_t sz_count = (size_t)(size); \
+  if (sz_count == 0) \
+    (p) = 0; \
+  else if (sz_count > (size_t)-1 / sizeof(T)) \
+    return SZ_ERROR_MEM; \
+  else if (sz_count > (size_t)CLI_MAX_ALLOCATION / sizeof(T)) \
+    return SZ_ERROR_MEM; \
+  else if (((p) = (T *)IAlloc_Alloc((alloc), sz_count * sizeof(T))) == 0) \
+    return SZ_ERROR_MEM; \
+} while (0)
 
 static SRes SzArEx_Fill(CSzArEx *p, ISzAlloc *alloc)
 {
@@ -418,11 +446,11 @@ static SRes SzReadArchiveProperties(CSzData *sd)
 {
   for (;;)
   {
-    UInt64 type;
-    RINOK(SzReadID(sd, &type));
-    if (type == k7zIdEnd)
+    UInt64 propertyType;
+    RINOK(SzReadID(sd, &propertyType));
+    if (propertyType == k7zIdEnd)
       break;
-    SzSkeepData(sd);
+    RINOK(SzSkeepData(sd));
   }
   return SZ_OK;
 }
@@ -605,6 +633,14 @@ static SRes SzGetNextFolderItem(CSzData *sd, CSzFolder *folder, ISzAlloc *alloc)
       {
         UInt64 propertiesSize = 0;
         RINOK(SzReadNumber(sd, &propertiesSize));
+        /* The property payload is part of the bounded decoded header. Check
+         * its extent before narrowing the 64-bit length or asking the
+         * allocator for attacker-controlled storage. */
+        if (propertiesSize > sd->Size)
+          return SZ_ERROR_ARCHIVE;
+        if (propertiesSize > (UInt64)(size_t)-1 ||
+            propertiesSize > (UInt64)CLI_MAX_ALLOCATION)
+          return SZ_ERROR_MEM;
         if (!Buf_Create(&coder->Props, (size_t)propertiesSize, alloc))
           return SZ_ERROR_MEM;
         RINOK(SzReadBytes(sd, coder->Props.data, (size_t)propertiesSize));
@@ -797,6 +833,10 @@ static SRes SzReadSubStreamsInfo(
   }
   else
   {
+    if (SzSizeOverflow(*numUnpackStreams, sizeof(UInt64), sizeof(UInt64)) ||
+        SzSizeOverflow(*numUnpackStreams, sizeof(Byte), 1) ||
+        SzSizeOverflow(*numUnpackStreams, sizeof(UInt32), sizeof(UInt32)))
+      return SZ_ERROR_MEM;
     *unpackSizes = (UInt64 *)IAlloc_Alloc(allocTemp, (size_t)*numUnpackStreams * sizeof(UInt64) + sizeof(UInt64));
     RINOM(*unpackSizes);
     *digestsDefined = (Byte *)IAlloc_Alloc(allocTemp, (size_t)*numUnpackStreams * sizeof(Byte) + 1);
@@ -812,6 +852,7 @@ static SRes SzReadSubStreamsInfo(
     v4.07: we check that folder is empty
     */
     UInt64 sum = 0;
+    UInt64 folderSize = SzFolder_GetUnpackSize(folders + i);
     UInt32 j;
     UInt32 numSubstreams = folders[i].NumUnpackStreams;
     if (numSubstreams == 0)
@@ -821,10 +862,14 @@ static SRes SzReadSubStreamsInfo(
     {
       UInt64 size;
       RINOK(SzReadNumber(sd, &size));
+      if (!SzSubStreamsSizeAllowed(folderSize, sum, size))
+        return SZ_ERROR_ARCHIVE;
       (*unpackSizes)[si++] = size;
       sum += size;
     }
-    (*unpackSizes)[si++] = SzFolder_GetUnpackSize(folders + i) - sum;
+    if (sum > folderSize)
+      return SZ_ERROR_ARCHIVE;
+    (*unpackSizes)[si++] = folderSize - sum;
   }
   if (type == k7zIdSize)
   {
@@ -864,7 +909,7 @@ static SRes SzReadSubStreamsInfo(
           if (numSubstreams == 1 && folder->UnpackCRCDefined)
           {
             if (si >= *numUnpackStreams) {
-              cli_dbgmsg("SzReadSubStreamsInfo: more streams exist than specified, ignoring.\n");
+              cli_dbgmsg_no_inline("SzReadSubStreamsInfo: more streams exist than specified, ignoring.\n");
               continue;
             }
             (*digestsDefined)[si] = 1;
@@ -877,7 +922,7 @@ static SRes SzReadSubStreamsInfo(
             for (j = 0; j < numSubstreams; j++, digestIndex++)
             {
               if (si >= *numUnpackStreams) {
-                cli_dbgmsg("SzReadSubStreamsInfo: more streams exist than specified, ignoring(2).\n");
+                cli_dbgmsg_no_inline("SzReadSubStreamsInfo: more streams exist than specified, ignoring(2).\n");
                 continue;
               }
               (*digestsDefined)[si] = digestsDefined2[digestIndex];
@@ -1039,24 +1084,31 @@ static SRes SzReadHeader2(
 
   for (;;)
   {
-    UInt64 type;
+    UInt64 propertyType;
     UInt64 size;
-    RINOK(SzReadID(sd, &type));
-    if (type == k7zIdEnd)
+    size_t propertySize;
+    size_t propertyRemaining;
+    RINOK(SzReadID(sd, &propertyType));
+    if (propertyType == k7zIdEnd)
       break;
     RINOK(SzReadNumber(sd, &size));
     if (size > sd->Size)
       return SZ_ERROR_ARCHIVE;
-    if ((UInt64)(int)type != type)
+    propertySize      = (size_t)size;
+    propertyRemaining = sd->Size;
+    if ((UInt64)(int)propertyType != propertyType)
     {
       RINOK(SzSkeepDataSize(sd, size));
     }
     else
-    switch((int)type)
+    switch((int)propertyType)
     {
       case k7zIdName:
       {
         size_t namesSize;
+        /* The external flag is part of a nonempty Name property. */
+        if (size == 0)
+          return SZ_ERROR_ARCHIVE;
         RINOK(SzReadSwitch(sd));
         namesSize = (size_t)size - 1;
         if ((namesSize & 1) != 0)
@@ -1129,6 +1181,8 @@ static SRes SzReadHeader2(
         RINOK(SzSkeepDataSize(sd, size));
       }
     }
+    if (propertyRemaining - sd->Size != propertySize)
+      return SZ_ERROR_ARCHIVE;
   }
 
   {
@@ -1145,7 +1199,7 @@ static SRes SzReadHeader2(
       if (file->HasStream)
       {
         file->IsDir = 0;
-        if (!(*unpackSizes) || (sizeIndex > numUnpackStreams))
+        if (!(*unpackSizes) || sizeIndex >= numUnpackStreams)
           return SZ_ERROR_FAIL;
         file->Size = (*unpackSizes)[sizeIndex];
         file->Crc = (*digests)[sizeIndex];
@@ -1164,6 +1218,8 @@ static SRes SzReadHeader2(
         file->CrcDefined = 0;
       }
     }
+    if (sizeIndex != numUnpackStreams)
+      return SZ_ERROR_FAIL;
   }
   return SzArEx_Fill(p, allocMain);
 }
@@ -1311,14 +1367,16 @@ static SRes SzArEx_Open2(
     if(endpos-curpos < 500) checkSize = (int)(endpos-curpos);
     readpos = endpos - checkSize;
     RINOK(inStream->Seek(inStream, &readpos, SZ_SEEK_SET));
-    RINOK(LookInStream_Read2(inStream, buf, checkSize, SZ_ERROR_ARCHIVE));
+    RINOK(LookInStream_Read2(inStream, buf, (size_t)checkSize, SZ_ERROR_ARCHIVE));
     for (i = (int)checkSize - 2; i >= 0; i--)
       if((buf[i] == 0x17 && buf[i + 1] == 0x6) || (buf[i] == 0x01 && buf[i + 1] == 0x04))
 	break;
     if (i < 0)
       return SZ_ERROR_ARCHIVE;
-    nextHeaderSize = checkSize - i;
-    nextHeaderOffset = readpos + i;
+    if (readpos < 0)
+      return SZ_ERROR_ARCHIVE;
+    nextHeaderSize = (UInt64)checkSize - (UInt64)i;
+    nextHeaderOffset = (UInt64)readpos + (UInt64)i;
     if(nextHeaderOffset < k7zStartHeaderSize)
       return SZ_ERROR_INPUT_EOF;
     nextHeaderOffset -= k7zStartHeaderSize;
@@ -1348,7 +1406,8 @@ static SRes SzArEx_Open2(
       return SZ_ERROR_INPUT_EOF;
   }
 
-  RINOK(LookInStream_SeekTo(inStream, startArcPos + k7zStartHeaderSize + nextHeaderOffset));
+  RINOK(LookInStream_SeekTo(inStream,
+      (UInt64)startArcPos + (UInt64)k7zStartHeaderSize + nextHeaderOffset));
 
   if (!Buf_Create(&buffer, nextHeaderSizeT, allocTemp))
     return SZ_ERROR_MEM;
@@ -1551,14 +1610,15 @@ static size_t SzMemberOutStream_Write(void *pp, const void *data, size_t size)
   return size;
 }
 
-SRes SzArEx_ExtractToStream(
+SRes SzArEx_ExtractToStreamEx(
     const CSzArEx *p,
     ILookInStream *inStream,
     UInt32 fileIndex,
     ISeqOutStream *outStream,
     UInt64 *outSizeProcessed,
     ISzAlloc *allocMain,
-    ISzAlloc *allocTemp)
+    ISzAlloc *allocTemp,
+    ISzBcj2TempStreams *tempStreams)
 {
   UInt32 folderIndex;
   UInt32 i;
@@ -1600,11 +1660,11 @@ SRes SzArEx_ExtractToStream(
   member.end       = fileEnd;
   member.crc       = CRC_INIT_VAL;
 
-  res = SzFolder_DecodeToStream(folder,
+  res = SzFolder_DecodeToStreamEx(folder,
                                 p->db.PackSizes + p->FolderStartPackStreamIndex[folderIndex],
                                 inStream,
                                 SzArEx_GetFolderStreamPos(p, folderIndex, 0),
-                                &member.s, allocMain);
+                                &member.s, allocMain, tempStreams);
   if (res != SZ_OK)
     return res;
   if (member.position != SzFolder_GetUnpackSize(folder) || member.written != fileItem->Size)
@@ -1613,4 +1673,17 @@ SRes SzArEx_ExtractToStream(
     return SZ_ERROR_CRC;
   *outSizeProcessed = member.written;
   return SZ_OK;
+}
+
+SRes SzArEx_ExtractToStream(
+    const CSzArEx *p,
+    ILookInStream *inStream,
+    UInt32 fileIndex,
+    ISeqOutStream *outStream,
+    UInt64 *outSizeProcessed,
+    ISzAlloc *allocMain,
+    ISzAlloc *allocTemp)
+{
+  return SzArEx_ExtractToStreamEx(p, inStream, fileIndex, outStream,
+      outSizeProcessed, allocMain, allocTemp, 0);
 }

@@ -70,6 +70,10 @@ pub struct IndicatorMeta {
 
     /// Object ID for the layer this indicator was found in.
     object_id: usize,
+
+    /// Native-width offset when this alert came from a root-object matcher.
+    /// Parser and child-object alerts intentionally carry no offset.
+    match_offset: Option<u64>,
 }
 
 /// Initialize a match vector
@@ -92,13 +96,15 @@ pub unsafe extern "C" fn _evidence_new_from_child(
     from_normalized: bool,
     err: *mut *mut FFIError,
 ) -> bool {
-    if child.is_null() {
-        error!("Attempted to create evidence from a NULL child pointer. Please report this at: https://github.com/Cisco-Talos/clamav/issues");
+    if err.is_null() {
+        error!("err is NULL");
         return false;
     }
+    if child.is_null() {
+        return ffi_error!(err = err, Error::NullParam("child"));
+    }
     if evidence_out.is_null() {
-        error!("evidence_out pointer is NULL. Please report this at: https://github.com/Cisco-Talos/clamav/issues");
-        return false;
+        return ffi_error!(err = err, Error::NullParam("evidence_out"));
     }
 
     // The caller must remain responsible for freeing the child evidence.
@@ -129,13 +135,15 @@ pub unsafe extern "C" fn _evidence_add_child_evidence(
     from_normalized: bool,
     err: *mut *mut FFIError,
 ) -> bool {
-    if evidence.is_null() {
-        error!("Attempted to add child evidence to a NULL evidence pointer. Please report this at: https://github.com/Cisco-Talos/clamav/issues");
+    if err.is_null() {
+        error!("err is NULL");
         return false;
     }
+    if evidence.is_null() {
+        return ffi_error!(err = err, Error::NullParam("evidence"));
+    }
     if child.is_null() {
-        error!("Attempted to add NULL child evidence. Please report this at: https://github.com/Cisco-Talos/clamav/issues");
-        return false;
+        return ffi_error!(err = err, Error::NullParam("child"));
     }
 
     // The caller must remain responsible for freeing the parent evidence.
@@ -172,6 +180,9 @@ pub extern "C" fn evidence_free(evidence: sys::evidence_t) {
 /// No parameters may be NULL
 #[export_name = "evidence_render_verdict"]
 pub unsafe extern "C" fn _evidence_render_verdict(evidence: sys::evidence_t) -> bool {
+    if evidence.is_null() {
+        return false;
+    }
     let evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
 
     evidence.render_verdict()
@@ -188,6 +199,9 @@ pub unsafe extern "C" fn _evidence_render_verdict(evidence: sys::evidence_t) -> 
 /// No parameters may be NULL
 #[export_name = "evidence_get_last_alert"]
 pub unsafe extern "C" fn _evidence_get_last_alert(evidence: sys::evidence_t) -> *const c_char {
+    if evidence.is_null() {
+        return std::ptr::null();
+    }
     let evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
 
     if let Some(meta) = evidence.strong.values().last() {
@@ -197,6 +211,34 @@ pub unsafe extern "C" fn _evidence_get_last_alert(evidence: sys::evidence_t) -> 
     } else {
         // no alerts, return NULL
         std::ptr::null()
+    }
+}
+
+/// C interface for the native-width coordinate of the retained last alert.
+///
+/// Returns false when the retained alert has no stable root-object offset.
+#[export_name = "evidence_get_last_alert_offset"]
+pub unsafe extern "C" fn _evidence_get_last_alert_offset(
+    evidence: sys::evidence_t,
+    offset_out: *mut u64,
+) -> bool {
+    if evidence.is_null() || offset_out.is_null() {
+        return false;
+    }
+
+    let evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
+    let meta = evidence
+        .strong
+        .values()
+        .last()
+        .and_then(|meta| meta.last())
+        .or_else(|| evidence.pua.values().last().and_then(|meta| meta.last()));
+
+    if let Some(offset) = meta.and_then(|meta| meta.match_offset) {
+        *offset_out = offset;
+        true
+    } else {
+        false
     }
 }
 
@@ -219,6 +261,9 @@ pub unsafe extern "C" fn _evidence_get_indicator(
     out_depth: *mut usize,
     out_object_id: *mut usize,
 ) -> *const c_char {
+    if evidence.is_null() {
+        return std::ptr::null();
+    }
     let evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
 
     match indicator_type {
@@ -329,8 +374,17 @@ pub unsafe extern "C" fn _evidence_add_indicator(
     name: *const c_char,
     indicator_type: IndicatorType,
     object_id: usize,
+    has_match_offset: bool,
+    match_offset: u64,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        error!("err is NULL");
+        return false;
+    }
+    if evidence.is_null() {
+        return ffi_error!(err = err, Error::NullParam("evidence"));
+    }
     let name_str = validate_str_param!(name, err = err);
 
     let mut evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
@@ -342,7 +396,8 @@ pub unsafe extern "C" fn _evidence_add_indicator(
             name,
             indicator_type,
             0, // depth is always 0 when first adding an indicator
-            object_id
+            object_id,
+            has_match_offset.then_some(match_offset)
         )
     )
 }
@@ -362,6 +417,13 @@ pub unsafe extern "C" fn _evidence_remove_indicator(
     indicator_type: IndicatorType,
     err: *mut *mut FFIError,
 ) -> bool {
+    if err.is_null() {
+        error!("err is NULL");
+        return false;
+    }
+    if evidence.is_null() {
+        return ffi_error!(err = err, Error::NullParam("evidence"));
+    }
     let name_str = validate_str_param!(name, err = err);
 
     let mut evidence = ManuallyDrop::new(Box::from_raw(evidence as *mut Evidence));
@@ -394,11 +456,13 @@ impl Evidence {
         indicator_type: IndicatorType,
         depth: usize,
         object_id: usize,
+        match_offset: Option<u64>,
     ) -> Result<(), Error> {
         let meta: IndicatorMeta = IndicatorMeta {
             static_virname,
             depth,
             object_id,
+            match_offset,
         };
 
         match indicator_type {
@@ -462,6 +526,7 @@ impl Evidence {
                     IndicatorType::Strong,
                     meta.depth + depth_increment,
                     meta.object_id,
+                    meta.match_offset,
                 )?;
             }
         }
@@ -474,6 +539,7 @@ impl Evidence {
                     IndicatorType::PotentiallyUnwanted,
                     meta.depth + depth_increment,
                     meta.object_id,
+                    meta.match_offset,
                 )?;
             }
         }
@@ -485,6 +551,7 @@ impl Evidence {
                     IndicatorType::Weak,
                     meta.depth + depth_increment,
                     meta.object_id,
+                    meta.match_offset,
                 )?;
             }
         }
@@ -498,10 +565,12 @@ impl Evidence {
         name: &str,
         indicator_type: IndicatorType,
     ) -> Result<(), Error> {
+        let mut removed = false;
+
         match indicator_type {
             IndicatorType::Strong => {
                 if let Some(metas) = self.strong.get_mut(name) {
-                    metas.pop();
+                    removed = metas.pop().is_some();
                     if metas.is_empty() {
                         self.strong.shift_remove(name);
                     }
@@ -510,7 +579,7 @@ impl Evidence {
 
             IndicatorType::PotentiallyUnwanted => {
                 if let Some(metas) = self.pua.get_mut(name) {
-                    metas.pop();
+                    removed = metas.pop().is_some();
                     if metas.is_empty() {
                         self.pua.shift_remove(name);
                     }
@@ -519,7 +588,7 @@ impl Evidence {
 
             IndicatorType::Weak => {
                 if let Some(metas) = self.weak.get_mut(name) {
-                    metas.pop();
+                    removed = metas.pop().is_some();
                     if metas.is_empty() {
                         self.weak.shift_remove(name);
                     }
@@ -527,6 +596,76 @@ impl Evidence {
             }
         }
 
-        Ok(())
+        if removed {
+            Ok(())
+        } else {
+            Err(Error::InvalidParameter("indicator was not present in evidence".to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn evidence_queries_reject_null_handles() {
+        unsafe {
+            assert!(!_evidence_render_verdict(std::ptr::null_mut()));
+            assert!(_evidence_get_last_alert(std::ptr::null_mut()).is_null());
+            assert!(_evidence_get_indicator(
+                std::ptr::null_mut(),
+                IndicatorType::Strong,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+            .is_null());
+        }
+    }
+
+    #[test]
+    fn evidence_mutations_reject_null_handles_with_errors() {
+        let name = CString::new("indicator").expect("C string");
+        let mut add_error: *mut FFIError = std::ptr::null_mut();
+        let mut remove_error: *mut FFIError = std::ptr::null_mut();
+        let mut child_error: *mut FFIError = std::ptr::null_mut();
+
+        assert!(!unsafe {
+            _evidence_new_from_child(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                false,
+                &mut child_error,
+            )
+        });
+        assert!(!child_error.is_null());
+        unsafe { crate::ffi_util::ffierror_free(child_error) };
+
+        assert!(!unsafe {
+            _evidence_add_indicator(
+                std::ptr::null_mut(),
+                name.as_ptr(),
+                IndicatorType::Strong,
+                0,
+                false,
+                0,
+                &mut add_error,
+            )
+        });
+        assert!(!add_error.is_null());
+        unsafe { crate::ffi_util::ffierror_free(add_error) };
+
+        assert!(!unsafe {
+            _evidence_remove_indicator(
+                std::ptr::null_mut(),
+                name.as_ptr(),
+                IndicatorType::Strong,
+                &mut remove_error,
+            )
+        });
+        assert!(!remove_error.is_null());
+        unsafe { crate::ffi_util::ffierror_free(remove_error) };
     }
 }

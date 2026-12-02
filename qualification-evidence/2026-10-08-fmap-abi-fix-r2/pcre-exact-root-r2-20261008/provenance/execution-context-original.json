@@ -1,0 +1,55 @@
+{
+  "record_type": "clamav32gb-pcre-execution-context",
+  "record_status": "complete; two sequential jobs from the same existing isolated container",
+  "source": {
+    "candidate_manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+    "candidate_package_sha256": "ef54f789649bea7d4c0a1ee57c555495e33ceccf0ca1d1f8b94a819f4ff5d5fe",
+    "build_identity_cmakecache_sha256": "eefff7052ec008e86d0de9ebedc5de485dd64ad8ebe9d1a865292dd10a913355",
+    "scanner_sha256": "ac7891ebf5349a1c74f0bc964312dce81fd5496ac29e89d834377f4d3a9679db",
+    "fixture": {
+      "remote_path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+      "bytes": 34359738368,
+      "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a"
+    }
+  },
+  "execution_policy": {
+    "host": "sonic1",
+    "login_profile": "sonic1-camera-key",
+    "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "docker_image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "memory_limit_bytes": 51539607552,
+    "memory_swap_limit_bytes": 51539607552,
+    "host_ram_bytes": 66800082944,
+    "host_available_ram_preflight_bytes": 61483520000,
+    "host_swap_bytes": 0,
+    "network": "none",
+    "read_only_rootfs": true,
+    "privileged": false,
+    "capabilities_dropped": ["ALL"],
+    "source_mount_read_only": true,
+    "evidence_mount_read_write": true,
+    "seccomp_profile_sha256": "71559f2121aed82810856bd23014389f6eb8fae40596407f71997868614533b7",
+    "seccomp_default_action": "SCMP_ACT_ERRNO",
+    "pager_exception": "userfaultfd only when argument 0 equals 526337; no unconfined mode"
+  },
+  "runs": {
+    "detection": {
+      "mcp_ssh_job_id": "job_3f7765f3f54f416c935b1fca25867d1a",
+      "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "root_pid": 152880,
+      "exit_code": 1,
+      "completion": "DETECTION_TERMINATED"
+    },
+    "continuation": {
+      "mcp_ssh_job_id": "job_9cee7a37c267456889711fab4ff71441",
+      "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "root_pid": 158133,
+      "exit_code": 0,
+      "completion": "COMPLETE"
+    }
+  }
+}

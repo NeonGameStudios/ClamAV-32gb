@@ -1,0 +1,55 @@
+{
+  "record_type": "read-only Sonic1/R2-container admission refresh",
+  "observed_window_utc": {
+    "start": "2026-10-08 12:47:29 UTC",
+    "end": "2026-10-08 12:47:43 UTC"
+  },
+  "scope": {
+    "host": "sonic1",
+    "login_profile": "sonic1-camera-key",
+    "collection": "MCP-SSH read-only diagnostics",
+    "qualification_result": false,
+    "workload_started": false,
+    "host_or_container_state_changed": false,
+    "container_identity_verified_before_cgroup_read": true,
+    "note": "Transient admission snapshot only; not qualification evidence or a reusable admission pass."
+  },
+  "container": {
+    "name": "clamav-fmap-abi-fix-r1-pcre-20261008",
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "state": "running",
+    "docker_stats": "23.95GiB / 48GiB",
+    "cgroup_v2_memory": {
+      "current_bytes": 26074902528,
+      "maximum_bytes": 51539607552,
+      "headroom_bytes": 25464705024,
+      "swap_current_bytes": 0,
+      "swap_maximum": "max",
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 2129988,
+        "oom": 0,
+        "oom_kill": 0,
+        "note": "Cumulative counters; no baseline was captured for this refresh."
+      }
+    }
+  },
+  "host": {
+    "memory_total_bytes": 66800082944,
+    "memory_used_bytes": 991698944,
+    "memory_free_bytes": 26023301120,
+    "memory_available_bytes": 61477036032,
+    "swap_total_bytes": 0,
+    "swap_used_bytes": 0
+  },
+  "admission_check": {
+    "required_effective_available_kib": 50331648,
+    "effective_available_kib": 24867876,
+    "shortfall_kib": 25463772,
+    "calculation": "min(host MemAvailable, max(0, cgroup memory.max - memory.current)); integer KiB, matching largefile_host_preflight.sh",
+    "result": "fail",
+    "reason": "The existing container has only 24,867,876 KiB effective headroom at this refresh, below the fixed 48-GiB admission requirement; no new workload was started."
+  }
+}

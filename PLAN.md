@@ -1,10 +1,14 @@
 # ClamAV 32 GiB Full-Scan Completion Plan
 
+For step-by-step execution and bounded Luna 5.6 task prompts, start with the
+[execution roadmap](docs/32gb-luna-execution-roadmap.md). PLAN.md remains the
+authoritative release contract; the execution guide does not certify completion.
+
 ## Summary
 
 The fork is ClamAV 1.5.3 with a mostly C scanning engine in `libclamav`, several Rust parsers, and thin front ends for `clamscan`, `clamd`, `clamdscan`, milter, and on-access scanning. Those front ends largely converge on the same descriptor/fmap pipeline, so the existing 64-bit raw-scanning foundation is strong; the unfinished work is cumulative accounting, resource admission, complete parser coverage, and reliable proof of completeness.
 
-Use [ClamAV-32gb](/Volumes/512gbNVME/github-external/ClamAV-32gb) as the canonical Git repository. The release contract is:
+Use [ClamAV-32gb](<repository-root>) as the canonical Git repository. The release contract is:
 
 - Accept every input from zero through exactly 32 GiB across modern library APIs, CLI/stdin, clamd path/FILDES/INSTREAM command families, clamdscan modes, milter, and on-access scanning.
 - Fully inspect every structurally confirmed layer handled by an enabled parser, subject to the shared 64 GiB logical, file-count, recursion, temporary-space, and four-hour limits.
@@ -92,7 +96,7 @@ Add versioned, backward-compatible interfaces:
 - **Weekly/release candidate:** use manifest-bound, fully allocated exact-32-GiB and 32-GiB+1 fixtures. Exercise library path/fd/fmap, clamscan file/stdin, every clamd command family, clamdscan stream/fdpass/multiscan combinations, milter, and privileged fanotify on-access.
 - Include exact-tail PCRE, bytecode-v2, raw, archive-member, MIME-attachment, and embedded-PE markers. Detection tests require the expected signature and offset; bare `FOUND` is insufficient because limit heuristics also use it.
 - Every parser dispatch branch receives a 32 GiB outer-coordinate fixture. Each implementation family also receives a fully materialized exact-edge case; smaller homologous fixtures cover exhaustive malformed and decoder-state combinations.
-- Acceptance requires peak process RSS no higher than 40 GiB during PCRE, post-PCRE RSS below 12 GiB before deep parsing, temporary usage no higher than 64 GiB, no swap/OOM/sanitizer diagnostics, completion within four hours, daemon health after each case, and no leaked temporary files, sockets, PIDs, or processes.
+- Acceptance requires peak process RSS no higher than 40 GiB during PCRE, post-PCRE RSS below 12 GiB before deep parsing, temporary usage no higher than 64 GiB, no swap/OOM/sanitizer diagnostics, completion within four hours, daemon health after each case, and no leaked temporary files, sockets, PIDs, or processes. The current runtime subcase caps whole-workload RSS at 32 GiB as an intentionally stricter bound; it does not replace the separate full-PCRE phase proof.
 - Test two simultaneous requests to prove the second remains queued and does not begin staging or reserve resources while the single worker is occupied.
 - A clean result is valid only with `CL_SUCCESS`, a clean/trusted verdict, report completion `COMPLETE`, and no required operation skipped. Incomplete results must remain non-cacheable. On-access must deny them.
 - Run a Sonic1 canary with current production CVDs and authorized real files, recording per-parser completion, limits, latency, RSS/PSS/VAS, page faults, I/O, temporary peaks, and report hashes before declaring production readiness.

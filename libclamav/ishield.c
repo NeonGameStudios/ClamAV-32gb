@@ -187,22 +187,36 @@ struct IS_FILEITEM {
 static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize);
 static const uint8_t skey[] = {0xec, 0xca, 0x79, 0xf8}; /* ~0x13, ~0x35, ~0x86, ~0x07 */
 
+static cl_error_t ishield_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
 cl_error_t cli_ishield_msi_header_check(cli_ctx *ctx, off_t offset)
 {
     static const uint8_t magic[] = "InstallShield\0";
     const uint8_t *buf;
     size_t remaining;
 
-    if (!ctx || !ctx->fmap)
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "InstallShield MSI header input map is unavailable");
+        return CL_EPARSE;
+    }
     if (offset < 0 || (uint64_t)offset > ctx->fmap->len)
         return CL_EFORMAT;
 
     remaining = ctx->fmap->len - (size_t)offset;
     if (remaining < sizeof(magic) - 1)
         return CL_EFORMAT;
-    if (!(buf = fmap_need_off_once(ctx->fmap, offset, sizeof(magic) - 1)))
+    if (!(buf = fmap_need_off_once(ctx->fmap, offset, sizeof(magic) - 1))) {
+        cli_mark_scan_incomplete(ctx, "InstallShield MSI header could not be read completely");
         return CL_EREAD;
+    }
     if (memcmp(buf, magic, sizeof(magic) - 1) != 0)
         return CL_EFORMAT;
 
@@ -210,10 +224,12 @@ cl_error_t cli_ishield_msi_header_check(cli_ctx *ctx, off_t offset)
      * after the 14-byte InstallShield marker. */
     if (remaining - (sizeof(magic) - 1) < 0x20)
         return CL_EPARSE;
-    if (!fmap_need_off_once(ctx->fmap, offset + (sizeof(magic) - 1), 0x20))
+    if (!fmap_need_off_once(ctx->fmap, offset + (sizeof(magic) - 1), 0x20)) {
+        cli_mark_scan_incomplete(ctx, "InstallShield MSI control header could not be read completely");
         return CL_EREAD;
+    }
 
-    return CL_SUCCESS;
+    return ishield_reconcile_status(ctx, CL_SUCCESS);
 }
 
 /* Extracts the content of MSI based IS */
@@ -224,15 +240,27 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
     unsigned int fcount, scanned = 0;
     fmap_t *map;
 
-    if (!ctx || !ctx->engine || !ctx->fmap)
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "InstallShield MSI input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
         return CL_ENULLARG;
     map = ctx->fmap;
 
     cli_dbgmsg("in ishield-msi\n");
-    if (!(buf = fmap_need_off_once(map, off, 0x20))) {
-        cli_dbgmsg("ishield-msi: short read for header\n");
+    if (off < 0 || (uint64_t)off > map->len || map->len - (size_t)off < 0x20) {
         cli_mark_scan_incomplete(ctx, "InstallShield MSI header is truncated");
         return CL_EPARSE;
+    }
+    if (!(buf = fmap_need_off_once(map, off, 0x20))) {
+        cli_dbgmsg("ishield-msi: read failure for header\n");
+        cli_mark_scan_incomplete(ctx, "InstallShield MSI header could not be read completely");
+        return CL_EREAD;
     }
 
     off += 0x20;
@@ -244,7 +272,7 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
 
     if (!(fcount = cli_readint32(buf))) {
         cli_dbgmsg("ishield-msi: no files?\n");
-        return CL_SUCCESS;
+        return ishield_reconcile_status(ctx, CL_SUCCESS);
     }
 
     while (fcount--) {
@@ -266,10 +294,15 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
             return CL_EMAXFILES;
         }
 
-        if (fmap_readn(map, &fb, off, sizeof(fb)) != sizeof(fb)) {
-            cli_dbgmsg("ishield-msi: short read for fileblock\n");
+        if ((uint64_t)off > map->len || sizeof(fb) > map->len - (size_t)off) {
+            cli_dbgmsg("ishield-msi: file record is outside the input map\n");
             cli_mark_scan_incomplete(ctx, "InstallShield MSI file record is truncated");
             return CL_EPARSE;
+        }
+        if (fmap_readn(map, &fb, off, sizeof(fb)) != sizeof(fb)) {
+            cli_dbgmsg("ishield-msi: fileblock could not be read completely\n");
+            cli_mark_scan_incomplete(ctx, "InstallShield MSI file record could not be read completely");
+            return CL_EREAD;
         }
 
         off += sizeof(fb);
@@ -299,12 +332,15 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
         }
 
         filename = cli_safer_strdup((const char *)key);
-        if (!filename)
+        if (!filename) {
+            cli_mark_scan_incomplete(ctx, "InstallShield MSI member name could not be allocated");
             return CL_EMEM;
+        }
 
         /* FIXMEISHIELD: cleanup the spam below */
         cli_dbgmsg("ishield-msi: File %s (csize: %llx, unk1:%x unk2:%x unk3:%x unk4:%x unk5:%x unk6:%x unk7:%x unk8:%x unk9:%x unk10:%x unk11:%x)\n", key, (long long)csize, fb.unk1, fb.unk2, fb.unk3, fb.unk4, fb.unk5, fb.unk6, fb.unk7, fb.unk8, fb.unk9, fb.unk10, fb.unk11);
         if (!(tempfile = cli_gentemp(ctx->this_layer_tmpdir))) {
+            cli_mark_scan_incomplete(ctx, "InstallShield MSI temporary output could not be created");
             if (NULL != filename) {
                 free(filename);
             }
@@ -313,6 +349,7 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
 
         if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
             cli_dbgmsg("ishield-msi: failed to create file %s\n", tempfile);
+            cli_mark_scan_incomplete(ctx, "InstallShield MSI temporary output could not be opened");
             free(tempfile);
             if (NULL != filename) {
                 free(filename);
@@ -327,12 +364,18 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
         memset(&z, 0, sizeof(z));
         if (inflateInit(&z) != Z_OK) {
             cli_mark_scan_incomplete(ctx, "InstallShield MSI decompressor could not be initialized");
-            close(ofd);
-            if (!ctx->engine->keeptmp)
-                (void)cli_unlink(tempfile);
+            ret = CL_EUNPACK;
+            if (close(ofd) != 0) {
+                cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output could not be closed");
+                ret = cli_merge_cleanup_status(ret, CL_EWRITE);
+            }
+            if (!ctx->engine->keeptmp && cli_unlink(tempfile) != 0) {
+                cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output could not be removed");
+                ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
+            }
             free(tempfile);
             free(filename);
-            return CL_EUNPACK;
+            return ret;
         }
 
         ret = CL_SUCCESS;
@@ -381,13 +424,32 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
                     break;
                 }
                 if (produced) {
-                    if (UINT64_MAX - temporary_reserved < (uint64_t)produced ||
-                        cli_scan_reserve_temporary(ctx, (uint64_t)produced) != CL_SUCCESS) {
+                    cl_error_t reserve_status;
+
+                    ret = cli_checktimelimit(ctx);
+                    if (ret != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "InstallShield MSI member output reached the configured time limit");
+                        break;
+                    }
+                    if (UINT64_MAX - temporary_reserved < (uint64_t)produced) {
                         cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output exceeds storage limits");
                         ret = CL_ERESOURCE;
                         break;
                     }
+                    reserve_status = cli_scan_reserve_temporary(ctx, (uint64_t)produced);
+                    if (reserve_status != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output exceeds storage limits");
+                        ret = reserve_status;
+                        break;
+                    }
                     temporary_reserved += (uint64_t)produced;
+                    ret = cli_checktimelimit(ctx);
+                    if (ret != CL_SUCCESS) {
+                        cli_scan_release_temporary(ctx, (uint64_t)produced);
+                        temporary_reserved -= (uint64_t)produced;
+                        cli_mark_scan_incomplete(ctx, "InstallShield MSI member output reached the configured time limit");
+                        break;
+                    }
                     if (cli_writen(ofd, obuf, produced) != produced) {
                         cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output could not be written completely");
                         ret = CL_EWRITE;
@@ -414,7 +476,10 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
             } while (z.avail_in != 0 || z.avail_out == 0);
         }
 
-        inflateEnd(&z);
+        if (inflateEnd(&z) != Z_OK) {
+            cli_mark_scan_incomplete(ctx, "InstallShield MSI decompressor could not be finalized");
+            ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+        }
 
         if (ret == CL_SUCCESS && !stream_complete) {
             cli_mark_scan_incomplete(ctx, "InstallShield MSI compressed member ended before stream completion");
@@ -434,15 +499,13 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
         }
         if (close(ofd) != 0) {
             cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output could not be closed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EWRITE;
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
         }
 
         if (!ctx->engine->keeptmp) {
             if (cli_unlink(tempfile)) {
                 cli_mark_scan_incomplete(ctx, "InstallShield MSI member temporary output could not be removed");
-                if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                    ret = CL_EUNLINK;
+                ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
             }
         }
         free(tempfile);
@@ -459,7 +522,7 @@ cl_error_t cli_scanishield_msi(cli_ctx *ctx, off_t off)
 
         scanned++;
     }
-    return CL_SUCCESS;
+    return ishield_reconcile_status(ctx, CL_SUCCESS);
 }
 
 struct IS_CABSTUFF {
@@ -477,6 +540,38 @@ static void md5str(uint8_t *sum);
 static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c);
 static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint64_t csize);
 
+static const char *ishield_need_str(cli_ctx *ctx, off_t offset, size_t input_end, cl_error_t *status)
+{
+    size_t at;
+    size_t available;
+
+    if (status == NULL)
+        return NULL;
+    *status = CL_EPARSE;
+
+    if (ctx == NULL || ctx->fmap == NULL || offset < 0 ||
+        (uint64_t)offset >= (uint64_t)input_end)
+        return NULL;
+
+    at        = (size_t)offset;
+    available = input_end - at;
+    return (const char *)fmap_need_offstr_once_status(
+        ctx->fmap, at, MIN((size_t)2048, available), status);
+}
+
+static cl_error_t ishield_string_failure(cli_ctx *ctx, cl_error_t status,
+                                         const char *parse_reason,
+                                         const char *read_reason)
+{
+    if (status == CL_EREAD) {
+        cli_mark_scan_incomplete(ctx, read_reason);
+        return CL_EREAD;
+    }
+
+    cli_mark_scan_incomplete(ctx, parse_reason);
+    return CL_EPARSE;
+}
+
 /* Extract the content of older (non-MSI) IS */
 cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
 {
@@ -489,8 +584,17 @@ cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
     fmap_t *map;
     unsigned fc = 0;
     size_t input_end;
+    cl_error_t string_status;
 
-    if (!ctx || !ctx->engine || !ctx->fmap)
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "InstallShield input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
         return CL_ENULLARG;
     map = ctx->fmap;
 
@@ -501,36 +605,41 @@ cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
     input_end = (size_t)off + sz;
 
     while (ret == CL_SUCCESS) {
-        fname = fmap_need_offstr(map, coff, 2048);
+        if (coff >= 0 && (size_t)coff == input_end)
+            break;
+
+        fname = ishield_need_str(ctx, coff, input_end, &string_status);
         if (!fname) {
-            if (coff < 0 || (size_t)coff != input_end) {
-                cli_mark_scan_incomplete(ctx, "InstallShield metadata ended before a complete file record");
-                ret = CL_EPARSE;
-            }
+            ret = ishield_string_failure(ctx, string_status,
+                                         "InstallShield metadata ended before a complete file record",
+                                         "InstallShield file name could not be read completely");
             break;
         }
         coff += strlen(fname) + 1;
 
-        path = fmap_need_offstr(map, coff, 2048);
+        path = ishield_need_str(ctx, coff, input_end, &string_status);
         if (!path) {
-            cli_mark_scan_incomplete(ctx, "InstallShield file record ended before its path");
-            ret = CL_EPARSE;
+            ret = ishield_string_failure(ctx, string_status,
+                                         "InstallShield file record ended before its path",
+                                         "InstallShield file path could not be read completely");
             break;
         }
         coff += strlen(path) + 1;
 
-        version = fmap_need_offstr(map, coff, 2048);
+        version = ishield_need_str(ctx, coff, input_end, &string_status);
         if (!version) {
-            cli_mark_scan_incomplete(ctx, "InstallShield file record ended before its version");
-            ret = CL_EPARSE;
+            ret = ishield_string_failure(ctx, string_status,
+                                         "InstallShield file record ended before its version",
+                                         "InstallShield file version could not be read completely");
             break;
         }
         coff += strlen(version) + 1;
 
-        strsz = fmap_need_offstr(map, coff, 2048);
+        strsz = ishield_need_str(ctx, coff, input_end, &string_status);
         if (!strsz) {
-            cli_mark_scan_incomplete(ctx, "InstallShield file record ended before its size");
-            ret = CL_EPARSE;
+            ret = ishield_string_failure(ctx, string_status,
+                                         "InstallShield file record ended before its size",
+                                         "InstallShield file size could not be read completely");
             break;
         }
         coff += strlen(strsz) + 1;
@@ -577,6 +686,7 @@ cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
                 if (i == c.cabcnt) {
                     c.cabcnt++;
                     if (!(c.cabs = cli_max_realloc_or_free(c.cabs, sizeof(struct CABARRAY) * c.cabcnt))) {
+                        cli_mark_scan_incomplete(ctx, "InstallShield CAB index could not be allocated");
                         ret = CL_EMEM;
                         break;
                     }
@@ -591,7 +701,6 @@ cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
             }
         }
 
-        fmap_unneed_ptr(map, fname, data - fname);
         ret = is_dump_and_scan(ctx, coff, fsize);
         coff += fsize;
     }
@@ -616,7 +725,7 @@ cl_error_t cli_scanishield(cli_ctx *ctx, off_t off, size_t sz)
         free(c.cabs);
     }
 
-    return ret;
+    return ishield_reconcile_status(ctx, ret);
 }
 
 /* Utility func to scan a fd @ a given offset and size */
@@ -630,6 +739,14 @@ static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize)
     fmap_t *map = ctx->fmap;
 
     if (!fsize) {
+        /* An empty embedded file has no payload to materialize, but remains
+         * a logical child and must consume one MaxFiles slot. */
+        ret = cli_updatelimits(ctx, 0);
+        if (ret != CL_SUCCESS) {
+            if (ret != CL_ETIMEOUT && ret != CL_BREAK)
+                cli_mark_scan_incomplete(ctx, "InstallShield empty member exceeds configured scan limits");
+            return ret;
+        }
         cli_dbgmsg("ishield: skipping empty file\n");
         return CL_SUCCESS;
     }
@@ -646,19 +763,28 @@ static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize)
         return ret;
     }
 
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "InstallShield embedded file output reached the configured time limit");
+        return ret;
+    }
+
     temporary_reserved = (uint64_t)fsize;
-    if (cli_scan_reserve_temporary(ctx, temporary_reserved) != CL_SUCCESS) {
+    ret = cli_scan_reserve_temporary(ctx, temporary_reserved);
+    if (ret != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "InstallShield embedded file exceeds temporary storage limits");
-        return CL_ERESOURCE;
+        return ret;
     }
 
     if (!(fname = cli_gentemp(ctx->this_layer_tmpdir))) {
+        cli_mark_scan_incomplete(ctx, "InstallShield embedded file temporary output could not be created");
         cli_scan_release_temporary(ctx, temporary_reserved);
         return CL_EMEM;
     }
 
     if ((ofd = open(fname, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
         cli_errmsg("ishield: failed to create file %s\n", fname);
+        cli_mark_scan_incomplete(ctx, "InstallShield embedded file temporary output could not be opened");
         free(fname);
         cli_scan_release_temporary(ctx, temporary_reserved);
         return CL_ECREAT;
@@ -673,6 +799,11 @@ static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize)
             cli_dbgmsg("ishield: read error\n");
             cli_mark_scan_incomplete(ctx, "InstallShield embedded file could not be read completely");
             ret = CL_EREAD;
+            break;
+        }
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "InstallShield embedded file output reached the configured time limit");
             break;
         }
         if (cli_writen(ofd, buf, rd) != rd) {
@@ -696,15 +827,13 @@ static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize)
 
     if (close(ofd) != 0) {
         cli_mark_scan_incomplete(ctx, "InstallShield embedded file temporary output could not be closed");
-        if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-            ret = CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
 
     if (!ctx->engine->keeptmp) {
         if (cli_unlink(fname)) {
             cli_mark_scan_incomplete(ctx, "InstallShield embedded file temporary output could not be removed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EUNLINK;
+            ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
         }
     }
 
@@ -737,13 +866,17 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
         cli_mark_scan_incomplete(ctx, "InstallShield header is outside the containing map");
         return CL_EPARSE;
     }
+    if (c->hdrsz < sizeof(*h1)) {
+        cli_mark_scan_incomplete(ctx, "InstallShield header is truncated");
+        return CL_EPARSE;
+    }
 
     /* Only pin the structure currently being read. The old c->hdrsz request
      * could fault an attacker-controlled multi-gigabyte header into memory. */
     if (!(h1 = fmap_need_off(map, (size_t)c->hdr, sizeof(*h1)))) {
         cli_dbgmsg("is_parse_hdr: not enough room for H1\n");
-        cli_mark_scan_incomplete(ctx, "InstallShield header is truncated");
-        return CL_EPARSE;
+        cli_mark_scan_incomplete(ctx, "InstallShield header could not be read completely");
+        return CL_EREAD;
     }
 
     hdr = (char *)h1;
@@ -823,13 +956,22 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
         struct IS_FILEITEM *file = (struct IS_FILEITEM *)fmap_need_off(map, c->hdr + off, sizeof(*file));
 
         if (file) {
+            struct IS_FILEITEM file_snapshot;
             const char *emptyname = "", *dir_name = emptyname, *file_name = emptyname;
-            uint64_t dir_rel  = (uint64_t)h1_data_off + objs_dirs_off + 4ULL * le32_to_host(file->dir_id); /* rel off of dir entry from array of rel ptrs */
-            uint64_t file_rel = (uint64_t)objs_dirs_off + h1_data_off + le32_to_host(file->str_name_off);  /* rel off of fname */
+            uint64_t dir_rel, file_rel;
             uint64_t file_stream_off, file_size, file_csize;
-            uint16_t cabno;
+            uint16_t cabno, file_flags;
 
-            memcpy(hash, file->md5, 16);
+            /* Snapshot fixed metadata before any name lookup or nested CAB scan.
+             * The file-record window must not span recursive parser work. */
+            memcpy(&file_snapshot, file, sizeof(file_snapshot));
+            fmap_unneed_ptr(map, file, sizeof(*file));
+            file = NULL;
+
+            dir_rel  = (uint64_t)h1_data_off + objs_dirs_off + 4ULL * le32_to_host(file_snapshot.dir_id); /* rel off of dir entry from array of rel ptrs */
+            file_rel = (uint64_t)objs_dirs_off + h1_data_off + le32_to_host(file_snapshot.str_name_off);  /* rel off of fname */
+
+            memcpy(hash, file_snapshot.md5, 16);
             md5str((uint8_t *)hash);
             if (dir_rel <= c->hdrsz && 4 <= c->hdrsz - dir_rel &&
                 fmap_need_ptr_once(map, &hdr[(size_t)dir_rel], 4)) {
@@ -845,12 +987,13 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                 fmap_need_str(map, &hdr[(size_t)file_rel], MIN((size_t)4096, c->hdrsz - (size_t)file_rel)))
                 file_name = &hdr[(size_t)file_rel];
 
-            file_stream_off = le64_to_host(file->stream_off);
-            file_size       = le64_to_host(file->size);
-            file_csize      = le64_to_host(file->csize);
-            cabno           = le16_to_host(file->datafile_id);
+            file_stream_off = le64_to_host(file_snapshot.stream_off);
+            file_size       = le64_to_host(file_snapshot.size);
+            file_csize      = le64_to_host(file_snapshot.csize);
+            cabno           = le16_to_host(file_snapshot.datafile_id);
+            file_flags      = le16_to_host(file_snapshot.flags);
 
-            switch (le16_to_host(file->flags)) {
+            switch (file_flags) {
                 case 0:
                 case 8:
                     /* FIXMEISHIELD: for FS scan ? */
@@ -865,8 +1008,18 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                                dir_name,
                                file_name,
                                (long long)file_size, (long long)file_csize, hash, (long long)file_stream_off,
-                               cabno, file->unk13, file->unk14, file->unk15);
-                    if (file->flag_has_dup & 1)
+                               cabno, file_snapshot.unk13, file_snapshot.unk14, file_snapshot.unk15);
+                    /* Names are useful for diagnostics, but must be released
+                     * before is_extract_cab() starts recursive fmap work. */
+                    if (file_name != emptyname) {
+                        fmap_unneed_ptr(map, (void *)file_name, strlen(file_name) + 1);
+                        file_name = emptyname;
+                    }
+                    if (dir_name != emptyname) {
+                        fmap_unneed_ptr(map, (void *)dir_name, strlen(dir_name) + 1);
+                        dir_name = emptyname;
+                    }
+                    if (file_snapshot.flag_has_dup & 1)
                         cli_dbgmsg("is_parse_hdr: not scanned (dup)\n");
                     else {
                         if (file_size) {
@@ -878,10 +1031,6 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                             if (limitret != CL_SUCCESS) {
                                 if (limitret != CL_ETIMEOUT)
                                     cli_mark_scan_incomplete(ctx, "InstallShield member exceeds configured scan limits");
-                                if (file_name != emptyname)
-                                    fmap_unneed_ptr(map, (void *)file_name, strlen(file_name) + 1);
-                                if (dir_name != emptyname)
-                                    fmap_unneed_ptr(map, (void *)dir_name, strlen(dir_name) + 1);
                                 return limitret;
                             }
 
@@ -902,10 +1051,6 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                                     if (ctx->engine->maxfiles && scanned >= ctx->engine->maxfiles) {
                                         cli_dbgmsg("is_parse_hdr: File limit reached (max: %u)\n", ctx->engine->maxfiles);
                                         cli_mark_scan_incomplete(ctx, "InstallShield CAB member count exceeds configured scan limits");
-                                        if (file_name != emptyname)
-                                            fmap_unneed_ptr(map, (void *)file_name, strlen(file_name) + 1);
-                                        if (dir_name != emptyname)
-                                            fmap_unneed_ptr(map, (void *)dir_name, strlen(dir_name) + 1);
                                         return CL_EMAXFILES;
                                     }
                                     scanned++;
@@ -921,13 +1066,17 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                                 cabret = CL_EPARSE;
                             }
                             if (cabret != CL_SUCCESS) {
-                                if (file_name != emptyname)
-                                    fmap_unneed_ptr(map, (void *)file_name, strlen(file_name) + 1);
-                                if (dir_name != emptyname)
-                                    fmap_unneed_ptr(map, (void *)dir_name, strlen(dir_name) + 1);
                                 return cabret;
                             }
                         } else {
+                            cl_error_t empty_status = cli_updatelimits(ctx, 0);
+
+                            if (empty_status != CL_SUCCESS) {
+                                if (empty_status != CL_ETIMEOUT && empty_status != CL_BREAK)
+                                    cli_mark_scan_incomplete(ctx, "InstallShield empty CAB member exceeds configured scan limits");
+                                return empty_status;
+                            }
+                            scanned++;
                             cli_dbgmsg("is_parse_hdr: skipped empty file\n");
                         }
                     }
@@ -940,7 +1089,6 @@ static cl_error_t is_parse_hdr(cli_ctx *ctx, struct IS_CABSTUFF *c)
                 fmap_unneed_ptr(map, (void *)file_name, strlen(file_name) + 1);
             if (dir_name != emptyname)
                 fmap_unneed_ptr(map, (void *)dir_name, strlen(dir_name) + 1);
-            fmap_unneed_ptr(map, file, sizeof(*file));
             /*
              * Keep walking after an unsupported record. Remember the parse
              * error and mark it incomplete after the member walk so a virus
@@ -987,8 +1135,14 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
     bool extraction_complete   = false;
     fmap_t *map              = ctx->fmap;
 
+    if (off > (uint64_t)map->len || csize > (uint64_t)(map->len - (size_t)off)) {
+        cli_mark_scan_incomplete(ctx, "InstallShield CAB member is outside the containing map");
+        return CL_EPARSE;
+    }
+
     if (!(outbuf = malloc(IS_CABBUFSZ))) {
         cli_errmsg("is_extract_cab: Unable to allocate memory for outbuf\n");
+        cli_mark_scan_incomplete(ctx, "InstallShield CAB output buffer could not be allocated");
         return CL_EMEM;
     }
 
@@ -999,20 +1153,29 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
         free(outbuf);
         return ret;
     }
-    if (cli_scan_reserve_temporary(ctx, size) != CL_SUCCESS) {
+    ret = cli_checktimelimit(ctx);
+    if (ret != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "InstallShield CAB output reached the configured time limit");
+        free(outbuf);
+        return ret;
+    }
+    ret = cli_scan_reserve_temporary(ctx, size);
+    if (ret != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "InstallShield CAB output exceeds temporary storage limits");
         free(outbuf);
-        return CL_ERESOURCE;
+        return ret;
     }
     temporary_reserved = size;
 
     if (!(tempfile = cli_gentemp(ctx->this_layer_tmpdir))) {
+        cli_mark_scan_incomplete(ctx, "InstallShield CAB temporary output could not be created");
         cli_scan_release_temporary(ctx, temporary_reserved);
         free(outbuf);
         return CL_EMEM;
     }
     if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
         cli_errmsg("is_extract_cab: failed to create file %s\n", tempfile);
+        cli_mark_scan_incomplete(ctx, "InstallShield CAB temporary output could not be opened");
         free(tempfile);
         free(outbuf);
         cli_scan_release_temporary(ctx, temporary_reserved);
@@ -1022,6 +1185,7 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
     while (csize) {
         uint16_t chunksz;
         bool chunk_complete = false;
+        bool z_initialized   = false;
 
         ret = cli_checktimelimit(ctx);
         if (ret != CL_SUCCESS)
@@ -1065,7 +1229,8 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
             ret = CL_EUNPACK;
             break;
         }
-        z.next_in  = (uint8_t *)inbuf;
+        z_initialized = true;
+        z.next_in     = (uint8_t *)inbuf;
         z.avail_in = chunksz;
         while (ret == CL_SUCCESS) {
             int zret;
@@ -1098,6 +1263,13 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
                     break;
                 }
 
+                if (writelen) {
+                    ret = cli_checktimelimit(ctx);
+                    if (ret != CL_SUCCESS) {
+                        cli_mark_scan_incomplete(ctx, "InstallShield CAB output reached the configured time limit");
+                        break;
+                    }
+                }
                 if (writelen && cli_writen(ofd, outbuf, writelen) != writelen) {
                     cli_mark_scan_incomplete(ctx, "InstallShield CAB temporary output could not be written completely");
                     ret = CL_EWRITE;
@@ -1127,7 +1299,10 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
             ret = CL_EUNPACK;
             break;
         }
-        inflateEnd(&z);
+        if (z_initialized && inflateEnd(&z) != Z_OK) {
+            cli_mark_scan_incomplete(ctx, "InstallShield CAB decompressor could not be finalized");
+            ret = cli_merge_cleanup_status(ret, CL_EUNPACK);
+        }
         if (!chunk_complete)
             break;
     }
@@ -1154,14 +1329,12 @@ static cl_error_t is_extract_cab(cli_ctx *ctx, uint64_t off, uint64_t size, uint
 
     if (close(ofd) != 0) {
         cli_mark_scan_incomplete(ctx, "InstallShield CAB temporary output could not be closed");
-        if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-            ret = CL_EWRITE;
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
     }
     if (!ctx->engine->keeptmp) {
         if (cli_unlink(tempfile)) {
             cli_mark_scan_incomplete(ctx, "InstallShield CAB temporary output could not be removed");
-            if (ret == CL_SUCCESS || ret == CL_VERIFIED)
-                ret = CL_EUNLINK;
+            ret = cli_merge_cleanup_status(ret, CL_EUNLINK);
         }
     }
     free(tempfile);

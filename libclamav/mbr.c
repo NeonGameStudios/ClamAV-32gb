@@ -65,7 +65,73 @@ static cl_error_t mbr_scanextprtn(cli_ctx *ctx, unsigned *prtncount, size_t extl
 static cl_error_t mbr_check_mbr(struct mbr_boot_record *record, size_t maplen, size_t sectorsize);
 static cl_error_t mbr_check_ebr(struct mbr_boot_record *record);
 static cl_error_t mbr_primary_partition_intersection(cli_ctx *ctx, struct mbr_boot_record mbr, size_t sectorsize);
-static cl_error_t mbr_extended_partition_intersection(cli_ctx *ctx, unsigned *prtncount, size_t extlba, size_t sectorsize);
+static cl_error_t mbr_extended_partition_intersection(cli_ctx *ctx, unsigned *prtncount, size_t extlba,
+                                                      size_t extlbasize, size_t sectorsize);
+
+static bool mbr_scale_lba(uint64_t lba, size_t sectorsize, size_t *offset)
+{
+    if (!offset || sectorsize == 0 || lba > SIZE_MAX / sectorsize)
+        return false;
+
+    *offset = (size_t)lba * sectorsize;
+    return true;
+}
+
+static bool mbr_add_lba(uint64_t left, uint64_t right, uint64_t *sum)
+{
+    if (!sum || left > UINT64_MAX - right)
+        return false;
+
+    *sum = left + right;
+    return true;
+}
+
+static bool mbr_boot_record_offset(uint64_t lba, size_t sectorsize, size_t *offset)
+{
+    size_t base;
+
+    if (sectorsize < sizeof(struct mbr_boot_record) ||
+        !mbr_scale_lba(lba, sectorsize, offset))
+        return false;
+
+    base = sectorsize - sizeof(struct mbr_boot_record);
+    if (*offset > SIZE_MAX - base)
+        return false;
+    *offset += base;
+    return true;
+}
+
+static bool mbr_boot_record_in_range(size_t offset, size_t range_start, size_t range_end)
+{
+    return offset >= range_start && offset <= range_end &&
+           sizeof(struct mbr_boot_record) <= range_end - offset;
+}
+
+static bool mbr_partition_range(uint64_t lba, uint64_t count, size_t sectorsize,
+                                size_t *offset, size_t *length)
+{
+    return mbr_scale_lba(lba, sectorsize, offset) &&
+           mbr_scale_lba(count, sectorsize, length);
+}
+
+static bool mbr_partition_extent_is_valid(const struct mbr_partition_entry *entry)
+{
+    /* A typed partition with no sectors cannot describe content.  Letting it
+     * through would create a zero-length nested scan and could make a
+     * structurally confirmed MBR appear complete without inspecting a real
+     * partition. Empty entries may retain stale coordinates and are allowed
+     * to follow the format's compatibility rules. */
+    return entry != NULL && (entry->type == MBR_EMPTY || entry->numLBA != 0);
+}
+
+static bool mbr_partition_start_is_valid(const struct mbr_partition_entry *entry)
+{
+    /* LBA zero contains the boot record. A typed entry beginning there would
+     * overlap the record that established the partition table and must not be
+     * handed to nested scanning. Empty entries may retain compatibility
+     * coordinates because they are never dispatched. */
+    return entry != NULL && (entry->type == MBR_EMPTY || entry->firstLBA != 0);
+}
 
 static cl_error_t mbr_read(cli_ctx *ctx, void *dst, size_t at, size_t len, const char *reason)
 {
@@ -90,6 +156,10 @@ cl_error_t cli_mbr_check(const unsigned char *buff, size_t len, size_t maplen)
     size_t mbr_base   = 0;
     size_t sectorsize = 512;
 
+    if (buff == NULL) {
+        return CL_ENULLARG;
+    }
+
     if (len < sectorsize) {
         return CL_EFORMAT;
     }
@@ -99,7 +169,7 @@ cl_error_t cli_mbr_check(const unsigned char *buff, size_t len, size_t maplen)
     mbr_convert_to_host(&mbr);
 
     if ((mbr.entries[0].type == MBR_PROTECTIVE) || (mbr.entries[0].type == MBR_HYBRID))
-        return CL_TYPE_GPT;
+        return (cl_error_t)CL_TYPE_GPT;
 
     return mbr_check_mbr(&mbr, maplen, sectorsize);
 }
@@ -108,19 +178,25 @@ cl_error_t cli_mbr_check2(cli_ctx *ctx, size_t sectorsize)
 {
     struct mbr_boot_record mbr;
     cl_error_t read_status;
-    size_t pos = 0, mbr_base = 0;
+    size_t pos = 0;
     size_t maplen;
 
-    if (!ctx || !ctx->fmap) {
-        cli_errmsg("cli_scanmbr: Invalid context\n");
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_errmsg("cli_scanmbr: Invalid context\n");
+        cli_mark_scan_incomplete(ctx, "MBR input map is unavailable");
+        return CL_EPARSE;
     }
 
     /* sector size calculation, actual value is OS dependent */
     if (sectorsize == 0)
         sectorsize = MBR_SECTOR_SIZE;
 
-    mbr_base = sectorsize - sizeof(struct mbr_boot_record);
+    if (sectorsize < sizeof(struct mbr_boot_record)) {
+        cli_mark_scan_incomplete(ctx, "MBR sector size is too small for a boot record");
+        return CL_EFORMAT;
+    }
 
     /* size of total file must be a multiple of the sector size */
     maplen = ctx->fmap->len;
@@ -131,7 +207,10 @@ cl_error_t cli_mbr_check2(cli_ctx *ctx, size_t sectorsize)
     }
 
     /* sector 0 (first sector) is the master boot record */
-    pos = (MBR_SECTOR * sectorsize) + mbr_base;
+    if (!mbr_boot_record_offset(MBR_SECTOR, sectorsize, &pos)) {
+        cli_mark_scan_incomplete(ctx, "MBR master boot record coordinate overflowed");
+        return CL_EFORMAT;
+    }
 
     /* read the master boot record */
     read_status = mbr_read(ctx, &mbr, pos, sizeof(mbr), "MBR master boot record could not be read completely");
@@ -144,9 +223,13 @@ cl_error_t cli_mbr_check2(cli_ctx *ctx, size_t sectorsize)
     mbr_convert_to_host(&mbr);
 
     if ((mbr.entries[0].type == MBR_PROTECTIVE) || (mbr.entries[0].type == MBR_HYBRID))
-        return CL_TYPE_GPT;
+        return (cl_error_t)CL_TYPE_GPT;
 
-    return mbr_check_mbr(&mbr, maplen, sectorsize);
+    cl_error_t status = mbr_check_mbr(&mbr, maplen, sectorsize);
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
+
+    return status;
 }
 
 /* sets sectorsize to default value if specified to be 0 */
@@ -155,23 +238,40 @@ cl_error_t cli_scanmbr(cli_ctx *ctx, size_t sectorsize)
     cl_error_t status = CL_SUCCESS;
     struct mbr_boot_record mbr;
     enum MBR_STATE state = SEEN_NOTHING;
-    size_t pos = 0, mbr_base = 0, partoff = 0;
+    size_t pos = 0, partoff = 0;
     unsigned i = 0, prtncount = 0;
     size_t maplen, partsize;
 
     mbr_parsemsg("The start of something magnificent: MBR parsing\n");
 
-    if (!ctx || !ctx->fmap) {
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
         cli_errmsg("cli_scanmbr: Invalid context\n");
-        status = CL_ENULLARG;
+        cli_mark_scan_incomplete(ctx, "MBR input map is unavailable");
+        status = CL_EPARSE;
         goto done;
     }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+    if (SCAN_HEURISTIC_PARTITION_INTXN && ctx->dconf == NULL)
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        goto done;
 
     /* sector size calculation, actual value is OS dependent */
     if (sectorsize == 0)
         sectorsize = MBR_SECTOR_SIZE;
 
-    mbr_base = sectorsize - sizeof(struct mbr_boot_record);
+    if (sectorsize < sizeof(struct mbr_boot_record)) {
+        cli_mark_scan_incomplete(ctx, "MBR sector size is too small for a boot record");
+        status = CL_EFORMAT;
+        goto done;
+    }
 
     /* size of total file must be a multiple of the sector size */
     maplen = ctx->fmap->len;
@@ -183,7 +283,11 @@ cl_error_t cli_scanmbr(cli_ctx *ctx, size_t sectorsize)
     }
 
     /* sector 0 (first sector) is the master boot record */
-    pos = (MBR_SECTOR * sectorsize) + mbr_base;
+    if (!mbr_boot_record_offset(MBR_SECTOR, sectorsize, &pos)) {
+        cli_mark_scan_incomplete(ctx, "MBR master boot record coordinate overflowed");
+        status = CL_EFORMAT;
+        goto done;
+    }
 
     /* read the master boot record */
     status = mbr_read(ctx, &mbr, pos, sizeof(mbr), "MBR master boot record could not be read completely");
@@ -219,13 +323,21 @@ cl_error_t cli_scanmbr(cli_ctx *ctx, size_t sectorsize)
     prtncount = 0;
     cli_dbgmsg("MBR Signature: %x\n", mbr.signature);
     for (i = 0; i < MBR_MAX_PARTITION_ENTRIES && prtncount < ctx->engine->maxpartitions; ++i) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
         cli_dbgmsg("MBR Partition Entry %u:\n", i);
         cli_dbgmsg("Status: %u\n", mbr.entries[i].status);
         cli_dbgmsg("Type: %x\n", mbr.entries[i].type);
+        if (!mbr_partition_range(mbr.entries[i].firstLBA, mbr.entries[i].numLBA,
+                                 sectorsize, &partoff, &partsize)) {
+            cli_mark_scan_incomplete(ctx, "MBR partition coordinate overflowed");
+            status = CL_EFORMAT;
+            goto done;
+        }
         cli_dbgmsg("Blocks: [%u, +%u), ([%zu, +%zu))\n",
-                   mbr.entries[i].firstLBA, mbr.entries[i].numLBA,
-                   mbr.entries[i].firstLBA * sectorsize,
-                   mbr.entries[i].numLBA * sectorsize);
+                   mbr.entries[i].firstLBA, mbr.entries[i].numLBA, partoff, partsize);
 
         /* Handle MBR entry based on type */
         if (mbr.entries[i].type == MBR_EMPTY) {
@@ -246,8 +358,6 @@ cl_error_t cli_scanmbr(cli_ctx *ctx, size_t sectorsize)
         } else {
             prtncount++;
 
-            partoff  = mbr.entries[i].firstLBA * sectorsize;
-            partsize = mbr.entries[i].numLBA * sectorsize;
             mbr_parsemsg("cli_magic_scan_nested_fmap_type: [%u, +%u)\n", partoff, partsize);
             status = cli_magic_scan_nested_fmap_type(ctx->fmap, partoff, partsize, ctx, CL_TYPE_PART_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             if (status != CL_SUCCESS) {
@@ -277,6 +387,8 @@ done:
 
     if (ctx && status != CL_SUCCESS && status != CL_VIRUS && status != CL_BREAK && !ctx->scan_incomplete)
         cli_mark_scan_incomplete(ctx, "MBR inspection ended before completion");
+    if (ctx && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        status = CL_EPARSE;
 
     return status;
 }
@@ -286,22 +398,40 @@ static cl_error_t mbr_scanextprtn(cli_ctx *ctx, unsigned *prtncount, size_t extl
     cl_error_t status = CL_CLEAN;
     struct mbr_boot_record ebr;
     enum MBR_STATE state = SEEN_NOTHING;
-    size_t pos = 0, mbr_base = 0, logiclba = 0, extoff = 0, partoff = 0;
+    size_t pos = 0, logiclba = 0, extoff = 0, partoff = 0;
     size_t partsize, extsize;
+    size_t extend;
+    uint64_t record_lba, part_lba;
     unsigned i = 0, j = 0;
 
     ebr_parsemsg("The start of something exhausting: EBR parsing\n");
 
-    mbr_base = sectorsize - sizeof(struct mbr_boot_record);
-
     logiclba = 0;
-    extoff   = extlba * sectorsize;
-    extsize  = extlbasize * sectorsize;
+    if (!mbr_partition_range(extlba, extlbasize, sectorsize, &extoff, &extsize) ||
+        extoff > SIZE_MAX - extsize) {
+        cli_mark_scan_incomplete(ctx, "MBR extended partition coordinate overflowed");
+        return CL_EFORMAT;
+    }
+    extend = extoff + extsize;
     do {
-        pos = extlba * sectorsize; /* start of extended partition */
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
+        if (!mbr_add_lba(extlba, logiclba, &record_lba) ||
+            !mbr_boot_record_offset(record_lba, sectorsize, &pos)) {
+            cli_mark_scan_incomplete(ctx, "MBR extended boot record coordinate overflowed");
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        if (!mbr_boot_record_in_range(pos, extoff, extend)) {
+            cli_mark_scan_incomplete(ctx, "MBR extended boot record lies outside the extended partition");
+            status = CL_EFORMAT;
+            goto done;
+        }
 
         /* read the extended boot record */
-        pos += (logiclba * sectorsize) + mbr_base;
         status = mbr_read(ctx, &ebr, pos, sizeof(ebr), "MBR extended boot record could not be read completely");
         if (status != CL_SUCCESS) {
             cli_dbgmsg("cli_scanebr: Invalid extended boot record\n");
@@ -326,13 +456,20 @@ static cl_error_t mbr_scanextprtn(cli_ctx *ctx, unsigned *prtncount, size_t extl
         cli_dbgmsg("EBR Signature: %x\n", ebr.signature);
         for (j = 0; j < MBR_MAX_PARTITION_ENTRIES; ++j) {
             if (j < 2) {
+                size_t entry_offset, entry_length;
+
                 cli_dbgmsg("Logical Partition Entry %u:\n", j);
                 cli_dbgmsg("Status: %u\n", ebr.entries[j].status);
                 cli_dbgmsg("Type: %x\n", ebr.entries[j].type);
+                if (!mbr_partition_range(ebr.entries[j].firstLBA, ebr.entries[j].numLBA,
+                                         sectorsize, &entry_offset, &entry_length)) {
+                    cli_mark_scan_incomplete(ctx, "MBR logical partition coordinate overflowed");
+                    status = CL_EFORMAT;
+                    goto done;
+                }
                 cli_dbgmsg("Blocks: [%u, +%u), ([%lu, +%lu))\n",
                            ebr.entries[j].firstLBA, ebr.entries[j].numLBA,
-                           (unsigned long)(ebr.entries[j].firstLBA * sectorsize),
-                           (unsigned long)(ebr.entries[j].numLBA * sectorsize));
+                           (unsigned long)entry_offset, (unsigned long)entry_length);
 
                 if (ebr.entries[j].type == MBR_EMPTY) {
                     /* empty partition entry */
@@ -403,10 +540,14 @@ static cl_error_t mbr_scanextprtn(cli_ctx *ctx, unsigned *prtncount, size_t extl
                             goto done;
                     }
 
-                    partoff  = (extlba + logiclba + ebr.entries[j].firstLBA) * sectorsize;
-                    partsize = ebr.entries[j].numLBA * sectorsize;
-                    if (partoff + partsize > extoff + extsize) {
+                    if (!mbr_add_lba(extlba, logiclba, &part_lba) ||
+                        !mbr_add_lba(part_lba, ebr.entries[j].firstLBA, &part_lba) ||
+                        !mbr_partition_range(part_lba, ebr.entries[j].numLBA, sectorsize,
+                                             &partoff, &partsize) ||
+                        partoff < extoff || partoff > extend ||
+                        partsize > extend - partoff) {
                         cli_dbgmsg("cli_scanebr: Invalid extended partition entry\n");
+                        cli_mark_scan_incomplete(ctx, "MBR extended partition coordinate overflowed");
                         status = CL_EFORMAT;
                         goto done;
                     }
@@ -474,9 +615,21 @@ static cl_error_t mbr_check_mbr(struct mbr_boot_record *record, size_t maplen, s
             goto done;
         }
 
-        partoff  = record->entries[i].firstLBA * sectorsize;
-        partsize = record->entries[i].numLBA * sectorsize;
-        if (partoff + partsize > maplen) {
+        if (!mbr_partition_extent_is_valid(&record->entries[i])) {
+            cli_dbgmsg("cli_scanmbr: Non-empty partition has zero length\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        if (!mbr_partition_start_is_valid(&record->entries[i])) {
+            cli_dbgmsg("cli_scanmbr: Non-empty partition starts at LBA zero\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        if (!mbr_partition_range(record->entries[i].firstLBA, record->entries[i].numLBA,
+                                 sectorsize, &partoff, &partsize) ||
+            partoff > maplen || partsize > maplen - partoff) {
             cli_dbgmsg("cli_scanmbr: Invalid partition entry\n");
             status = CL_EFORMAT;
             goto done;
@@ -517,6 +670,20 @@ static cl_error_t mbr_check_ebr(struct mbr_boot_record *record)
         }
     }
 
+    for (i = 0; i < MBR_MAX_PARTITION_ENTRIES; ++i) {
+        if (!mbr_partition_extent_is_valid(&record->entries[i])) {
+            cli_dbgmsg("cli_scanmbr: Non-empty logical partition has zero length\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        if (!mbr_partition_start_is_valid(&record->entries[i])) {
+            cli_dbgmsg("cli_scanmbr: Non-empty logical partition starts at LBA zero\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+    }
+
     /* check the signature */
     if (record->signature != MBR_SIGNATURE) {
         cli_dbgmsg("cli_scanmbr: Invalid boot record signature\n");
@@ -540,6 +707,10 @@ static cl_error_t mbr_primary_partition_intersection(cli_ctx *ctx, struct mbr_bo
     partition_intersection_list_init(&prtncheck);
 
     for (i = 0; i < MBR_MAX_PARTITION_ENTRIES && prtncount < ctx->engine->maxpartitions; ++i) {
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
         if (mbr.entries[i].type == MBR_EMPTY) {
             /* empty partition entry */
             prtncount++;
@@ -556,6 +727,8 @@ static cl_error_t mbr_primary_partition_intersection(cli_ctx *ctx, struct mbr_bo
                         goto done;
                     }
                 } else {
+                    if (ret == CL_EMEM)
+                        cli_mark_scan_incomplete(ctx, "MBR partition intersection tracking could not be allocated");
                     status = ret;
                     goto done;
                 }
@@ -564,7 +737,8 @@ static cl_error_t mbr_primary_partition_intersection(cli_ctx *ctx, struct mbr_bo
             if (mbr.entries[i].type == MBR_EXTENDED) {
                 /* check the logical partitions */
                 ret = mbr_extended_partition_intersection(ctx, &prtncount,
-                                                          mbr.entries[i].firstLBA, sectorsize);
+                                                          mbr.entries[i].firstLBA,
+                                                          mbr.entries[i].numLBA, sectorsize);
                 if (ret != CL_SUCCESS) {
                     status = ret;
                     goto done;
@@ -581,27 +755,49 @@ done:
 }
 
 /* checks internal logical partitions */
-static cl_error_t mbr_extended_partition_intersection(cli_ctx *ctx, unsigned *prtncount, size_t extlba, size_t sectorsize)
+static cl_error_t mbr_extended_partition_intersection(cli_ctx *ctx, unsigned *prtncount, size_t extlba,
+                                                      size_t extlbasize, size_t sectorsize)
 {
     cl_error_t status = CL_CLEAN;
     cl_error_t ret;
     struct mbr_boot_record ebr;
     partition_intersection_list_t prtncheck;
     unsigned i, pitxn;
-    int mbr_base = 0;
     size_t pos = 0, logiclba = 0;
-
-    mbr_base = sectorsize - sizeof(struct mbr_boot_record);
+    size_t extoff = 0, extsize = 0, extend;
+    uint64_t record_lba;
 
     partition_intersection_list_init(&prtncheck);
+
+    if (!mbr_partition_range(extlba, extlbasize, sectorsize, &extoff, &extsize) ||
+        extoff > SIZE_MAX - extsize) {
+        cli_mark_scan_incomplete(ctx, "MBR extended intersection coordinate overflowed");
+        status = CL_EFORMAT;
+        goto done;
+    }
+    extend = extoff + extsize;
 
     logiclba = 0;
     i        = 0;
     do {
-        pos = extlba * sectorsize; /* start of extended partition */
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+
+        if (!mbr_add_lba(extlba, logiclba, &record_lba) ||
+            !mbr_boot_record_offset(record_lba, sectorsize, &pos)) {
+            cli_mark_scan_incomplete(ctx, "MBR extended intersection coordinate overflowed");
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        if (!mbr_boot_record_in_range(pos, extoff, extend)) {
+            cli_mark_scan_incomplete(ctx, "MBR extended intersection record lies outside the extended partition");
+            status = CL_EFORMAT;
+            goto done;
+        }
 
         /* read the extended boot record */
-        pos += (logiclba * sectorsize) + mbr_base;
         status = mbr_read(ctx, &ebr, pos, sizeof(ebr), "MBR extended intersection record could not be read completely");
         if (status != CL_SUCCESS) {
             cli_dbgmsg("cli_scanebr: Invalid extended boot record\n");
@@ -629,6 +825,8 @@ static cl_error_t mbr_extended_partition_intersection(cli_ctx *ctx, unsigned *pr
                     goto done;
                 }
             } else {
+                if (ret == CL_EMEM)
+                    cli_mark_scan_incomplete(ctx, "MBR partition intersection tracking could not be allocated");
                 status = ret;
                 goto done;
             }

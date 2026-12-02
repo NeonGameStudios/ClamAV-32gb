@@ -640,6 +640,25 @@ struct UNP {
     uint32_t error;
 };
 
+struct autoit_script_output {
+    cli_ctx *ctx;
+    uint8_t *pending;
+    size_t pending_length;
+    int fd;
+    uint64_t total;
+    uint64_t temporary_reserved;
+};
+
+static cl_error_t autoit_checktimelimit(cli_ctx *ctx, const char *reason)
+{
+    cl_error_t status = cli_checktimelimit(ctx);
+
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, reason);
+
+    return status;
+}
+
 static void autoit_output_destroy(struct UNP *UNP)
 {
     free(UNP->output_history);
@@ -651,8 +670,16 @@ static void autoit_output_destroy(struct UNP *UNP)
 
 static cl_error_t autoit_output_flush(struct UNP *UNP)
 {
+    cl_error_t status;
+
     if (UNP->output_pending_length == 0)
         return CL_SUCCESS;
+
+    status = autoit_checktimelimit(UNP->ctx, "AutoIt expanded member output reached the configured time limit");
+    if (status != CL_SUCCESS) {
+        UNP->error = 1;
+        return status;
+    }
 
     if (cli_writen(UNP->output_fd, UNP->output_pending, UNP->output_pending_length) != UNP->output_pending_length) {
         cli_mark_scan_incomplete(UNP->ctx, "AutoIt expanded member temporary output could not be written completely");
@@ -701,6 +728,127 @@ static cl_error_t autoit_output_byte(struct UNP *UNP, uint8_t value)
     return CL_SUCCESS;
 }
 
+static void autoit_script_output_destroy(struct autoit_script_output *output)
+{
+    if (!output)
+        return;
+
+    free(output->pending);
+    output->pending        = NULL;
+    output->pending_length = 0;
+}
+
+static cl_error_t autoit_script_output_flush(struct autoit_script_output *output)
+{
+    cl_error_t status;
+    uint64_t admitted;
+
+    if (!output || !output->ctx || output->fd < 0)
+        return CL_ENULLARG;
+    if (output->pending_length == 0)
+        return CL_SUCCESS;
+
+    status = autoit_checktimelimit(output->ctx, "AutoIt EA06 script output temporary admission reached the configured time limit");
+    if (status != CL_SUCCESS)
+        return status;
+
+    admitted = (uint64_t)output->pending_length;
+    status   = cli_scan_reserve_temporary(output->ctx, admitted);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(output->ctx, "AutoIt EA06 script output exceeds temporary storage limits");
+        return status;
+    }
+    output->temporary_reserved += admitted;
+
+    status = autoit_checktimelimit(output->ctx, "AutoIt EA06 script output reached the configured time limit");
+    if (status != CL_SUCCESS) {
+        cli_scan_release_temporary(output->ctx, admitted);
+        output->temporary_reserved -= admitted;
+        return status;
+    }
+
+    if (cli_writen(output->fd, output->pending, output->pending_length) != output->pending_length) {
+        cli_mark_scan_incomplete(output->ctx, "AutoIt EA06 script output could not be written completely");
+        return CL_EWRITE;
+    }
+
+    output->pending_length = 0;
+    return CL_SUCCESS;
+}
+
+static cl_error_t autoit_script_output_init(struct autoit_script_output *output, cli_ctx *ctx, int fd)
+{
+    if (!output || !ctx || fd < 0)
+        return CL_ENULLARG;
+
+    memset(output, 0, sizeof(*output));
+    output->ctx     = ctx;
+    output->fd      = fd;
+    output->pending = cli_max_malloc(AUTOIT_OUTPUT_CHUNK);
+    if (!output->pending) {
+        cli_mark_scan_incomplete(ctx, "AutoIt EA06 script output window could not be allocated");
+        return CL_EMEM;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_error_t autoit_script_output_append(struct autoit_script_output *output,
+                                              const void *data, size_t length)
+{
+    const uint8_t *source = data;
+    uint64_t projected;
+    cl_error_t status;
+
+    if (!output || !output->ctx || !output->pending || (length != 0 && !data))
+        return CL_ENULLARG;
+    if (length == 0)
+        return CL_SUCCESS;
+    if ((uint64_t)length > UINT64_MAX - output->total) {
+        cli_mark_scan_incomplete(output->ctx, "AutoIt EA06 script output size overflowed");
+        return CL_ERESOURCE;
+    }
+
+    projected = output->total + (uint64_t)length;
+    status    = cli_checklimits("cli_autoit", output->ctx, projected, 0, 0);
+    if (status != CL_SUCCESS)
+        return status;
+
+    while (length != 0) {
+        size_t available = AUTOIT_OUTPUT_CHUNK - output->pending_length;
+        size_t chunk     = MIN(length, available);
+
+        if (available == 0) {
+            status = autoit_script_output_flush(output);
+            if (status != CL_SUCCESS)
+                return status;
+            continue;
+        }
+
+        memcpy(output->pending + output->pending_length, source, chunk);
+        output->pending_length += chunk;
+        source += chunk;
+        length -= chunk;
+    }
+
+    output->total = projected;
+    return CL_SUCCESS;
+}
+
+static cl_error_t autoit_script_output_byte(struct autoit_script_output *output, uint8_t value)
+{
+    return autoit_script_output_append(output, &value, 1);
+}
+
+static cl_error_t autoit_script_output_token(struct autoit_script_output *output,
+                                             const char *token, size_t length)
+{
+    cl_error_t status = autoit_script_output_append(output, token, length);
+
+    if (status != CL_SUCCESS)
+        return status;
+    return autoit_script_output_byte(output, ' ');
+}
+
 static bool autoit_require_range(cli_ctx *ctx, fmap_t *map, const uint8_t *cursor, size_t length, const char *reason)
 {
     if (length == 0)
@@ -712,38 +860,90 @@ static bool autoit_require_range(cli_ctx *ctx, fmap_t *map, const uint8_t *curso
     return false;
 }
 
-static void autoit_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed, const char *reason)
+static void autoit_note_cleanup_failure(cli_ctx *ctx, cl_error_t *status, int failed,
+                                        cl_error_t cleanup_status, const char *reason)
 {
     if (!failed)
         return;
 
     cli_mark_scan_incomplete(ctx, reason);
-    if (*status == CL_SUCCESS || *status == CL_CLEAN || *status == CL_BREAK)
-        *status = CL_EUNLINK;
+    *status = cli_merge_cleanup_status(*status, cleanup_status);
 }
 
-static cl_error_t autoit_reserve_output(uint8_t **buffer, uint32_t *capacity, uint32_t used, size_t additional)
+static cl_error_t autoit_reconcile_status(cli_ctx *ctx, cl_error_t status)
 {
-    uint64_t required = (uint64_t)used + additional;
-    uint64_t new_capacity;
-    uint8_t *replacement;
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
 
-    if (required <= *capacity)
-        return CL_SUCCESS;
-    if (required > CLI_MAX_ALLOCATION)
-        return CL_EMAXSIZE;
+    return status;
+}
 
-    new_capacity = required + 512;
-    if (new_capacity > CLI_MAX_ALLOCATION)
-        new_capacity = required;
+static cl_error_t autoit_release_temp_member(cli_ctx *ctx, int *tempfd, char **tempfile,
+                                             uint64_t *temporary_reserved, cl_error_t status)
+{
+    if (*tempfd >= 0) {
+        autoit_note_cleanup_failure(ctx, &status, close(*tempfd) != 0,
+                                    CL_EWRITE,
+                                    "AutoIt EA06 member temporary output could not be closed");
+        *tempfd = -1;
+    }
+    if (*tempfile != NULL) {
+        if (!ctx->engine->keeptmp)
+            autoit_note_cleanup_failure(ctx, &status, cli_unlink(*tempfile) != 0,
+                                        CL_EUNLINK,
+                                        "AutoIt EA06 member temporary output could not be removed");
+        free(*tempfile);
+        *tempfile = NULL;
+    }
+    cli_scan_release_temporary(ctx, *temporary_reserved);
+    *temporary_reserved = 0;
+    return status;
+}
 
-    replacement = cli_max_realloc(*buffer, (size_t)new_capacity);
-    if (replacement == NULL)
-        return CL_EMEM;
+static cl_error_t autoit_scan_temp_member(cli_ctx *ctx, int *tempfd, char **tempfile,
+                                          uint64_t *temporary_reserved)
+{
+    cl_error_t status = CL_SUCCESS;
 
-    *buffer   = replacement;
-    *capacity = (uint32_t)new_capacity;
-    return CL_SUCCESS;
+    if (lseek(*tempfd, 0, SEEK_SET) == -1) {
+        cli_mark_scan_incomplete(ctx, "AutoIt EA06 member temporary output could not be rewound");
+        status = CL_ESEEK;
+    } else {
+        status = autoit_checktimelimit(ctx, "AutoIt EA06 member nested-scan handoff reached the configured time limit");
+        if (status == CL_SUCCESS)
+            status = cli_magic_scan_desc_type_reserved(*tempfd, *tempfile, ctx, CL_TYPE_ANY, NULL,
+                                                        LAYER_ATTRIBUTES_NONE);
+    }
+
+    return autoit_release_temp_member(ctx, tempfd, tempfile, temporary_reserved, status);
+}
+
+static bool autoit_script_read(cli_ctx *ctx, int input_fd, uint32_t offset, void *destination, size_t length,
+                               const char *reason)
+{
+    ssize_t bytes_read;
+
+    if (autoit_checktimelimit(ctx, "AutoIt EA06 script input traversal reached the configured time limit") != CL_SUCCESS)
+        return false;
+
+    bytes_read = pread(input_fd, destination, length, (off_t)offset);
+    if (bytes_read != (ssize_t)length) {
+        cli_mark_scan_incomplete(ctx, reason);
+        return false;
+    }
+
+    return true;
+}
+
+static cl_error_t autoit_script_abort(cli_ctx *ctx, struct autoit_script_output *output,
+                                      int *output_fd, char **output_file,
+                                      int *input_fd, char **input_file,
+                                      uint64_t *input_reserved, cl_error_t status)
+{
+    autoit_script_output_destroy(output);
+    status = autoit_release_temp_member(ctx, output_fd, output_file,
+                                        &output->temporary_reserved, status);
+    return autoit_release_temp_member(ctx, input_fd, input_file, input_reserved, status);
 }
 
 cl_error_t cli_autoit_header_check(cli_ctx *ctx, off_t offset)
@@ -776,16 +976,24 @@ cl_error_t cli_autoit_header_check(cli_ctx *ctx, off_t offset)
     const uint8_t *buf;
     size_t remaining;
 
-    if (!ctx || !ctx->fmap)
+    if (!ctx)
         return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "AutoIt input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (autoit_checktimelimit(ctx, "AutoIt header inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
     if (offset < 0 || (uint64_t)offset > ctx->fmap->len)
         return CL_EFORMAT;
 
     remaining = ctx->fmap->len - (size_t)offset;
     if (remaining < 1)
         return CL_EFORMAT;
-    if (!(buf = fmap_need_off_once(ctx->fmap, offset, 1)))
+    if (!(buf = fmap_need_off_once(ctx->fmap, offset, 1))) {
+        cli_mark_scan_incomplete(ctx, "AutoIt header version byte could not be read completely");
         return CL_EREAD;
+    }
 
     /* File-type recognition normally reports the 23-byte signature prefix;
      * accepting the version byte directly also keeps this check usable by
@@ -793,38 +1001,37 @@ cl_error_t cli_autoit_header_check(cli_ctx *ctx, off_t offset)
     if ((*buf != 0x35) && (*buf != 0x36)) {
         if (remaining < sizeof(signature_prefix) + 1)
             return CL_EFORMAT;
-        if (!(buf = fmap_need_off_once(ctx->fmap, offset, sizeof(signature_prefix) + 1)))
+        if (!(buf = fmap_need_off_once(ctx->fmap, offset, sizeof(signature_prefix) + 1))) {
+            cli_mark_scan_incomplete(ctx, "AutoIt header signature could not be read completely");
             return CL_EREAD;
+        }
         if (memcmp(buf, signature_prefix, sizeof(signature_prefix)) != 0)
             return CL_EFORMAT;
         if ((buf[sizeof(signature_prefix)] != 0x35) && (buf[sizeof(signature_prefix)] != 0x36))
             return CL_EFORMAT;
         if (remaining - (sizeof(signature_prefix) + 1) < 16)
             return CL_EPARSE;
-        return CL_SUCCESS;
+        return autoit_reconcile_status(ctx, CL_SUCCESS);
     }
 
     if (remaining < 17)
         return CL_EPARSE;
-    if (!fmap_need_off_once(ctx->fmap, offset, 17))
+    if (!fmap_need_off_once(ctx->fmap, offset, 17)) {
+        cli_mark_scan_incomplete(ctx, "AutoIt header body could not be read completely");
         return CL_EREAD;
-    return CL_SUCCESS;
+    }
+    return autoit_reconcile_status(ctx, CL_SUCCESS);
 }
-
-#define AUTOIT_RESERVE_OR_RETURN(buf_, cap_, used_, additional_, ctx_, cleanup_)                               \
-    do {                                                                                                       \
-        cl_error_t reserve_status_ = autoit_reserve_output(&(buf_), &(cap_), (used_), (additional_));          \
-        if (reserve_status_ != CL_SUCCESS) {                                                                   \
-            cli_mark_scan_incomplete((ctx_), "AutoIt decompiled script exceeds the bounded allocation limit"); \
-            cleanup_;                                                                                          \
-            return reserve_status_;                                                                            \
-        }                                                                                                      \
-    } while (0)
 
 static bool autoit_input_refill(struct UNP *UNP, cli_ctx *ctx)
 {
     size_t chunk;
     size_t i;
+
+    if (autoit_checktimelimit(ctx, "AutoIt compressed input reached the configured time limit") != CL_SUCCESS) {
+        UNP->error = 1;
+        return false;
+    }
 
     if (UNP->input_source_remaining == 0 || UNP->input_capacity == 0 ||
         UNP->input_map == NULL || UNP->input_key_next == NULL) {
@@ -904,6 +1111,12 @@ static bool autoit_input_read(struct UNP *UNP, cli_ctx *ctx, uint8_t *buffer, si
     return true;
 }
 
+static uint32_t autoit_read_be32(const uint8_t *value)
+{
+    return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) |
+           ((uint32_t)value[2] << 8) | (uint32_t)value[3];
+}
+
 static uint32_t getbits(struct UNP *UNP, uint32_t size)
 {
     // cli_dbgmsg("In getbits, (size: %u, bits_avail: %u, UNP->cur_input: %u)\n", size, UNP->bits_avail, UNP->cur_input);
@@ -957,7 +1170,6 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
     size_t next_offset;
     uint8_t decoded_header[8];
     fmap_t *map = ctx->fmap;
-    uint64_t temporary_reserved = 0;
 
     UNP.ctx       = ctx;
     UNP.output_fd = -1;
@@ -1042,6 +1254,14 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
         }
 
         if (!UNP.csize) {
+            /* An empty member has no payload to materialize, but it is still
+             * a logical child and must consume one MaxFiles slot. */
+            status = cli_updatelimits(ctx, 0);
+            if (status != CL_SUCCESS) {
+                if (status != CL_ETIMEOUT && status != CL_BREAK)
+                    cli_mark_scan_incomplete(ctx, "AutoIt EA05 empty member exceeds configured scan limits");
+                goto done;
+            }
             cli_dbgmsg("autoit: skipping empty file\n");
             base += 13 + 16;
             continue;
@@ -1114,7 +1334,7 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
                 goto done;
             }
 
-            if (!(UNP.usize = be32_to_host(*(uint32_t *)(decoded_header + 4)))) {
+            if (!(UNP.usize = autoit_read_be32(decoded_header + 4))) {
                 cli_mark_scan_incomplete(ctx, "AutoIt EA05 compressed member declares a zero output size");
                 status = CL_EFORMAT;
                 goto done;
@@ -1132,6 +1352,10 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
                 goto done;
             }
             temporary_reserved = UNP.usize;
+
+            status = autoit_checktimelimit(ctx, "AutoIt EA05 expanded member temporary admission reached the configured time limit");
+            if (status != CL_SUCCESS)
+                goto done;
 
             status = autoit_output_init(&UNP, tempfd);
             if (status != CL_SUCCESS)
@@ -1260,6 +1484,10 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
             }
             temporary_reserved = UNP.csize;
 
+            status = autoit_checktimelimit(ctx, "AutoIt EA05 stored member temporary admission reached the configured time limit");
+            if (status != CL_SUCCESS)
+                goto done;
+
             MT_init(&input_mt, 0x22af + m4sum);
             while (input_offset < next_offset) {
                 size_t chunk = MIN(next_offset - input_offset, sizeof(stored_buffer));
@@ -1274,6 +1502,8 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
                 }
                 for (j = 0; j < chunk; j++)
                     stored_buffer[j] ^= MT_getnext(&input_mt);
+                if (CL_SUCCESS != (status = autoit_checktimelimit(ctx, "AutoIt EA05 stored member output reached the configured time limit")))
+                    goto done;
                 if (cli_writen(tempfd, stored_buffer, chunk) != chunk) {
                     cli_mark_scan_incomplete(ctx, "AutoIt EA05 stored member temporary output could not be written completely");
                     status = CL_EWRITE;
@@ -1310,16 +1540,14 @@ static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
             goto done;
         }
 
-        if (close(tempfd) == -1) {
-            cli_mark_scan_incomplete(ctx, "AutoIt EA05 member temporary output could not be closed");
-            status = CL_EWRITE;
-        }
+        autoit_note_cleanup_failure(ctx, &status, close(tempfd) == -1,
+                                    CL_EWRITE,
+                                    "AutoIt EA05 member temporary output could not be closed");
         tempfd = -1;
-        if (!ctx->engine->keeptmp && cli_unlink(tempfile)) {
-            cli_mark_scan_incomplete(ctx, "AutoIt EA05 member temporary output could not be removed");
-            if (status == CL_SUCCESS)
-                status = CL_EUNLINK;
-        }
+        if (!ctx->engine->keeptmp)
+            autoit_note_cleanup_failure(ctx, &status, cli_unlink(tempfile) != 0,
+                                        CL_EUNLINK,
+                                        "AutoIt EA05 member temporary output could not be removed");
         free(tempfile);
         tempfile = NULL;
         cli_scan_release_temporary(ctx, temporary_reserved);
@@ -1341,9 +1569,11 @@ done:
     }
     if (tempfd >= 0) {
         autoit_note_cleanup_failure(ctx, &status, close(tempfd) != 0,
+                                    CL_EWRITE,
                                     "AutoIt EA05 member temporary output could not be closed");
         if (!ctx->engine->keeptmp)
             autoit_note_cleanup_failure(ctx, &status, cli_unlink(tempfile) != 0,
+                                        CL_EUNLINK,
                                         "AutoIt EA05 member temporary output could not be removed");
     }
     free(tempfile);
@@ -1448,14 +1678,20 @@ static void LAME_decrypt(uint8_t *cypher, uint32_t size, uint16_t seed)
 static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
 {
     cl_error_t ret = CL_SUCCESS;
-    uint8_t b[600], comp, *buf;
+    cl_error_t status;
+    uint8_t b[600], comp;
     uint32_t s;
-    int i;
-    unsigned int files = 0;
-    char tempfile[1024];
+    char *stream_tempfile = NULL;
+    char *script_tempfile = NULL;
+    int stream_tempfd = -1;
+    int script_tempfd = -1;
+    uint64_t stream_reserved = 0;
+    uint8_t stored_buffer[AUTOIT_INPUT_CHUNK];
+    bool stream_output = false;
     const char prefixes[] = {'\0', '\0', '@', '$', '\0', '.', '"', '\0'};
     const char *opers[]   = {",", "=", ">", "<", "<>", ">=", "<=", "(", ")", "+", "-", "/", "*", "&", "[", "]", "==", "^", "+=", "-=", "/=", "*=", "&=", "?", ":"};
     struct UNP UNP        = {0};
+    struct autoit_script_output script_output = {0};
     struct LAME input_lame;
     size_t input_offset;
     size_t next_offset;
@@ -1475,6 +1711,14 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
 
     while (CL_SUCCESS == (ret = cli_checklimits("cli_autoit", ctx, 0, 0, 0))) {
         bool script = false;
+
+        status = CL_SUCCESS;
+
+        stream_output = false;
+
+        ret = autoit_checktimelimit(ctx, "AutoIt member traversal reached the configured time limit");
+        if (ret != CL_SUCCESS)
+            break;
 
         if (base == NULL)
             break;
@@ -1502,9 +1746,12 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
             return CL_EREAD;
 
         if (s < sizeof(b) / 2) {
+            unsigned int printable_len;
+
             memcpy(b, base, (size_t)s * 2);
             LAME_decrypt(b, s * 2, s + 0xb33f);
-            u2a(b, s * 2);
+            printable_len = u2a(b, s * 2);
+            b[printable_len] = '\0';
             cli_dbgmsg("autoit: magic string '%s'\n", b);
 
             if (s == 19 && !memcmp(">>>AUTOIT SCRIPT<<<", b, 19)) {
@@ -1556,6 +1803,14 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
         }
 
         if (!UNP.csize) {
+            /* An empty member has no payload to materialize, but it is still
+             * a logical child and must consume one MaxFiles slot. */
+            ret = cli_updatelimits(ctx, 0);
+            if (ret != CL_SUCCESS) {
+                if (ret != CL_ETIMEOUT && ret != CL_BREAK)
+                    cli_mark_scan_incomplete(ctx, "AutoIt EA06 empty member exceeds configured scan limits");
+                return ret;
+            }
             cli_dbgmsg("autoit: skipping empty file\n");
             base += 13 + 16;
             continue;
@@ -1578,8 +1833,6 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
             cli_mark_scan_incomplete(ctx, "AutoIt EA06 compressed member is shorter than its header");
             return CL_EFORMAT;
         }
-
-        files++;
 
         if (comp == 1) {
             cli_dbgmsg("autoit: file is compressed\n");
@@ -1609,7 +1862,7 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
             if (!autoit_input_read(&UNP, ctx, decoded_header, sizeof(decoded_header))) {
                 free(UNP.inputbuf);
                 UNP.inputbuf = NULL;
-                return CL_EREAD;
+                return ctx->scan_timed_out ? CL_ETIMEOUT : CL_EREAD;
             }
 
             if (cli_readint32(decoded_header) != 0x36304145) {
@@ -1620,7 +1873,7 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                 return CL_EFORMAT;
             }
 
-            if (!(UNP.usize = be32_to_host(*(uint32_t *)(decoded_header + 4)))) {
+            if (!(UNP.usize = autoit_read_be32(decoded_header + 4))) {
                 cli_mark_scan_incomplete(ctx, "AutoIt EA06 compressed member declares a zero output size");
                 free(UNP.inputbuf);
                 UNP.inputbuf = NULL;
@@ -1635,11 +1888,38 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                 return ret;
             }
 
-            if (!(UNP.outputbuf = cli_max_malloc(UNP.usize))) {
+            ret = cli_scan_reserve_temporary(ctx, UNP.usize);
+            if (ret != CL_SUCCESS) {
                 free(UNP.inputbuf);
                 UNP.inputbuf = NULL;
-                cli_mark_scan_incomplete(ctx, "AutoIt EA06 expanded member could not be allocated");
-                return CL_EMEM;
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 expanded member exceeds temporary storage limits");
+                return ret;
+            }
+            stream_reserved = UNP.usize;
+            ret = autoit_checktimelimit(ctx, "AutoIt EA06 expanded member temporary admission reached the configured time limit");
+            if (ret != CL_SUCCESS) {
+                free(UNP.inputbuf);
+                UNP.inputbuf = NULL;
+                return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                  &stream_reserved, ret);
+            }
+            ret = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "autoit", &stream_tempfile, &stream_tempfd);
+            if (ret != CL_SUCCESS) {
+                free(UNP.inputbuf);
+                UNP.inputbuf = NULL;
+                cli_scan_release_temporary(ctx, stream_reserved);
+                stream_reserved = 0;
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 expanded member temporary output could not be created");
+                return ret;
+            }
+            stream_output = true;
+            ret = autoit_output_init(&UNP, stream_tempfd);
+            if (ret != CL_SUCCESS) {
+                free(UNP.inputbuf);
+                UNP.inputbuf = NULL;
+                stream_output = false;
+                return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                  &stream_reserved, ret);
             }
 
             cli_dbgmsg("autoit: uncompressed size again: %x\n", UNP.usize);
@@ -1651,6 +1931,11 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
             UNP.error       = 0;
 
             while (!UNP.error && UNP.cur_output < UNP.usize) {
+                ret = autoit_checktimelimit(ctx, "AutoIt EA06 decompression reached the configured time limit");
+                if (ret != CL_SUCCESS) {
+                    UNP.error = 1;
+                    break;
+                }
                 if (!getbits(&UNP, 1)) {
                     uint32_t bb, bs, addme = 0;
                     bb = getbits(&UNP, 15);
@@ -1687,31 +1972,65 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                     }
 
                     // cli_dbgmsg("cur_output: %u, bs: %u, bb: %u\n", UNP.cur_output, bs, bb);
-                    if (bb == 0 || bb > UNP.cur_output || bs > UNP.usize - UNP.cur_output) {
+                    if (bb == 0 || bb > UNP.cur_output || (stream_output && bb > AUTOIT_OUTPUT_HISTORY) ||
+                        bs > UNP.usize - UNP.cur_output) {
                         UNP.error = 1;
                         break;
                     }
 
                     while (bs--) {
-                        UNP.outputbuf[UNP.cur_output] = UNP.outputbuf[UNP.cur_output - bb];
-                        UNP.cur_output++;
+                        if (autoit_checktimelimit(ctx, "AutoIt EA06 decompression reached the configured time limit") != CL_SUCCESS) {
+                            UNP.error = 1;
+                            break;
+                        }
+                        status = autoit_output_byte(&UNP, autoit_output_history_byte(&UNP, bb));
+                        if (status != CL_SUCCESS) {
+                            UNP.error = 1;
+                            break;
+                        }
                     }
                 } else {
                     uint32_t literal = getbits(&UNP, 8);
                     if (UNP.error)
                         break;
-                    UNP.outputbuf[UNP.cur_output] = (uint8_t)literal;
-                    UNP.cur_output++;
+                    status = autoit_output_byte(&UNP, (uint8_t)literal);
+                    if (status != CL_SUCCESS)
+                        UNP.error = 1;
                 }
             }
 
             free(UNP.inputbuf);
             UNP.inputbuf = NULL;
+            if (!UNP.error && UNP.cur_output != UNP.usize) {
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 compressed member ended before its declared output size");
+                status    = CL_EFORMAT;
+                UNP.error = 1;
+            }
+            if (stream_output && !UNP.error && status == CL_SUCCESS)
+                status = autoit_output_flush(&UNP);
+            autoit_output_destroy(&UNP);
             if (UNP.error) {
                 cli_dbgmsg("autoit: decompression error after %u bytes - partial file may exist\n", UNP.cur_output);
+                if (ctx->scan_timed_out) {
+                    if (stream_output) {
+                        stream_output = false;
+                        return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                          &stream_reserved, CL_ETIMEOUT);
+                    }
+                    return CL_ETIMEOUT;
+                }
                 cli_mark_scan_incomplete(ctx, "AutoIt EA06 member decompression was incomplete");
-                free(UNP.outputbuf);
+                if (stream_output) {
+                    stream_output = false;
+                    return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                      &stream_reserved, status == CL_SUCCESS ? CL_EFORMAT : status);
+                }
                 return CL_EFORMAT;
+            }
+            if (stream_output && status != CL_SUCCESS) {
+                stream_output = false;
+                return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                  &stream_reserved, status);
             }
         } else {
             cli_dbgmsg("autoit: file is not compressed\n");
@@ -1731,58 +2050,153 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                 cli_mark_scan_incomplete(ctx, "AutoIt EA06 next member could not be read");
                 return CL_EREAD;
             }
-            if (!(UNP.inputbuf = cli_max_malloc(UNP.csize))) {
-                cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member could not be allocated");
-                return CL_EMEM;
+            ret = cli_scan_reserve_temporary(ctx, UNP.csize);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member exceeds temporary storage limits");
+                return ret;
             }
-            if (fmap_readn(map, UNP.inputbuf, input_offset, UNP.csize) != UNP.csize) {
-                cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member could not be read completely");
-                free(UNP.inputbuf);
-                UNP.inputbuf = NULL;
-                return CL_EREAD;
+            stream_reserved = UNP.csize;
+            ret = autoit_checktimelimit(ctx, "AutoIt EA06 stored member temporary admission reached the configured time limit");
+            if (ret != CL_SUCCESS)
+                return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                  &stream_reserved, ret);
+            ret = cli_gentempfd_with_prefix(ctx->this_layer_tmpdir, "autoit", &stream_tempfile, &stream_tempfd);
+            if (ret != CL_SUCCESS) {
+                cli_scan_release_temporary(ctx, stream_reserved);
+                stream_reserved = 0;
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member temporary output could not be created");
+                return ret;
             }
-            LAME_decrypt(UNP.inputbuf, UNP.csize, 0x2477 /* + m4sum (broken by design) */);
-            UNP.outputbuf = UNP.inputbuf;
-            UNP.usize     = UNP.csize;
+            stream_output = true;
+            LAME_srand(&input_lame, 0x2477 /* + m4sum (broken by design) */);
+            while (input_offset < next_offset) {
+                size_t chunk = MIN(next_offset - input_offset, sizeof(stored_buffer));
+                size_t j;
+
+                if (autoit_checktimelimit(ctx, "AutoIt EA06 stored member traversal reached the configured time limit") != CL_SUCCESS) {
+                    stream_output = false;
+                    return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                      &stream_reserved, CL_ETIMEOUT);
+                }
+                if (fmap_readn(map, stored_buffer, input_offset, chunk) != chunk) {
+                    cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member could not be read completely");
+                    stream_output = false;
+                    return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                      &stream_reserved, CL_EREAD);
+                }
+                for (j = 0; j < chunk; j++)
+                    stored_buffer[j] ^= LAME_getnext(&input_lame);
+                if (autoit_checktimelimit(ctx, "AutoIt EA06 stored member output reached the configured time limit") != CL_SUCCESS) {
+                    stream_output = false;
+                    return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                      &stream_reserved, CL_ETIMEOUT);
+                }
+                if (cli_writen(stream_tempfd, stored_buffer, chunk) != chunk) {
+                    cli_mark_scan_incomplete(ctx, "AutoIt EA06 stored member temporary output could not be written completely");
+                    stream_output = false;
+                    return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                                      &stream_reserved, CL_EWRITE);
+                }
+                input_offset += chunk;
+            }
+            UNP.usize = UNP.csize;
+        }
+
+        if (stream_output && !script) {
+            ret = autoit_scan_temp_member(ctx, &stream_tempfd, &stream_tempfile, &stream_reserved);
+            stream_output = false;
+            if (ret != CL_SUCCESS)
+                return ret;
+            continue;
         }
 
         if (script && UNP.usize < 4) {
             cli_dbgmsg("autoit: script is too short\n");
             cli_mark_scan_incomplete(ctx, "AutoIt EA06 script is shorter than its token header");
-            free(UNP.outputbuf);
-            return CL_EFORMAT;
+            stream_output = false;
+            return autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                              &stream_reserved, CL_EFORMAT);
         }
 
         if (script) {
-            /* From here on, we'll reuse csize to be the size of the
-             * output buffer */
-            UNP.csize = UNP.usize;
-            if (!(buf = cli_max_malloc(UNP.csize))) {
-                free(UNP.outputbuf);
-                return CL_EMEM;
+            /* Decode tokens from the file-backed input into a second bounded
+             * spool. Only the 64 KiB pending window is resident; every flush
+             * is admitted against the shared file, scan, temporary, and time
+             * limits before the output is handed to nested scanning. */
+            ret = cli_gentempfd_with_prefix(tmpd, "autoit-script", &script_tempfile, &script_tempfd);
+            if (ret != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "AutoIt EA06 script output temporary file could not be created");
+                stream_output = false;
+                return autoit_script_abort(ctx, &script_output,
+                                           &script_tempfd, &script_tempfile,
+                                           &stream_tempfd, &stream_tempfile,
+                                           &stream_reserved, ret);
             }
+            ret = autoit_script_output_init(&script_output, ctx, script_tempfd);
+            if (ret != CL_SUCCESS)
+                return autoit_script_abort(ctx, &script_output,
+                                           &script_tempfd, &script_tempfile,
+                                           &stream_tempfd, &stream_tempfile,
+                                           &stream_reserved, ret);
 
-            UNP.cur_output = 0;
-            UNP.cur_input  = 4;
-            UNP.bits_avail = cli_readint32((char *)UNP.outputbuf);
-            UNP.error      = 0;
+            UNP.cur_input = 4;
+            UNP.error     = 0;
+
+            if (!autoit_script_read(ctx, stream_tempfd, 0, b, sizeof(uint32_t),
+                                    "AutoIt EA06 script token header could not be read completely")) {
+                return autoit_script_abort(ctx, &script_output,
+                                           &script_tempfd, &script_tempfile,
+                                           &stream_tempfd, &stream_tempfile,
+                                           &stream_reserved,
+                                           ctx->scan_timed_out ? CL_ETIMEOUT : CL_EREAD);
+            }
+            UNP.bits_avail = cli_readint32((char *)b);
 
             cli_dbgmsg("autoit: script has got %u lines\n", UNP.bits_avail);
+
+#define AUTOIT_SCRIPT_WRITE_OR_ABORT(expression_)                                      \
+    do {                                                                                \
+        ret = (expression_);                                                            \
+        if (ret != CL_SUCCESS)                                                          \
+            return autoit_script_abort(ctx, &script_output,                             \
+                                       &script_tempfd, &script_tempfile,                 \
+                                       &stream_tempfd, &stream_tempfile,                 \
+                                       &stream_reserved, ret);                           \
+    } while (0)
 
             while (!UNP.error && UNP.bits_avail && UNP.cur_input < UNP.usize) {
                 uint8_t op;
 
-                switch ((op = UNP.outputbuf[UNP.cur_input++])) {
+                ret = autoit_checktimelimit(ctx, "AutoIt EA06 script traversal reached the configured time limit");
+                if (ret != CL_SUCCESS) {
+                    UNP.error = 1;
+                    break;
+                }
+
+                if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, &op, sizeof(op),
+                                        "AutoIt EA06 script opcode could not be read completely")) {
+                    UNP.error = 1;
+                    break;
+                }
+                UNP.cur_input++;
+
+                switch (op) {
                     case 0: /* keyword ID */ {
                         uint32_t keyword_id;
                         uint32_t keyword_len;
+                        uint8_t value[sizeof(uint32_t)];
                         if (UNP.cur_input > UNP.usize || 4 > UNP.usize - UNP.cur_input) {
                             UNP.error = 1;
                             cli_dbgmsg("autoit: too few bytes present - expected enough for a keyword ID\n");
                             break;
                         }
 
-                        keyword_id = cli_readint32((char *)&UNP.outputbuf[UNP.cur_input]);
+                        if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                "AutoIt EA06 keyword ID could not be read completely")) {
+                            UNP.error = 1;
+                            break;
+                        }
+                        keyword_id = cli_readint32((char *)value);
                         if (keyword_id >= (sizeof(autoit_keywords) / sizeof(autoit_keywords[0]))) {
                             UNP.error = 1;
                             cli_dbgmsg("autoit: unknown AutoIT keyword ID: 0x%x\n", keyword_id);
@@ -1792,9 +2206,6 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                         UNP.cur_input += 4;
 
                         keyword_len = strlen(autoit_keywords[keyword_id]);
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, (size_t)keyword_len + 2, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
 
                         if (cli_debug_flag) {
                             if (0 == memcmp(autoit_keywords[keyword_id], "UNKNOWN", MIN(strlen("UNKNOWN"), keyword_len))) {
@@ -1802,20 +2213,26 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             }
                         }
 
-                        snprintf((char *)&buf[UNP.cur_output], keyword_len + 2, "%s ", autoit_keywords[keyword_id]);
-                        UNP.cur_output += keyword_len + 1;
+                        AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                            autoit_script_output_token(&script_output, autoit_keywords[keyword_id], keyword_len));
                         break;
                     }
                     case 1: /* function ID */ {
                         uint32_t function_id;
                         uint32_t function_len;
+                        uint8_t value[sizeof(uint32_t)];
                         if (UNP.cur_input > UNP.usize || 4 > UNP.usize - UNP.cur_input) {
                             UNP.error = 1;
                             cli_dbgmsg("autoit: too few bytes present - expected enough for a function ID\n");
                             break;
                         }
 
-                        function_id = cli_readint32((char *)&UNP.outputbuf[UNP.cur_input]);
+                        if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                "AutoIt EA06 function ID could not be read completely")) {
+                            UNP.error = 1;
+                            break;
+                        }
+                        function_id = cli_readint32((char *)value);
                         if (function_id >= (sizeof(autoit_functions) / sizeof(autoit_functions[0]))) {
                             UNP.error = 1;
                             cli_dbgmsg("autoit: unknown AutoIT function ID: 0x%x\n", function_id);
@@ -1825,9 +2242,6 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                         UNP.cur_input += 4;
 
                         function_len = strlen(autoit_functions[function_id]);
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, (size_t)function_len + 2, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
 
                         if (cli_debug_flag) {
                             if (0 == memcmp(autoit_functions[function_id], "UNKNOWN", MIN(strlen("UNKNOWN"), function_len))) {
@@ -1835,8 +2249,8 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             }
                         }
 
-                        snprintf((char *)&buf[UNP.cur_output], function_len + 2, "%s ", autoit_functions[function_id]);
-                        UNP.cur_output += function_len + 1;
+                        AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                            autoit_script_output_token(&script_output, autoit_functions[function_id], function_len));
                         break;
                     }
                     case 5: /* <INT> */
@@ -1846,17 +2260,31 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             break;
                         }
 
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, 12, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
+                        {
+                            char formatted[12];
+                            int formatted_len;
+                            uint8_t value[sizeof(uint32_t)];
 
-                        snprintf((char *)&buf[UNP.cur_output], 12, "0x%08x ", cli_readint32((char *)&UNP.outputbuf[UNP.cur_input]));
-                        UNP.cur_output += 11;
+                            if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                    "AutoIt EA06 integer token could not be read completely")) {
+                                UNP.error = 1;
+                                break;
+                            }
+                            formatted_len = snprintf(formatted, sizeof(formatted), "0x%08x ", cli_readint32((char *)value));
+                            if (formatted_len < 0 || (size_t)formatted_len >= sizeof(formatted)) {
+                                UNP.error = 1;
+                                break;
+                            }
+                            AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                autoit_script_output_append(&script_output, formatted, (size_t)formatted_len));
+                        }
                         UNP.cur_input += 4;
                         break;
 
                     case 0x10: /* <INT64> */
                     {
+                        char formatted[20];
+                        int formatted_len;
                         uint64_t val;
                         if (UNP.cur_input > UNP.usize || 8 > UNP.usize - UNP.cur_input) {
                             UNP.error = 1;
@@ -1864,15 +2292,24 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             break;
                         }
 
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, 20, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
-
-                        val = (uint64_t)cli_readint32((char *)&UNP.outputbuf[UNP.cur_input + 4]);
-                        val <<= 32;
-                        val += (uint64_t)cli_readint32((char *)&UNP.outputbuf[UNP.cur_input]);
-                        snprintf((char *)&buf[UNP.cur_output], 20, "0x%016lx ", (unsigned long int)val);
-                        UNP.cur_output += 19;
+                        {
+                            uint8_t value[sizeof(uint64_t)];
+                            if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                    "AutoIt EA06 integer64 token could not be read completely")) {
+                                UNP.error = 1;
+                                break;
+                            }
+                            val = (uint64_t)cli_readint32((char *)&value[4]);
+                            val <<= 32;
+                            val += (uint64_t)cli_readint32((char *)value);
+                        }
+                        formatted_len = snprintf(formatted, sizeof(formatted), "0x%016lx ", (unsigned long int)val);
+                        if (formatted_len < 0 || (size_t)formatted_len >= sizeof(formatted)) {
+                            UNP.error = 1;
+                            break;
+                        }
+                        AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                            autoit_script_output_append(&script_output, formatted, (size_t)formatted_len));
                         UNP.cur_input += 8;
                         break;
                     }
@@ -1884,27 +2321,34 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             break;
                         }
 
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, 40, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
+                        {
+                            char formatted[40];
+                            uint8_t value[sizeof(double)];
+                            double x;
+                            uint8_t *j = (uint8_t *)&x;
+                            unsigned int k;
+                            int formatted_len;
 
-                        if (fpu_words == FPU_ENDIAN_LITTLE) {
-                            snprintf((char *)&buf[UNP.cur_output], 39, "%g ", *(double *)&UNP.outputbuf[UNP.cur_input]);
-                        } else
-                            do {
-                                double x;
-                                uint8_t *j = (uint8_t *)&x;
-                                unsigned int i;
+                            if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                    "AutoIt EA06 double token could not be read completely")) {
+                                UNP.error = 1;
+                                break;
+                            }
+                            if (fpu_words == FPU_ENDIAN_LITTLE) {
+                                memcpy(&x, value, sizeof(x));
+                            } else {
+                                for (k = 0; k < sizeof(value); k++)
+                                    j[7 - k] = value[k];
+                            }
 
-                                for (i = 0; i < 8; i++) {
-                                    j[7 - i] = UNP.outputbuf[UNP.cur_input + i];
-                                }
-
-                                snprintf((char *)&buf[UNP.cur_output], 39, "%g ", x); /* FIXME: check */
-                            } while (0);
-                        buf[UNP.cur_output + 38] = ' ';
-                        buf[UNP.cur_output + 39] = '\0';
-                        UNP.cur_output += strlen((char *)&buf[UNP.cur_output]);
+                            formatted_len = snprintf(formatted, sizeof(formatted), "%g ", x);
+                            if (formatted_len < 0 || (size_t)formatted_len >= sizeof(formatted)) {
+                                UNP.error = 1;
+                                break;
+                            }
+                            AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                autoit_script_output_append(&script_output, formatted, (size_t)formatted_len));
+                        }
                         UNP.cur_input += 8;
                         break;
 
@@ -1918,6 +2362,19 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                     case 0x37: /* DIRECTIVE */
                     {
                         uint32_t chars, dchars, i;
+                        uint8_t value[sizeof(uint32_t)];
+                        uint8_t probe[20];
+                        uint8_t input_chunk[AUTOIT_INPUT_CHUNK];
+                        size_t probe_len;
+                        size_t sample_len;
+                        size_t j;
+                        size_t chunk;
+                        bool utf16;
+                        bool bom;
+                        size_t input_at;
+                        size_t converted_chars;
+                        size_t count;
+                        size_t unicode_count;
 
                         if (UNP.cur_input > UNP.usize || 4 > UNP.usize - UNP.cur_input) {
                             UNP.error = 1;
@@ -1925,7 +2382,12 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             break;
                         }
 
-                        chars = cli_readint32((char *)&UNP.outputbuf[UNP.cur_input]);
+                        if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, value, sizeof(value),
+                                                "AutoIt EA06 string length could not be read completely")) {
+                            UNP.error = 1;
+                            break;
+                        }
+                        chars = cli_readint32((char *)value);
                         if (chars > UINT32_MAX / 2) {
                             UNP.error = 1;
                             cli_dbgmsg("autoit: character count overflow\n");
@@ -1940,32 +2402,81 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                             break;
                         }
 
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, (size_t)chars + 3, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
-
-                        if (prefixes[op - 0x30]) {
-                            buf[UNP.cur_output++] = prefixes[op - 0x30];
-                        }
+                        if (prefixes[op - 0x30])
+                            AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                autoit_script_output_byte(&script_output, prefixes[op - 0x30]));
 
                         if (chars) {
-                            for (i = 0; i < dchars; i += 2) {
-                                UNP.outputbuf[UNP.cur_input + i] ^= (uint8_t)chars;
-                                UNP.outputbuf[UNP.cur_input + i + 1] ^= (uint8_t)(chars >> 8);
+                            probe_len = MIN((size_t)dchars, sizeof(probe));
+                            if (!autoit_script_read(ctx, stream_tempfd, UNP.cur_input, probe, probe_len,
+                                                    "AutoIt EA06 string data could not be read completely")) {
+                                UNP.error = 1;
+                                break;
                             }
-                            u2a(&UNP.outputbuf[UNP.cur_input], dchars);
-                            memcpy(&buf[UNP.cur_output], &UNP.outputbuf[UNP.cur_input], chars);
-                            UNP.cur_output += chars;
+                            for (i = 0; i < probe_len; i++)
+                                probe[i] ^= (i & 1) ? (uint8_t)(chars >> 8) : (uint8_t)chars;
+
+                            utf16 = false;
+                            bom   = false;
+                            if (dchars > 4 && probe_len >= 3 && probe[0] == 0xff && probe[1] == 0xfe && probe[2]) {
+                                utf16 = true;
+                                bom   = true;
+                            } else {
+                                sample_len = MIN((size_t)20, (size_t)(dchars & ~1U));
+                                unicode_count = 0;
+                                for (i = 0; i < sample_len; i += 2) {
+                                    if (probe[i] != 0 && probe[i + 1] == 0)
+                                        unicode_count++;
+                                }
+                                utf16 = (unicode_count * 4 >= sample_len);
+                            }
+
+                            converted_chars = chars - (bom ? 1 : 0);
+                            input_at        = UNP.cur_input;
+                            if (utf16) {
+                                for (i = 0; i < converted_chars;) {
+                                    count = MIN((size_t)(converted_chars - i), sizeof(input_chunk) / 2);
+                                    if (bom)
+                                        input_at = (size_t)UNP.cur_input + 2 + (size_t)i * 2;
+                                    else
+                                        input_at = (size_t)UNP.cur_input + (size_t)i * 2;
+                                    if (!autoit_script_read(ctx, stream_tempfd, (uint32_t)input_at, input_chunk, count * 2,
+                                                            "AutoIt EA06 UTF-16 string data could not be read completely")) {
+                                        UNP.error = 1;
+                                        break;
+                                    }
+                                    for (j = 0; j < count; j++)
+                                        input_chunk[j] = input_chunk[j * 2] ^ (uint8_t)chars;
+                                    AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                        autoit_script_output_append(&script_output, input_chunk, count));
+                                    i += (uint32_t)count;
+                                }
+                            } else {
+                                for (i = 0; i < chars;) {
+                                    chunk = MIN((size_t)(chars - i), sizeof(input_chunk));
+                                    if (!autoit_script_read(ctx, stream_tempfd, (uint32_t)(input_at + i), input_chunk, chunk,
+                                                            "AutoIt EA06 string data could not be read completely")) {
+                                        UNP.error = 1;
+                                        break;
+                                    }
+                                    for (j = 0; j < chunk; j++)
+                                        input_chunk[j] ^= ((i + j) & 1) ? (uint8_t)(chars >> 8) : (uint8_t)chars;
+                                    AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                        autoit_script_output_append(&script_output, input_chunk, chunk));
+                                    i += (uint32_t)chunk;
+                                }
+                            }
                             UNP.cur_input += dchars;
                         }
 
                         if (op == 0x36) {
                             // TODO: Mask possible double quotes inside the string: >Say:"Hi "<  ==> >"Say:""Hi"" "<
-                            buf[UNP.cur_output++] = '"';
+                            AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                autoit_script_output_byte(&script_output, '"'));
                         }
-                        if (op != 0x34) {
-                            buf[UNP.cur_output++] = ' ';
-                        }
+                        if (op != 0x34)
+                            AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                                autoit_script_output_byte(&script_output, ' '));
                     } break;
 
                     case 0x40: /* , */
@@ -1993,25 +2504,20 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                     case 0x56: /* &= */
                     case 0x57: /* ? */
                     case 0x58: /* : */
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, 4, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
-
                         // TODO: Fix Autoit plus bug
                         //  if (op == 0x49) /* + */ and next op ==0x05 /*int32*/ and that int32 is negative...
                         //  skip next line (and don't add "+")
                         //  Background: "$a= (-4)" gets incorrect compiled. Decompiled it will be get "$A= (+ -4)"
                         //  That doesn't effects the interpreter however when recompiling decompiled output that will result in a syntax error
 
-                        UNP.cur_output += snprintf((char *)&buf[UNP.cur_output], 4, "%s ", opers[op - 0x40]);
+                        AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                            autoit_script_output_token(&script_output, opers[op - 0x40], strlen(opers[op - 0x40])));
                         break;
 
                     case 0x7f:
                         UNP.bits_avail--;
-                        AUTOIT_RESERVE_OR_RETURN(buf, UNP.csize, UNP.cur_output, 1, ctx,
-                                                 free(UNP.outputbuf);
-                                                 free(buf));
-                        buf[UNP.cur_output++] = '\n';
+                        AUTOIT_SCRIPT_WRITE_OR_ABORT(
+                            autoit_script_output_byte(&script_output, '\n'));
                         break;
 
                     default:
@@ -2020,92 +2526,53 @@ static cl_error_t ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
                 }
             }
 
+#undef AUTOIT_SCRIPT_WRITE_OR_ABORT
+
             if (UNP.bits_avail != 0)
                 UNP.error = 1;
 
             if (UNP.error) {
                 cli_dbgmsg("autoit: decompilation aborted - partial script may exist\n");
+                if (ctx->scan_timed_out)
+                    return autoit_script_abort(ctx, &script_output,
+                                               &script_tempfd, &script_tempfile,
+                                               &stream_tempfd, &stream_tempfile,
+                                               &stream_reserved, CL_ETIMEOUT);
                 cli_mark_scan_incomplete(ctx, "AutoIt EA06 script decompilation was incomplete");
-                free(UNP.outputbuf);
-                free(buf);
-                return CL_EFORMAT;
+                return autoit_script_abort(ctx, &script_output,
+                                           &script_tempfd, &script_tempfile,
+                                           &stream_tempfd, &stream_tempfile,
+                                           &stream_reserved, CL_EFORMAT);
             }
 
-            free(UNP.outputbuf);
+            ret = autoit_script_output_flush(&script_output);
+            if (ret != CL_SUCCESS)
+                return autoit_script_abort(ctx, &script_output,
+                                           &script_tempfd, &script_tempfile,
+                                           &stream_tempfd, &stream_tempfile,
+                                           &stream_reserved, ret);
+            autoit_script_output_destroy(&script_output);
+
+            ret = autoit_release_temp_member(ctx, &stream_tempfd, &stream_tempfile,
+                                             &stream_reserved, CL_SUCCESS);
+            stream_output = false;
+            if (ret != CL_SUCCESS)
+                return autoit_release_temp_member(ctx, &script_tempfd, &script_tempfile,
+                                                  &script_output.temporary_reserved, ret);
+
+            cli_dbgmsg("autoit: decompiled script output is " STDu64 " bytes\n", script_output.total);
+            if (ctx->engine->keeptmp)
+                cli_dbgmsg("autoit: script extracted to %s\n", script_tempfile);
+
+            ret = autoit_scan_temp_member(ctx, &script_tempfd, &script_tempfile,
+                                          &script_output.temporary_reserved);
+            if (ret != CL_SUCCESS)
+                return ret;
+            continue;
         } else {
-            buf            = UNP.outputbuf;
-            UNP.cur_output = UNP.usize;
+            cli_mark_scan_incomplete(ctx, "AutoIt EA06 non-script member was not written to a temporary spool");
+            return CL_EFORMAT;
         }
-
-        snprintf(tempfile, 1023, "%s" PATHSEP "autoit.%.3u", tmpd, files);
-        tempfile[1023] = '\0';
-        ret = cli_scan_reserve_temporary(ctx, (uint64_t)UNP.cur_output);
-        if (ret != CL_SUCCESS) {
-            cli_mark_scan_incomplete(ctx, "AutoIt EA06 script output exceeds temporary storage limits");
-            free(buf);
-            return ret;
-        }
-        temporary_reserved = (uint64_t)UNP.cur_output;
-
-        if ((i = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
-            cli_dbgmsg("autoit: Can't create file %s\n", tempfile);
-            cli_scan_release_temporary(ctx, temporary_reserved);
-            temporary_reserved = 0;
-            free(buf);
-            return CL_ECREAT;
-        }
-        if (cli_writen(i, buf, UNP.cur_output) != UNP.cur_output) {
-            cli_dbgmsg("autoit: cannot write %d bytes\n", UNP.usize);
-            ret = CL_EWRITE;
-            autoit_note_cleanup_failure(ctx, &ret, close(i) != 0,
-                                        "AutoIt EA06 script output could not be closed");
-            cli_scan_release_temporary(ctx, temporary_reserved);
-            temporary_reserved = 0;
-            free(buf);
-            cli_mark_scan_incomplete(ctx, "AutoIt EA06 script output could not be written completely");
-            return ret;
-        }
-
-        free(buf);
-
-        if (ctx->engine->keeptmp) {
-            cli_dbgmsg("autoit: %s extracted to %s\n", (script) ? "script" : "file", tempfile);
-        } else {
-            cli_dbgmsg("autoit: %s successfully extracted\n", (script) ? "script" : "file");
-        }
-
-        if (lseek(i, 0, SEEK_SET) == -1) {
-            cli_dbgmsg("autoit: call to lseek() has failed\n");
-            ret = CL_ESEEK;
-            autoit_note_cleanup_failure(ctx, &ret, close(i) != 0,
-                                        "AutoIt EA06 script output could not be closed");
-            if (!ctx->engine->keeptmp)
-                autoit_note_cleanup_failure(ctx, &ret, cli_unlink(tempfile) != 0,
-                                            "AutoIt EA06 script output could not be removed");
-            cli_scan_release_temporary(ctx, temporary_reserved);
-            temporary_reserved = 0;
-            return ret;
-        }
-
-        ret = cli_magic_scan_desc_type_reserved(i, tempfile, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
-        if (CL_SUCCESS != ret) {
-            autoit_note_cleanup_failure(ctx, &ret, close(i) != 0,
-                                        "AutoIt EA06 script output could not be closed");
-            if (!ctx->engine->keeptmp)
-                autoit_note_cleanup_failure(ctx, &ret, cli_unlink(tempfile) != 0,
-                                            "AutoIt EA06 script output could not be removed");
-            cli_scan_release_temporary(ctx, temporary_reserved);
-            temporary_reserved = 0;
-            return ret;
-        }
-
-        autoit_note_cleanup_failure(ctx, &ret, close(i) != 0,
-                                    "AutoIt EA06 script output could not be closed");
-        if (!ctx->engine->keeptmp)
-            autoit_note_cleanup_failure(ctx, &ret, cli_unlink(tempfile) != 0,
-                                        "AutoIt EA06 script output could not be removed");
-        cli_scan_release_temporary(ctx, temporary_reserved);
-        temporary_reserved = 0;
     }
     if (ret != CL_SUCCESS)
         cli_mark_scan_incomplete(ctx, "AutoIt EA06 extraction stopped at a configured limit");
@@ -2121,16 +2588,33 @@ cl_error_t cli_scanautoit(cli_ctx *ctx, off_t offset)
     cl_error_t status = CL_SUCCESS;
     const uint8_t *version;
     char *tmpd;
-    fmap_t *map = ctx->fmap;
+    fmap_t *map;
 
     cli_dbgmsg("in scanautoit()\n");
+
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "AutoIt input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options)
+        return CL_ENULLARG;
+    if (autoit_checktimelimit(ctx, "AutoIt inspection reached the configured time limit") != CL_SUCCESS)
+        return CL_ETIMEOUT;
+
+    map = ctx->fmap;
 
     if (offset < 0 || (uint64_t)offset > SIZE_MAX || (size_t)offset >= map->len) {
         cli_mark_scan_incomplete(ctx, "AutoIt layer offset is outside the input map");
         return CL_EREAD;
     }
-    if (!(version = fmap_need_off_once(map, offset, sizeof(*version))))
+    if (!(version = fmap_need_off_once(map, offset, sizeof(*version)))) {
+        cli_mark_scan_incomplete(ctx, "AutoIt version byte could not be read completely");
         return CL_EREAD;
+    }
 
     if (!(tmpd = cli_gentemp_with_prefix(ctx->this_layer_tmpdir, "autoit-tmp"))) {
         cli_mark_scan_incomplete(ctx, "AutoIt temporary directory could not be created");
@@ -2167,12 +2651,10 @@ cl_error_t cli_scanautoit(cli_ctx *ctx, off_t offset)
             status = CL_EFORMAT;
     }
 
-    if (!ctx->engine->keeptmp && cli_rmdirs(tmpd) != 0) {
-        cli_mark_scan_incomplete(ctx, "AutoIt temporary directory could not be removed");
-        if (status == CL_SUCCESS || status == CL_CLEAN || status == CL_BREAK)
-            status = CL_EUNLINK;
-    }
+    autoit_note_cleanup_failure(ctx, &status, !ctx->engine->keeptmp && cli_rmdirs(tmpd) != 0,
+                                CL_EUNLINK,
+                                "AutoIt temporary directory could not be removed");
 
     free(tmpd);
-    return status;
+    return autoit_reconcile_status(ctx, status);
 }

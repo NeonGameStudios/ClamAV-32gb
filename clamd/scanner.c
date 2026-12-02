@@ -212,8 +212,8 @@ static void record_structured_scan_skip(struct scan_cb_data *scandata,
         scandata->conn->structured_status = CL_EMEM;
 }
 
-static void record_structured_empty_scan(struct scan_cb_data *scandata,
-                                         const char *target)
+void clamd_record_structured_empty_scan(struct scan_cb_data *scandata,
+                                        const char *target)
 {
     cl_scan_report_t *report = NULL;
 
@@ -228,7 +228,6 @@ static void record_structured_empty_scan(struct scan_cb_data *scandata,
 
     cli_scan_report_set_target(report, target ? target : scandata->toplevel_path);
     cli_scan_report_set_root_size(report, 0);
-    cli_scan_report_note_logical(report, 0, 0);
     cli_scan_report_finish(report, NULL, CL_SUCCESS,
                            CL_VERDICT_NOTHING_FOUND, NULL);
 
@@ -374,7 +373,7 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
                 conn_reply(scandata->conn, msg, "Not supported file type", "ERROR");
             logg(LOGG_DEBUG, "Not supported file type: %s\n", msg);
             scandata->errors++;
-            record_structured_scan_skip(scandata, CL_SUCCESS,
+            record_structured_scan_skip(scandata, CL_EUNPACK,
                                         "unsupported file type was skipped");
             free(filename);
             return CL_SUCCESS;
@@ -396,7 +395,7 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
     if (sb && sb->st_size == 0) { /* empty file */
         if (msg == scandata->toplevel_path)
             conn_reply_single(scandata->conn, filename, "Empty file");
-        record_structured_empty_scan(scandata, filename);
+        clamd_record_structured_empty_scan(scandata, filename);
         free(filename);
         return CL_SUCCESS;
     }
@@ -495,6 +494,11 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
             NULL,
             NULL,
             &report);
+        if ((NULL != scandata->options) &&
+            cli_scan_report_promote_exceeds_max(
+                report, virname,
+                0 != (scandata->options->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX)))
+            report_status = CL_VIRUS;
         record_status = record_structured_scan_report(scandata->conn, report);
         if (record_status != CL_SUCCESS) {
             ret                               = CL_EMEM;
@@ -513,6 +517,19 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
         structured_report_note_status(scandata->conn, scandata->conn->structured_status);
     } else {
         ret = cl_scanfile_callback(scan_path, &virname, &scandata->scanned, scandata->engine, scandata->options, &context);
+
+        /* The legacy LibClamAV wrapper deliberately preserves configured
+         * limit errors such as CL_EMAXSIZE for its callers.  clamd's public
+         * AlertExceedsMax contract is different: a named limit heuristic is
+         * a detection response.  Promote only those named alerts here so the
+         * daemon emits the expected FOUND reply without changing the library
+         * wrapper's status contract. */
+        if (ret != CL_VIRUS && ret != CL_SUCCESS && virname != NULL &&
+            (scandata->options->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX) &&
+            strncmp(virname, "Heuristics.Limits.Exceeded.",
+                    sizeof("Heuristics.Limits.Exceeded.") - 1) == 0) {
+            ret = CL_VIRUS;
+        }
     }
     if (ret == CL_VIRUS)
         scandata->conn->structured_status = CL_VIRUS;
@@ -546,6 +563,10 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
     }
 
     if (ret == CL_VIRUS) {
+        /* infected counts individual detections for ALLMATCHES callback
+         * output. Keep the aggregate counter at one per input file so a file
+         * with several signatures cannot underflow command()'s summary math. */
+        scandata->infected_files++;
 
         if (scandata->options->general & CL_SCAN_GENERAL_ALLMATCHES || (scandata->infected && scandata->options->general & CL_SCAN_GENERAL_HEURISTIC_PRECEDENCE)) {
             if (optget(scandata->opts, "PreludeEnable")->enabled) {
@@ -708,6 +729,11 @@ cl_error_t scanfd(
             NULL,
             stream ? conn->stream_bytes : 0,
             &report);
+        if ((NULL != options) &&
+            cli_scan_report_promote_exceeds_max(
+                report, virname,
+                0 != (options->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX)))
+            report_status = CL_VIRUS;
         record_status = record_structured_scan_report(conn, report);
         if (record_status != CL_SUCCESS) {
             ret                     = CL_EMEM;

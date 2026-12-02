@@ -1,0 +1,26 @@
+{
+  "record_type": "clamav32gb-pcre-execution-context-reconciliation",
+  "record_status": "job IDs, root PIDs, and existing container identity bound to preserved outputs",
+  "source_execution_context_sha256": "53bb977dab625a64d1d3d1e199b85806b589a06c0c66054231eee4d2f9195cd9",
+  "reconciliation": {
+    "method": "MCP-SSH start/status records supply distinct job IDs and the canonical container ID; each raw process-tree trace supplies its root PID. The two jobs ran sequentially in the same existing private PID namespace, with distinct root PIDs.",
+    "container_provenance": "The existing container ID and image ID were confirmed by read-only MCP-SSH Docker provenance before and during the scan pair.",
+    "no_container_restart_or_recreation": true
+  },
+  "runs": {
+    "detection": {
+      "mcp_ssh_job_id": "job_3f7765f3f54f416c935b1fca25867d1a",
+      "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "root_pid": 152880
+    },
+    "continuation": {
+      "mcp_ssh_job_id": "job_9cee7a37c267456889711fab4ff71441",
+      "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+      "root_pid": 158133
+    }
+  }
+}

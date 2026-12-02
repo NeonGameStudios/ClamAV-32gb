@@ -152,12 +152,22 @@ static int nc_connect(int s, struct CP_ENTRY *cpe)
 int nc_send(int s, const void *buff, size_t len)
 {
     char *buf = (char *)buff;
+    time_t timeout = time(NULL) + TIMEOUT;
 
     while (len) {
-        int res        = send(s, buf, len, 0);
-        time_t timeout = time(NULL) + TIMEOUT;
+        /* A writable nonblocking socket can still accept a long sequence of
+         * partial sends. Check the same end-to-end deadline before each send,
+         * not only after EAGAIN, so forward progress cannot extend the
+         * milter's protocol timeout indefinitely. */
+        if (time(NULL) >= timeout) {
+            logg(LOGG_ERROR, "Failed to stream to clamd\n");
+            close(s);
+            return 1;
+        }
+        /* send() returns ssize_t. Keep the native result width because the
+         * milter may pass multi-gigabyte stream chunks to this helper. */
+        ssize_t res    = send(s, buf, len, 0);
         struct timeval tv;
-        char er[256];
 
         if (!res) {
             logg(LOGG_ERROR, "Connection closed while sending data\n");
@@ -169,28 +179,33 @@ int nc_send(int s, const void *buff, size_t len)
             buf += res;
             continue;
         }
+        if (errno == EINTR)
+            continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            char er[256];
             strerror_print(LOGG_ERROR, "send failed");
             close(s);
             return 1;
         }
 
-        tv.tv_sec  = TIMEOUT;
-        tv.tv_usec = 0;
         while (1) {
             fd_set fds;
+            time_t now = time(NULL);
+
+            if (now >= timeout) {
+                logg(LOGG_ERROR, "Failed to stream to clamd\n");
+                close(s);
+                return 1;
+            }
+            tv.tv_sec  = timeout - now;
+            tv.tv_usec = 0;
 
             FD_ZERO(&fds);
             FD_SET(s, &fds);
             res = select(s + 1, NULL, &fds, NULL, &tv);
             if (res < 1) {
-                time_t now;
-
-                if (res == -1 && errno == EINTR && ((now = time(NULL)) < timeout)) {
-                    tv.tv_sec  = timeout - now;
-                    tv.tv_usec = 0;
+                if (res == -1 && errno == EINTR)
                     continue;
-                }
                 logg(LOGG_ERROR, "Failed to stream to clamd\n");
                 close(s);
                 return 1;
@@ -206,7 +221,8 @@ int nc_sendmsg(int s, int fd)
     struct iovec iov[1];
     struct msghdr msg;
     struct cmsghdr *cmsg;
-    int ret;
+    ssize_t sent;
+    time_t timeout = time(NULL) + TIMEOUT;
     unsigned char fdbuf[CMSG_SPACE(sizeof(int))];
     char dummy[] = "";
 
@@ -222,34 +238,84 @@ int nc_sendmsg(int s, int fd)
     cmsg->cmsg_level        = SOL_SOCKET;
     cmsg->cmsg_type         = SCM_RIGHTS;
     *(int *)CMSG_DATA(cmsg) = fd;
-    /* FIXME: nonblock code needed (?) */
+    while (1) {
+        /* EINTR is retryable, but an interrupted sendmsg loop must still
+         * honor the same end-to-end deadline as the EAGAIN wait path. */
+        time_t now = time(NULL);
 
-    if ((ret = sendmsg(s, &msg, 0)) == -1) {
-        char er[256];
-        strerror_print(LOGG_ERROR, "clamfi_eom: FD send failed");
-        close(s);
+        if (now >= timeout) {
+            logg(LOGG_ERROR, "clamfi_eom: timed out sending FD\n");
+            close(s);
+            return -1;
+        }
+        sent = sendmsg(s, &msg, 0);
+        if (sent >= 0) {
+            if (sent != (ssize_t)iov[0].iov_len) {
+                logg(LOGG_ERROR, "clamfi_eom: short FD send\n");
+                close(s);
+                return -1;
+            }
+            return (int)sent;
+        }
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            char er[256];
+            strerror_print(LOGG_ERROR, "clamfi_eom: FD send failed");
+            close(s);
+            return -1;
+        }
+
+        while (1) {
+            fd_set fds;
+            struct timeval tv;
+            time_t now = time(NULL);
+            int ready;
+
+            if (now >= timeout) {
+                logg(LOGG_ERROR, "clamfi_eom: timed out waiting for FD send\n");
+                close(s);
+                return -1;
+            }
+            tv.tv_sec  = timeout - now;
+            tv.tv_usec = 0;
+            FD_ZERO(&fds);
+            FD_SET(s, &fds);
+            ready = select(s + 1, NULL, &fds, NULL, &tv);
+            if (ready > 0)
+                break;
+            if (ready < 0 && errno == EINTR)
+                continue;
+            logg(LOGG_ERROR, "clamfi_eom: failed to wait for FD send\n");
+            close(s);
+            return -1;
+        }
     }
-    return ret;
 }
 
 char *nc_recv(int s)
 {
     char buf[128], *ret = NULL;
-    time_t now, timeout = time(NULL) + readtimeout;
+    time_t now, timeout = readtimeout ? time(NULL) + readtimeout : 0;
     struct timeval tv;
     fd_set fds;
-    int res;
+    ssize_t res;
     unsigned int len = 0;
 
     while (1) {
-        now = time(NULL);
-        if (now >= timeout) {
-            logg(LOGG_ERROR, "Timed out while reading clamd reply\n");
-            close(s);
-            return NULL;
+        /* ReadTimeout=0 means wait indefinitely.  Do not compare the current
+         * time with the zero sentinel, or the first reply read fails before
+         * select() gets a chance to block for clamd. */
+        if (readtimeout) {
+            now = time(NULL);
+            if (now >= timeout) {
+                logg(LOGG_ERROR, "Timed out while reading clamd reply\n");
+                close(s);
+                return NULL;
+            }
+            tv.tv_sec  = timeout - now;
+            tv.tv_usec = 0;
         }
-        tv.tv_sec  = timeout - now;
-        tv.tv_usec = 0;
 
         FD_ZERO(&fds);
         FD_SET(s, &fds);
@@ -269,7 +335,7 @@ char *nc_recv(int s)
         }
         if (res == -1) {
             char er[256];
-            if (errno == EAGAIN)
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             strerror_print(LOGG_ERROR, "recv failed after successful select");
             close(s);
@@ -371,23 +437,39 @@ static int nc_recv_scan_report_frame(int s, char **json, uint32_t *json_length, 
     return 1;
 }
 
-int nc_recv_scan_report(int s, int *infected, int *incomplete, char **alert)
+void nc_scan_report_free(struct nc_scan_report *report)
+{
+    if (report) {
+        free(report->alert);
+        report->alert = NULL;
+    }
+}
+
+int nc_recv_scan_report(int s, struct nc_scan_report *report)
 {
     int terminated = 0;
     int received   = 0;
 
-    if (!infected || !incomplete || !alert)
+    if (!report)
         return -1;
 
-    *infected   = 0;
-    *incomplete = 0;
-    *alert      = NULL;
+    memset(report, 0, sizeof(*report));
+    report->status     = CL_SUCCESS;
+    report->completion = CL_SCAN_COMPLETION_APPLICATION_ABORT;
 
     while (!terminated) {
         char *json           = NULL;
         uint32_t json_length = 0;
         int frame_infected   = 0;
         int frame_incomplete = 0;
+        cl_error_t frame_status = CL_ERROR;
+        cl_scan_completion_t frame_completion;
+        uint64_t frame_root_size;
+        uint64_t frame_logical_bytes;
+        uint64_t frame_max_scan_size;
+        uint64_t frame_skipped_operations;
+        uint64_t frame_last_alert_offset;
+        int frame_last_alert_offset_valid;
         char *frame_alert    = NULL;
         int frame;
 
@@ -396,8 +478,16 @@ int nc_recv_scan_report(int s, int *infected, int *incomplete, char **alert)
             return -1;
         if (terminated)
             break;
+        /* A structured milter request has exactly one report object followed
+         * by the zero-length terminator. Do not merge a second frame into the
+         * first result, because that could turn contradictory outcomes into
+         * an apparently authoritative report. */
+        if (received) {
+            free(json);
+            return -1;
+        }
         if (scan_report_json_status(json, json_length, &frame_infected,
-                                    &frame_incomplete) < 0) {
+                                    &frame_incomplete, &frame_status) < 0) {
             free(json);
             return -1;
         }
@@ -406,18 +496,43 @@ int nc_recv_scan_report(int s, int *infected, int *incomplete, char **alert)
             free(frame_alert);
             return -1;
         }
+        if (scan_report_json_metadata(json, json_length, &frame_completion,
+                                      &frame_root_size, &frame_logical_bytes,
+                                      &frame_max_scan_size, &frame_skipped_operations,
+                                      &frame_last_alert_offset,
+                                      &frame_last_alert_offset_valid) < 0) {
+            free(json);
+            free(frame_alert);
+            return -1;
+        }
+        if (frame_max_scan_size != 0 && frame_logical_bytes > frame_max_scan_size) {
+            free(json);
+            free(frame_alert);
+            return -1;
+        }
 
         received = 1;
+        report->completion                 = frame_completion;
+        report->root_size                  = frame_root_size;
+        report->logical_bytes              = frame_logical_bytes;
+        report->max_scan_size              = frame_max_scan_size;
+        report->skipped_operations         = frame_skipped_operations;
+        report->last_alert_offset          = frame_last_alert_offset;
+        report->last_alert_offset_valid   = frame_last_alert_offset_valid;
         if (frame_infected) {
-            *infected = 1;
+            report->infected = 1;
+            report->status   = CL_VIRUS;
             if (frame_alert) {
-                free(*alert);
-                *alert      = frame_alert;
+                free(report->alert);
+                report->alert = frame_alert;
                 frame_alert = NULL;
             }
+        } else if (frame_incomplete) {
+            report->incomplete = 1;
+            if (!report->infected &&
+                (report->status == CL_SUCCESS || report->status == CL_ERROR || report->status == CL_EPARSE))
+                report->status = frame_status;
         }
-        if (frame_incomplete)
-            *incomplete = 1;
         free(frame_alert);
         free(json);
     }

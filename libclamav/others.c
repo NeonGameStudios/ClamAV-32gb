@@ -66,11 +66,16 @@
 
 #include "clamav.h"
 #include "others.h"
+#include "deferred-root.h"
+#include "dconf.h"
+#include "ram_owned_input.h"
+#include "filetypes.h"
 #include "regex/regex.h"
 #include "matcher-ac.h"
 #include "matcher-pcre.h"
 #include "default.h"
 #include "scanners.h"
+#include "r89-pcre-trace.h"
 #include "bytecode.h"
 #include "bytecode_api_impl.h"
 #include "cache.h"
@@ -89,11 +94,18 @@ cl_unrar_error_t (*cli_unrar_open)(const char *filename, void **hArchive, char *
 cl_unrar_error_t (*cli_unrar_peek_file_header)(void *hArchive, unrar_metadata_t *file_metadata);
 cl_unrar_error_t (*cli_unrar_extract_file)(void *hArchive, const char *destPath, char *outputBuffer);
 cl_unrar_error_t (*cli_unrar_skip_file)(void *hArchive);
+cl_unrar_error_t (*cli_unrar_extract_file_ex)(void *hArchive, const char *destPath, char *outputBuffer,
+                                              cl_unrar_progress_callback_t progress, void *progress_context,
+                                              uint64_t output_limit);
+cl_unrar_error_t (*cli_unrar_skip_file_ex)(void *hArchive, cl_unrar_progress_callback_t progress,
+                                           void *progress_context);
+cl_unrar_error_t (*cli_unrar_close_ex)(void *hArchive);
 void (*cli_unrar_close)(void *hArchive);
 
 int have_rar             = 0;
 static int is_rar_inited = 0;
 
+#ifndef UNRAR_LINKED
 #define PASTE2(a, b) a #b
 #define PASTE(a, b) PASTE2(a, b)
 
@@ -299,6 +311,7 @@ static void *get_module_function(void *handle, const char *name)
     return procAddress;
 }
 #endif // !_WIN32
+#endif // !UNRAR_LINKED
 
 static void rarload(void)
 {
@@ -320,6 +333,9 @@ static void rarload(void)
     cli_unrar_peek_file_header = unrar_peek_file_header;
     cli_unrar_extract_file     = unrar_extract_file;
     cli_unrar_skip_file        = unrar_skip_file;
+    cli_unrar_extract_file_ex  = unrar_extract_file_ex;
+    cli_unrar_skip_file_ex     = unrar_skip_file_ex;
+    cli_unrar_close_ex         = unrar_close_ex;
     cli_unrar_close            = unrar_close;
 #else
     rhandle = load_module("libclamunrar_iface", "unrar");
@@ -330,6 +346,9 @@ static void rarload(void)
         (NULL == (cli_unrar_peek_file_header = (cl_unrar_error_t(*)(void *, unrar_metadata_t *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_peek_file_header"))) ||
         (NULL == (cli_unrar_extract_file = (cl_unrar_error_t(*)(void *, const char *, char *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_extract_file"))) ||
         (NULL == (cli_unrar_skip_file = (cl_unrar_error_t(*)(void *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_skip_file"))) ||
+        (NULL == (cli_unrar_extract_file_ex = (cl_unrar_error_t(*)(void *, const char *, char *, cl_unrar_progress_callback_t, void *, uint64_t))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_extract_file_ex"))) ||
+        (NULL == (cli_unrar_skip_file_ex = (cl_unrar_error_t(*)(void *, cl_unrar_progress_callback_t, void *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_skip_file_ex"))) ||
+        (NULL == (cli_unrar_close_ex = (cl_unrar_error_t(*)(void *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_close_ex"))) ||
         (NULL == (cli_unrar_close = (void (*)(void *))get_module_function(rhandle, "libclamunrar_iface_LTX_unrar_close")))) {
 
         cli_warnmsg("Failed to load function from UnRAR module\n");
@@ -769,6 +788,10 @@ static cl_error_t cli_validate_u8_setting(const char *name, long long requested,
     return CL_SUCCESS;
 }
 
+/* Keep the 64-GiB certified/default budget; permit a separately configured,
+ * bounded logical scan budget for nested RAM-resident archive views. */
+#define CLI_MAX_CONFIGURABLE_LOGICAL_SCAN_SIZE ((uint64_t)128 * 1024 * 1024 * 1024)
+
 cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field field, long long num)
 {
     cl_error_t ret;
@@ -780,8 +803,8 @@ cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field fiel
 
     switch (field) {
         case CL_ENGINE_MAX_SCANSIZE:
-            if (num < 0 || (uint64_t)num > CLI_MAX_LOGICAL_SCAN_SIZE) {
-                cli_errmsg("MaxScanSize: values must be between 0 and 64 GiB\n");
+            if (num < 0 || (uint64_t)num > CLI_MAX_CONFIGURABLE_LOGICAL_SCAN_SIZE) {
+                cli_errmsg("MaxScanSize: values must be between 0 and 128 GiB\n");
                 return CL_EARG;
             }
             engine->maxscansize = (uint64_t)num;
@@ -1319,7 +1342,7 @@ cl_error_t cl_engine_settings_apply(struct cl_engine *engine, const struct cl_se
     if (!engine || !settings)
         return CL_ENULLARG;
 
-    if (settings->maxscansize > CLI_MAX_LOGICAL_SCAN_SIZE)
+    if (settings->maxscansize > CLI_MAX_CONFIGURABLE_LOGICAL_SCAN_SIZE)
         return CL_EARG;
     if (settings->ac_mindepth > UINT8_MAX || settings->ac_maxdepth > UINT8_MAX)
         return CL_EARG;
@@ -1439,6 +1462,11 @@ cl_error_t cl_engine_settings_free(struct cl_settings *settings)
     return CL_SUCCESS;
 }
 
+/* Private actual configured-limit publication. False keeps the ordinary path.
+ * This is not a caller-supplied certificate or a signature-name dispatcher. */
+static bool deferred_root_publish_configured_limit(cli_ctx *ctx,
+    const char *name, cl_error_t limit_result);
+
 void cli_append_potentially_unwanted_if_heur_exceedsmax(cli_ctx *ctx, const char *vname, cl_error_t limit_result)
 {
     if (NULL == ctx) {
@@ -1456,13 +1484,16 @@ void cli_append_potentially_unwanted_if_heur_exceedsmax(cli_ctx *ctx, const char
         ctx->limit_exceeded        = true; // guard against adding an alert (or metadata) a million times for non-fatal exceeds-max conditions
                                            // TODO: consider changing this from a bool to a threshold so we could at least see more than 1 limits exceeded
 
-        if (SCAN_HEURISTIC_EXCEEDS_MAX) {
-            cli_append_potentially_unwanted(ctx, vname);
+        if (ctx->options && SCAN_HEURISTIC_EXCEEDS_MAX) {
+            /* The sticky limit is already recorded above. Do not collect a
+             * real terminal policy alert as a speculative root finding. */
+            if (!deferred_root_publish_configured_limit(ctx, vname, limit_result))
+                cli_append_potentially_unwanted(ctx, vname);
             cli_dbgmsg("%s: scanning may be incomplete and additional analysis needed for this file.\n", vname);
         }
 
         /* Also record the event in the scan metadata, under "ParseErrors" */
-        if (SCAN_COLLECT_METADATA && ctx->this_layer_metadata_json) {
+        if (ctx->options && SCAN_COLLECT_METADATA && ctx->this_layer_metadata_json) {
             cli_json_parse_error(ctx->this_layer_metadata_json, vname);
         }
     }
@@ -1477,6 +1508,8 @@ cl_error_t cli_checklimits(const char *who, cli_ctx *ctx, uint64_t need1, uint64
         /* if called without limits, go on, unpack, scan */
         goto done;
     }
+    if (!ctx->engine)
+        return CL_ENULLARG;
 
     needed = (need1 > need2) ? need1 : need2;
     needed = (needed > need3) ? needed : need3;
@@ -1532,12 +1565,28 @@ done:
     return ret;
 }
 
+static cl_error_t cli_scan_resource_failure(cli_ctx *ctx, const char *reason);
+
 cl_error_t cli_updatelimits(cli_ctx *ctx, uint64_t needed)
 {
-    cl_error_t ret = cli_checklimits("cli_updatelimits", ctx, needed, 0, 0);
+    cl_error_t ret;
+
+    if (!ctx || !ctx->engine)
+        return CL_ENULLARG;
+
+    ret = cli_checklimits("cli_updatelimits", ctx, needed, 0, 0);
 
     if (ret != CL_SUCCESS) {
         return ret;
+    }
+
+    /* scannedfiles is intentionally kept at its established ABI width. An
+     * unlimited MaxFiles setting must not turn its native counter wrap into
+     * a second pass through the file-count admission check. Stop before the
+     * increment and make the accounting boundary an explicit incomplete
+     * resource result instead. */
+    if (ctx->scannedfiles == UINT32_MAX) {
+        return cli_scan_resource_failure(ctx, "scan file-count accounting reached its native counter limit");
     }
 
     ctx->scannedfiles++;
@@ -1620,8 +1669,21 @@ void cli_scan_release_contiguous(cli_ctx *ctx, uint64_t bytes)
         ctx->contiguous_bytes -= bytes;
 }
 
+cl_error_t cli_scan_residency_guard(cli_ctx *ctx)
+{
+    if (!cli_ram_residency_is_terminal()) return CL_SUCCESS;
+    if (ctx) {
+        ctx->abort_scan = true;
+        if (!ctx->scan_incomplete)
+            cli_mark_scan_incomplete(ctx, "native residency custody is terminal; backing release unconfirmed");
+        cli_scan_report_capture_ram_residency(ctx->report);
+    }
+    return CL_ERESOURCE;
+}
+
 cl_error_t cli_scan_reserve_temporary(cli_ctx *ctx, uint64_t bytes)
 {
+    if (cli_scan_residency_guard(ctx) != CL_SUCCESS) return CL_ERESOURCE;
     if (NULL == ctx || NULL == ctx->engine)
         return CL_ENULLARG;
 
@@ -1640,6 +1702,8 @@ cl_error_t cli_scan_reserve_temporary(cli_ctx *ctx, uint64_t bytes)
 
 void cli_scan_release_temporary(cli_ctx *ctx, uint64_t bytes)
 {
+    /* Closing a caller FD or unlinking its name is not backing release. */
+    if (cli_scan_residency_guard(ctx) != CL_SUCCESS) return;
     if (NULL == ctx)
         return;
 
@@ -1647,6 +1711,127 @@ void cli_scan_release_temporary(cli_ctx *ctx, uint64_t bytes)
         ctx->temporary_bytes = 0;
     else
         ctx->temporary_bytes -= bytes;
+}
+
+static cl_error_t cli_scan_monotonic_now_ns(uint64_t *now_ns)
+{
+#if defined(CLOCK_MONOTONIC)
+    struct timespec now;
+
+    if (now_ns == NULL || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L ||
+        (uint64_t)now.tv_sec > (UINT64_MAX - (uint64_t)now.tv_nsec) / 1000000000U)
+        return CL_EREAD;
+
+    *now_ns = (uint64_t)now.tv_sec * 1000000000U + (uint64_t)now.tv_nsec;
+    return CL_SUCCESS;
+#else
+    UNUSEDPARAM(now_ns);
+    return CL_ERESOURCE;
+#endif
+}
+
+cl_error_t cli_scan_set_monotonic_deadline(cli_ctx *ctx, uint64_t milliseconds)
+{
+    uint64_t now_ns;
+    uint64_t duration_ns;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (milliseconds > UINT64_MAX / 1000000U)
+        return CL_ERESOURCE;
+
+    if (cli_scan_monotonic_now_ns(&now_ns) != CL_SUCCESS)
+        return CL_ERESOURCE;
+    duration_ns = milliseconds * 1000000U;
+    if (now_ns > UINT64_MAX - duration_ns)
+        return CL_ERESOURCE;
+
+    ctx->monotonic_time_limit_ns  = now_ns + duration_ns;
+    ctx->monotonic_time_limit_set = true;
+    return CL_SUCCESS;
+}
+
+static cl_error_t cli_scan_deadline_expired(cli_ctx *ctx)
+{
+    if (ctx == NULL)
+        return CL_ENULLARG;
+
+    ctx->abort_scan     = true;
+    ctx->scan_timed_out = true;
+    cli_append_potentially_unwanted_if_heur_exceedsmax(
+        ctx, "Heuristics.Limits.Exceeded.MaxScanTime", CL_ETIMEOUT);
+    return CL_ETIMEOUT;
+}
+
+static cl_error_t cli_scan_deadline_unreadable(cli_ctx *ctx)
+{
+    if (ctx == NULL)
+        return CL_ENULLARG;
+
+    ctx->abort_scan     = true;
+    ctx->scan_timed_out = true;
+    cli_mark_scan_incomplete(ctx, "scan deadline could not be checked");
+    return CL_ETIMEOUT;
+}
+
+cl_error_t cli_scan_time_remaining_ms(cli_ctx *ctx, uint32_t *remaining_ms)
+{
+    if (ctx == NULL || remaining_ms == NULL)
+        return CL_ENULLARG;
+
+    if (ctx->monotonic_time_limit_set) {
+        uint64_t now_ns;
+        uint64_t remaining_ns;
+
+        if (cli_scan_monotonic_now_ns(&now_ns) != CL_SUCCESS)
+            return cli_scan_deadline_unreadable(ctx);
+        if (now_ns >= ctx->monotonic_time_limit_ns)
+            return cli_scan_deadline_expired(ctx);
+
+        remaining_ns = ctx->monotonic_time_limit_ns - now_ns;
+        remaining_ns = (remaining_ns + 999999U) / 1000000U;
+        *remaining_ms = remaining_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining_ns;
+        if (*remaining_ms == 0)
+            *remaining_ms = 1;
+        return CL_SUCCESS;
+    }
+
+    /* Direct parser/unit callers historically seed time_limit themselves.
+     * Retain that compatibility path, but do not silently continue when the
+     * clock read needed to enforce it fails. Production scan_common() uses
+     * the monotonic deadline above. */
+    if (ctx->time_limit.tv_sec == 0) {
+        *remaining_ms = UINT32_MAX;
+        return CL_SUCCESS;
+    }
+
+    {
+        struct timeval now;
+        uint64_t seconds;
+        int64_t useconds;
+        uint64_t remaining;
+
+        if (gettimeofday(&now, NULL) != 0)
+            return cli_scan_deadline_unreadable(ctx);
+        if (now.tv_sec > ctx->time_limit.tv_sec ||
+            (now.tv_sec == ctx->time_limit.tv_sec &&
+             now.tv_usec >= ctx->time_limit.tv_usec))
+            return cli_scan_deadline_expired(ctx);
+
+        seconds   = (uint64_t)(ctx->time_limit.tv_sec - now.tv_sec);
+        useconds  = (int64_t)ctx->time_limit.tv_usec - now.tv_usec;
+        if (useconds < 0) {
+            seconds--;
+            useconds += 1000000;
+        }
+        remaining = seconds * 1000U + ((uint64_t)useconds + 999U) / 1000U;
+        *remaining_ms = remaining > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining;
+        if (*remaining_ms == 0)
+            *remaining_ms = 1;
+    }
+
+    return CL_SUCCESS;
 }
 
 /**
@@ -1658,32 +1843,14 @@ void cli_scan_release_temporary(cli_ctx *ctx, uint64_t bytes)
  */
 cl_error_t cli_checktimelimit(cli_ctx *ctx)
 {
-    cl_error_t ret = CL_SUCCESS;
+    uint32_t remaining_ms;
 
+    if (cli_scan_residency_guard(ctx) != CL_SUCCESS) return CL_ERESOURCE;
     if (NULL == ctx) {
-        goto done;
+        return CL_SUCCESS;
     }
 
-    if (ctx->time_limit.tv_sec != 0) {
-        struct timeval now;
-        if (gettimeofday(&now, NULL) == 0) {
-            if ((now.tv_sec > ctx->time_limit.tv_sec) ||
-                (now.tv_sec == ctx->time_limit.tv_sec && now.tv_usec > ctx->time_limit.tv_usec)) {
-                ret = CL_ETIMEOUT;
-            }
-        }
-    }
-
-    if (CL_ETIMEOUT == ret) {
-        /* Record the terminal cause before dispatching any heuristic callback. */
-        ctx->abort_scan     = true;
-        ctx->scan_timed_out = true;
-
-        cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxScanTime", CL_ETIMEOUT);
-    }
-
-done:
-    return ret;
+    return cli_scan_time_remaining_ms(ctx, &remaining_ms);
 }
 
 char *cli_hashstream(FILE *fs, uint8_t *hash, cli_hash_type_t type)
@@ -1722,7 +1889,15 @@ char *cli_hashstream(FILE *fs, uint8_t *hash, cli_hash_type_t type)
             goto done;
         }
     }
-    cl_finish_hash(ctx, digest);
+    if (ferror(fs)) {
+        cli_errmsg("cli_hashstream: Failed to read input for %s\n", hash_alg);
+        goto done;
+    }
+    if (cl_finish_hash(ctx, digest) != 0) {
+        cli_errmsg("cli_hashstream: Failed to finalize hash for %s\n", hash_alg);
+        ctx = NULL;
+        goto done;
+    }
     ctx = NULL;
 
     if (!(hashstr = (char *)calloc(hash_len * 2 + 1, sizeof(char)))) {
@@ -1760,7 +1935,11 @@ char *cli_hashfile(const char *filename, uint8_t *hash, cli_hash_type_t type)
 
     hashstr = cli_hashstream(fs, hash, type);
 
-    fclose(fs);
+    if (fclose(fs) != 0) {
+        cli_errmsg("cli_hashfile(): Failed to close file %s\n", filename);
+        free(hashstr);
+        return NULL;
+    }
     return hashstr;
 }
 
@@ -1796,7 +1975,7 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
 {
     cl_error_t status = CL_VIRUS;
 
-    if (!ctx || !virname) {
+    if (!ctx || !virname || !ctx->engine) {
         return CL_ENULLARG;
     }
 
@@ -1823,7 +2002,11 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
             is_potentially_unwanted ? IndicatorType_PotentiallyUnwanted : IndicatorType_Strong,
             &remove_indicator_error);
         if (!remove_successful) {
-            cli_errmsg("cli_virus_found_cb: Failed to remove indicator from scan evidence: %s\n", ffierror_fmt(remove_indicator_error));
+            cli_errmsg("cli_virus_found_cb: Failed to remove indicator from scan evidence: %s\n",
+                       remove_indicator_error ? ffierror_fmt(remove_indicator_error) : "unspecified evidence error");
+            if (remove_indicator_error != NULL)
+                ffierror_free(remove_indicator_error);
+            cli_mark_scan_incomplete(ctx, "alert callback evidence could not be updated");
             status = CL_ERROR;
             goto done;
         }
@@ -1838,6 +2021,7 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
                 size_t num_alerts = json_object_array_length(alerts);
                 if (0 == num_alerts) {
                     cli_errmsg("cli_virus_found_cb: Attempting to ignore an alert, but alert not found in metadata Alerts array.\n");
+                    cli_mark_scan_incomplete(ctx, "alert callback metadata could not be updated");
                     status = CL_ERROR;
                     goto done;
                 }
@@ -1846,6 +2030,7 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
                 json_ret = json_object_array_del_idx(alerts, num_alerts - 1, 1);
                 if (0 != json_ret) {
                     cli_errmsg("cli_virus_found_cb: Failed to remove alert from metadata JSON.\n");
+                    cli_mark_scan_incomplete(ctx, "alert callback metadata could not be updated");
                     status = CL_ERROR;
                     goto done;
                 }
@@ -1865,6 +2050,7 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
                 size_t num_indicators = json_object_array_length(indicators);
                 if (0 == num_indicators) {
                     cli_errmsg("cli_virus_found_cb: Attempting to ignore an alert, but alert not found in metadata Alerts array.\n");
+                    cli_mark_scan_incomplete(ctx, "alert callback metadata could not be updated");
                     status = CL_ERROR;
                     goto done;
                 }
@@ -1873,6 +2059,7 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
                 json_object *indicator_obj = json_object_array_get_idx(indicators, num_indicators - 1);
                 if (NULL == indicator_obj) {
                     cli_errmsg("cli_virus_found_cb: Failed to get last indicator from Indicators array.\n");
+                    cli_mark_scan_incomplete(ctx, "alert callback metadata could not be updated");
                     status = CL_ERROR;
                     goto done;
                 }
@@ -1881,13 +2068,16 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
                 json_object *ignored = json_object_new_string("Signature ignored by alert application callback");
                 if (!ignored) {
                     cli_errmsg("cli_virus_found_cb: no memory for json ignored indicator object\n");
+                    cli_mark_scan_incomplete(ctx, "ignored indicator metadata could not be recorded");
                     status = CL_EMEM;
                     goto done;
                 }
                 json_ret = json_object_object_add(indicator_obj, "Ignored", ignored);
                 if (0 != json_ret) {
                     cli_errmsg("cli_virus_found_cb: Failed to add Ignored boolean to indicator object\n");
-                    status = CL_ERROR;
+                    json_object_put(ignored);
+                    cli_mark_scan_incomplete(ctx, "ignored indicator metadata could not be recorded");
+                    status = CL_EMEM;
                     goto done;
                 }
             }
@@ -1896,6 +2086,49 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
 
 done:
     return status;
+}
+
+/* Translate a matcher offset into the coordinate space of the original scan
+ * input only when both layers are views of the same fmap backing source.
+ * Extracted, decompressed, normalized, and otherwise materialized child maps
+ * have independent backing owners and intentionally retain no root offset. */
+static bool cli_scan_match_offset_to_root(
+    const cli_ctx *ctx,
+    uint64_t match_offset,
+    uint64_t *root_offset_out)
+{
+    const fmap_t *root_fmap;
+    const fmap_t *current_fmap;
+    size_t relative_offset;
+
+    if ((NULL == ctx) || (NULL == root_offset_out) ||
+        (NULL == ctx->recursion_stack) ||
+        (ctx->recursion_stack_size == 0) ||
+        (ctx->recursion_level >= ctx->recursion_stack_size))
+        return false;
+
+    root_fmap    = ctx->recursion_stack[0].fmap;
+    current_fmap = ctx->recursion_stack[ctx->recursion_level].fmap;
+    if ((NULL == root_fmap) || (NULL == current_fmap))
+        return false;
+
+    if (current_fmap != root_fmap &&
+        ((NULL == root_fmap->aging_owner) ||
+         (root_fmap->aging_owner != current_fmap->aging_owner)))
+        return false;
+
+    if ((current_fmap->nested_offset < root_fmap->nested_offset) ||
+        (match_offset >= (uint64_t)current_fmap->len))
+        return false;
+
+    relative_offset = current_fmap->nested_offset - root_fmap->nested_offset;
+    if ((relative_offset > root_fmap->len) ||
+        (current_fmap->len > root_fmap->len - relative_offset) ||
+        ((uint64_t)relative_offset > UINT64_MAX - match_offset))
+        return false;
+
+    *root_offset_out = (uint64_t)relative_offset + match_offset;
+    return true;
 }
 
 /**
@@ -1911,16 +2144,32 @@ done:
 static cl_error_t append_virus(cli_ctx *ctx, const char *virname, IndicatorType type)
 {
     cl_error_t status             = CL_ERROR;
+    cl_error_t metadata_status    = CL_SUCCESS;
     cl_error_t callback_ret       = CL_VIRUS;
     FFIError *add_indicator_error = NULL;
     bool add_successful;
+    bool has_match_offset = false;
+    uint64_t match_offset = 0;
     char *location = NULL;
+
+    if (!ctx || !virname || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        return CL_ENULLARG;
+    }
+
+    if (NULL != ctx->report)
+        has_match_offset = cli_scan_report_take_match_offset(ctx->report, &match_offset);
+    if (has_match_offset &&
+        !cli_scan_match_offset_to_root(ctx, match_offset, &match_offset))
+        has_match_offset = false;
 
     if (NULL == ctx->recursion_stack[ctx->recursion_level].evidence) {
         // evidence storage for this layer not initialized, initialize a new evidence store.
         ctx->recursion_stack[ctx->recursion_level].evidence = evidence_new();
         if (NULL == ctx->recursion_stack[ctx->recursion_level].evidence) {
             cli_errmsg("append_virus: no memory for evidence store\n");
+            cli_mark_scan_incomplete(ctx, "indicator evidence could not be recorded");
             status = CL_EMEM;
             goto done;
         }
@@ -1932,9 +2181,13 @@ static cl_error_t append_virus(cli_ctx *ctx, const char *virname, IndicatorType 
         virname,
         type,
         ctx->recursion_stack[ctx->recursion_level].object_id,
+        has_match_offset,
+        match_offset,
         &add_indicator_error);
     if (!add_successful) {
-        cli_errmsg("Failed to add indicator to scan evidence: %s\n", ffierror_fmt(add_indicator_error));
+        cli_errmsg("Failed to add indicator to scan evidence: %s\n",
+                   add_indicator_error ? ffierror_fmt(add_indicator_error) : "unspecified evidence error");
+        cli_mark_scan_incomplete(ctx, "indicator evidence could not be recorded");
         status = CL_ERROR;
         goto done;
     }
@@ -1942,55 +2195,107 @@ static cl_error_t append_virus(cli_ctx *ctx, const char *virname, IndicatorType 
     if (SCAN_COLLECT_METADATA && ctx->this_layer_metadata_json) {
         // Add the indicator to the metadata.
         json_object *indicators = NULL;
+        json_object *indicator_obj;
+        bool indicator_added = false;
         if (!json_object_object_get_ex(ctx->this_layer_metadata_json, "Indicators", &indicators)) {
             indicators = json_object_new_array();
             if (NULL == indicators) {
                 cli_errmsg("append_virus: no memory for json Indicators array\n");
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON array could not be allocated");
+                metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
             } else {
-                json_object_object_add(ctx->this_layer_metadata_json, "Indicators", indicators);
+                if (json_object_object_add(ctx->this_layer_metadata_json, "Indicators", indicators) != 0) {
+                    cli_errmsg("append_virus: failed to add json Indicators array\n");
+                    json_object_put(indicators);
+                    indicators = NULL;
+                    cli_mark_scan_incomplete(ctx, "indicator metadata JSON array could not be recorded");
+                    metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
+                }
             }
         }
 
         // Create json object containing name, type, depth, and object_id
-        json_object *indicator_obj = json_object_new_object();
+        indicator_obj = indicators ? json_object_new_object() : NULL;
         if (NULL == indicator_obj) {
-            cli_errmsg("append_virus: no memory for json indicator object\n");
+            if (indicators) {
+                cli_errmsg("append_virus: no memory for json indicator object\n");
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON object could not be allocated");
+                metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
+            }
         } else {
-            (void)json_object_object_add(indicator_obj, "Name", json_object_new_string(virname));
+            cl_error_t json_status;
+
+            json_status = cli_jsonstr(indicator_obj, "Name", virname);
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
+            json_status = CL_SUCCESS;
             switch (type) {
                 case IndicatorType_Strong: {
-                    (void)json_object_object_add(indicator_obj, "Type", json_object_new_string("Strong"));
+                    json_status = cli_jsonstr(indicator_obj, "Type", "Strong");
                 } break;
                 case IndicatorType_PotentiallyUnwanted: {
-                    (void)json_object_object_add(indicator_obj, "Type", json_object_new_string("PotentiallyUnwanted"));
+                    json_status = cli_jsonstr(indicator_obj, "Type", "PotentiallyUnwanted");
                 } break;
                 case IndicatorType_Weak: {
-                    (void)json_object_object_add(indicator_obj, "Type", json_object_new_string("Weak"));
+                    json_status = cli_jsonstr(indicator_obj, "Type", "Weak");
                 } break;
             }
-            (void)json_object_object_add(indicator_obj, "Depth", json_object_new_int(0)); // 0 for this layer
-            (void)cli_jsonuint64(indicator_obj, "ObjectID", (uint64_t)ctx->recursion_stack[ctx->recursion_level].object_id);
-            (void)json_object_array_add(indicators, indicator_obj);
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
+            json_status = cli_jsonint(indicator_obj, "Depth", 0); // 0 for this layer
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
+            json_status = cli_jsonuint64(indicator_obj, "ObjectID", (uint64_t)ctx->recursion_stack[ctx->recursion_level].object_id);
+            if (json_status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, json_status);
+            }
+            if (json_object_array_add(indicators, indicator_obj) != 0) {
+                cli_mark_scan_incomplete(ctx, "indicator metadata JSON array could not be recorded");
+                metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
+                json_object_put(indicator_obj);
+                indicator_obj = NULL;
+            } else {
+                indicator_added = true;
+            }
         }
 
         // If this is a strong or potentially unwanted indicator, we add it to the "Alerts" array.
-        if (type != IndicatorType_Weak) {
+        if (type != IndicatorType_Weak && indicator_added) {
             json_object *arrobj = NULL;
             if (!json_object_object_get_ex(ctx->this_layer_metadata_json, "Alerts", &arrobj)) {
                 arrobj = json_object_new_array();
                 if (NULL == arrobj) {
                     cli_errmsg("append_virus: no memory for json virus array\n");
-                    status = CL_EMEM;
-                    goto done;
+                    cli_mark_scan_incomplete(ctx, "indicator metadata Alerts array could not be allocated");
+                    metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
                 }
-                (void)json_object_object_add(ctx->this_layer_metadata_json, "Alerts", arrobj);
+                if (arrobj && json_object_object_add(ctx->this_layer_metadata_json, "Alerts", arrobj) != 0) {
+                    cli_errmsg("append_virus: failed to add json Alerts array\n");
+                    json_object_put(arrobj);
+                    arrobj = NULL;
+                    cli_mark_scan_incomplete(ctx, "indicator metadata Alerts array could not be recorded");
+                    metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
+                }
             }
 
-            // Increment the indicator_obj reference count, so that it can be added to the "Alerts" array.
-            (void)json_object_get(indicator_obj);
+            if (arrobj) {
+                // Increment the indicator_obj reference count, so that it can be added to the "Alerts" array.
+                (void)json_object_get(indicator_obj);
 
-            // Add the same indicator object to the "Alerts" array.
-            (void)json_object_array_add(arrobj, indicator_obj);
+                // Add the same indicator object to the "Alerts" array.
+                if (json_object_array_add(arrobj, indicator_obj) != 0) {
+                    cli_mark_scan_incomplete(ctx, "indicator metadata JSON array could not be recorded");
+                    metadata_status = cli_merge_scan_status(metadata_status, CL_EMEM);
+                    json_object_put(indicator_obj);
+                }
+            }
         }
     }
 
@@ -2074,15 +2379,40 @@ static cl_error_t append_virus(cli_ctx *ctx, const char *virname, IndicatorType 
     }
 
 done:
+    if (add_indicator_error != NULL)
+        ffierror_free(add_indicator_error);
     if (NULL != location) {
         free(location);
     }
 
-    return status;
+    /* Do not normalize terminal alert-callback decisions into a clean
+     * metadata result.  Central-directory parsers may call cli_matchmeta()
+     * more than once for one member; preserving these decisions prevents a
+     * break or trust response from reaching a second pass or extraction. */
+    if ((status == CL_BREAK || status == CL_VERIFIED) && metadata_status == CL_SUCCESS)
+        return status;
+
+    return cli_merge_scan_status(status, metadata_status);
 }
+
+#ifdef C_LINUX
+static bool deferred_root_route_if_active(cli_ctx *ctx, enum cli_deferred_entry entry,
+                                          const char *name, cl_error_t *status);
+#endif
 
 cl_error_t cli_append_potentially_unwanted(cli_ctx *ctx, const char *virname)
 {
+#ifdef C_LINUX
+    cl_error_t deferred_status;
+    if (deferred_root_route_if_active(ctx, CLI_DEFERRED_APPEND_PUP, virname, &deferred_status))
+        return deferred_status;
+#endif
+
+    if (!ctx || !virname || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 || ctx->recursion_level >= ctx->recursion_stack_size) {
+        return CL_ENULLARG;
+    }
+
     if (SCAN_HEURISTIC_PRECEDENCE) {
         return append_virus(ctx, virname, IndicatorType_Strong);
     } else {
@@ -2092,15 +2422,1522 @@ cl_error_t cli_append_potentially_unwanted(cli_ctx *ctx, const char *virname)
 
 cl_error_t cli_append_virus(cli_ctx *ctx, const char *virname)
 {
+    cl_error_t status;
+#ifdef C_LINUX
+    cl_error_t deferred_status;
+    if (deferred_root_route_if_active(ctx, CLI_DEFERRED_APPEND_VIRUS, virname, &deferred_status))
+        return deferred_status;
+#endif
+
+
+    if (!ctx || !virname || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 || ctx->recursion_level >= ctx->recursion_stack_size) {
+        return CL_ENULLARG;
+    }
+
     if ((strncmp(virname, "PUA.", 4) == 0) ||
         (strncmp(virname, "Heuristics.", 11) == 0) ||
         (strncmp(virname, "BC.Heuristics.", 14) == 0)) {
-        return cli_append_potentially_unwanted(ctx, virname);
+        status = cli_append_potentially_unwanted(ctx, virname);
     } else if (strncmp(virname, "Weak.", 5) == 0) {
-        return append_virus(ctx, virname, IndicatorType_Weak);
+        status = append_virus(ctx, virname, IndicatorType_Weak);
     } else {
-        return append_virus(ctx, virname, IndicatorType_Strong);
+        status = append_virus(ctx, virname, IndicatorType_Strong);
     }
+
+    return status;
+}
+
+/* Private finding transaction. Ordinary route stays null; R6 explicitly scopes only its root matcher collection. */
+#define DEFERRED_ROOT_METADATA_MAX ((size_t)1024 * 1024)
+#define DEFERRED_ROOT_ENGINE_VALUES 26
+struct deferred_root_finding {
+    char *name;
+    const char *publication_name; /* report-owned, never stage-owned */
+    enum cli_deferred_entry entry;
+    IndicatorType type;
+    bool has_offset;
+    uint64_t offset;
+    cl_error_t fp_decision;
+    bool fp_validated, publication_attempted, publication_completed, reconcile_attempted;
+    cl_error_t reconcile_return;
+    struct cli_deferred_flow flow;
+};
+struct cli_deferred_root {
+    cli_ctx *ctx;
+    const struct cl_engine *engine;
+    const struct cli_consumed_ram_profile *profile_address;
+    struct cli_consumed_ram_profile profile;
+    clcb_virus_found active_virus_found;
+    clcb_meta active_meta;
+    clcb_pre_cache active_pre_cache;
+    clcb_post_scan active_post_scan;
+    struct cl_scan_options options;
+    struct cli_dconf dconf;
+    const struct cli_dconf *dconf_address;
+    const void *roots, *fp_matcher, *cache;
+    cl_scan_report_t *report;
+    cli_scan_layer_t *stack;
+    uint32_t stack_size;
+    size_t object_id;
+    fmap_t *map;
+    struct roi_admission_observation admission;
+    struct cli_deferred_original_metadata original_metadata;
+    struct cli_prepared_ancestor_value ancestor;
+    struct cli_deferred_root **ancestor_slot;
+    bool ancestor_prepared, ancestor_recorded;
+    uint64_t engine_values[DEFERRED_ROOT_ENGINE_VALUES];
+    uint64_t deadline_ns;
+    bool deadline_set;
+    size_t allocated, maximum, count, publication_attempts, name_capacity, name_used;
+    enum cli_deferred_state state;
+    cl_error_t failure, matcher_status, integration_failure;
+    bool terminal;
+    bool collector_started, collector_returned, local_abort, consuming_report;
+    cl_error_t actual_matcher_return;
+    uint64_t actual_work_before, actual_work_after;
+    unsigned consumer_callbacks;
+    struct cli_deferred_flow last_flow;
+    /* Ensure trailing finding array has sufficient GNU90 alignment. */
+    struct deferred_root_finding alignment_member;
+};
+static void deferred_root_engine_values(const struct cl_engine *e, uint64_t *out)
+{
+    uint64_t values[DEFERRED_ROOT_ENGINE_VALUES] = {
+        e->dboptions, e->engine_options, e->maxscantime, e->maxscansize,
+        e->maxfilesize, e->max_recursion_level, e->maxfiles, e->maxmatcherwork,
+        e->maxtemporarysize, e->maxcontiguoussize, e->maxscriptnormalize,
+        e->maxhtmlnormalize, e->maxhtmlnotags, e->maxziptypercg,
+        e->pcre_match_limit, e->pcre_recmatch_limit, e->pcre_max_filesize,
+        e->keeptmp, e->sdb, e->cache_size, e->ac_only, e->ac_mindepth,
+        e->ac_maxdepth, e->bytecode_timeout, e->bytecode_mode,
+        e->bytecode_security
+    };
+    memcpy(out, values, sizeof(values));
+}
+static bool deferred_root_configuration_shared(const struct cli_deferred_root *s,
+                                         const cli_ctx *ctx)
+{
+    const struct cli_consumed_ram_profile *p;
+    uint64_t values[DEFERRED_ROOT_ENGINE_VALUES];
+    if (ctx != s->ctx || !ctx || ctx->engine != s->engine ||
+        ctx->report != s->report ||
+        ctx->recursion_stack != s->stack || ctx->recursion_stack_size != s->stack_size ||
+        !ctx->recursion_stack || !ctx->recursion_stack_size ||
+        ctx->recursion_level >= ctx->recursion_stack_size ||
+        ctx->fmap != ctx->recursion_stack[ctx->recursion_level].fmap ||
+        ctx->recursion_stack[0].fmap != s->map ||
+        ctx->recursion_stack[0].object_id != s->object_id ||
+        ctx->recursion_stack[0].type != CL_TYPE_ZIP ||
+        ctx->recursion_stack[0].attributes != LAYER_ATTRIBUTES_NONE ||
+        !ctx->options || !ctx->dconf || ctx->dconf != ctx->engine->dconf ||
+        ctx->dconf != s->dconf_address ||
+        ctx->options->general != s->options.general ||
+        ctx->options->parse != s->options.parse ||
+        ctx->options->heuristic != s->options.heuristic ||
+        ctx->options->mail != s->options.mail || ctx->options->dev != s->options.dev ||
+        memcmp(ctx->dconf, &s->dconf, sizeof(s->dconf)) != 0 ||
+        ctx->monotonic_time_limit_set != s->deadline_set ||
+        ctx->monotonic_time_limit_ns != s->deadline_ns ||
+        ctx->engine->root != s->roots || ctx->engine->hm_fp != s->fp_matcher ||
+        ctx->engine->cache != s->cache ||
+        ctx->consumed_ram_profile != s->profile_address)
+        return false;
+    p = ctx->consumed_ram_profile;
+    if (!p || p->version != s->profile.version || p->fixed_engine != s->profile.fixed_engine ||
+        p->callback_context != s->profile.callback_context ||
+        p->no_original_postwork != s->profile.no_original_postwork ||
+        p->cb_virus_found != s->profile.cb_virus_found || p->cb_meta != s->profile.cb_meta ||
+        p->cb_pre_cache != s->profile.cb_pre_cache || p->cb_post_scan != s->profile.cb_post_scan ||
+        ctx->cb_ctx != s->profile.callback_context)
+        return false;
+    if (ctx->engine->cb_scan_pre_hash || ctx->engine->cb_scan_pre_scan ||
+        ctx->engine->cb_scan_post_scan || ctx->engine->cb_scan_alert ||
+        ctx->engine->cb_scan_file_type || ctx->engine->cb_file_inspection ||
+        ctx->engine->cb_pre_scan || ctx->engine->cb_hash || ctx->engine->cb_vba ||
+        ctx->engine->cb_file_props || ctx->engine->cb_stats_add_sample ||
+        ctx->engine->cb_virus_found != s->active_virus_found ||
+        ctx->engine->cb_meta != s->active_meta ||
+        ctx->engine->cb_pre_cache != s->active_pre_cache ||
+        ctx->engine->cb_post_scan != s->active_post_scan ||
+        !cli_deferred_root_engine_programs_absent(ctx->engine))
+        return false;
+    deferred_root_engine_values(ctx->engine, values);
+    return memcmp(values, s->engine_values, sizeof(values)) == 0;
+}
+/* Root-only original callers retain their exact current-root constraint.
+ * Shared checks merely inspect a genuine CURRENT child ctx without copying,
+ * restoring, or pretending its fmap/recursion level is the original root. */
+static bool deferred_root_configuration(const struct cli_deferred_root *s,
+                                         const cli_ctx *ctx)
+{
+    return s && ctx && ctx->recursion_level == 0 && ctx->fmap == s->map &&
+           deferred_root_configuration_shared(s, ctx);
+}
+static cl_error_t deferred_root_fail(struct cli_deferred_root *s,
+                                    cl_error_t status, const char *why)
+{
+    if (status == CL_SUCCESS || status == CL_VIRUS || status == CL_VERIFIED)
+        status = CL_EREAD;
+    if (s) {
+        if (s->state != CLI_DEFERRED_FAILED)
+            s->failure = status;
+        s->state = CLI_DEFERRED_FAILED;
+        cli_mark_scan_incomplete(s->ctx, why);
+        return s->failure;
+    }
+    return status;
+}
+/* R19: only the actual post-parser root continuation can use this branch.
+ * A released reservation alone is insufficient: require actual verified member
+ * close, immutable original seals and exact recorded catalogue/range identity.
+ * This is not permission to call commit after parser abort/first-hit/failure. */
+static cl_error_t deferred_root_metadata_binding(struct cli_deferred_root *s, cli_ctx *ctx)
+{
+    struct fmap_original_transition ledger;
+    const struct cli_deferred_original_metadata *o = &s->original_metadata;
+    const struct cli_deferred_original_metadata *a = &s->ancestor.original;
+    const struct roi_transform_stats *t;
+    cl_error_t status;
+    if (!s->collector_started || !s->collector_returned || !s->ancestor_recorded ||
+        s->ancestor_prepared || s->ancestor_slot ||
+        !ctx->report || ctx->report->deferred_root_binding != s)
+        return deferred_root_fail(s, CL_EARG, "metadata root continuation custody unavailable");
+    status = fmap_original_transition_snapshot(s->map,
+        &ctx->report->deferred_root_binding, &ledger);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "metadata root transaction unavailable");
+    if (ledger.member_state != FMAP_TRANSITION_MEMBER_CLOSED_VERIFIED)
+        return deferred_root_fail(s, CL_EBUSY, "metadata root member not checked closed");
+    t = &ledger.transaction;
+    if (o->format != CLI_DEFERRED_ORIGINAL_METADATA_FORMAT ||
+        o->root_bytes != s->admission.bytes || o->root_device != s->admission.device ||
+        o->root_inode != s->admission.inode || o->admission_epoch != 0 || s->admission.epoch != 0 ||
+        o->root_object_id != (uint64_t)s->object_id ||
+        memcmp(o->sha256, s->admission.admitted_sha256, 32) ||
+        memcmp(o->admission_sha256, s->admission.admitted_sha256, 32) ||
+        a->format != o->format || a->root_bytes != o->root_bytes ||
+        a->root_device != o->root_device || a->root_inode != o->root_inode ||
+        a->admission_epoch != o->admission_epoch || a->root_object_id != o->root_object_id ||
+        memcmp(a->admission_sha256, o->admission_sha256, 32) ||
+        memcmp(a->md5, o->md5, 16) || memcmp(a->sha1, o->sha1, 20) || memcmp(a->sha256, o->sha256, 32) ||
+        t->original_bytes != o->root_bytes || t->root_device != o->root_device ||
+        t->root_inode != o->root_inode || memcmp(t->original_md5, o->md5, 16) ||
+        memcmp(t->original_sha1, o->sha1, 20) || memcmp(t->original_sha256, o->sha256, 32) ||
+        t->source_offset != s->ancestor.catalogue.data_offset ||
+        t->member_bytes != s->ancestor.catalogue.member_bytes ||
+        t->member.crc32 != s->ancestor.catalogue.expected_crc)
+        return deferred_root_fail(s, CL_EREAD, "metadata original seal/catalogue mismatch");
+    return CL_SUCCESS;
+}
+static cl_error_t deferred_root_binding(struct cli_deferred_root *s, cli_ctx *ctx)
+{
+    struct roi_admission_observation now;
+    cl_error_t status;
+    if (!s)
+        return CL_ENULLARG;
+    if (!ctx)
+        return deferred_root_fail(s, CL_ENULLARG, "deferred root missing bound context");
+    if (s->state == CLI_DEFERRED_PENDING_FAILURE || s->consuming_report)
+        return CL_EBUSY;
+    if (s->state == CLI_DEFERRED_FAILED)
+        return s->failure;
+    if (!deferred_root_configuration(s, ctx))
+        return deferred_root_fail(s, CL_EARG, "deferred root configuration/context changed");
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "deferred root deadline failed");
+    status = cli_deferred_root_reader_gate(ctx);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "deferred root reader eligibility changed");
+    if (fmap_original_ancestor_state(s->map) == FMAP_ORIGINAL_METADATA)
+        return deferred_root_metadata_binding(s, ctx);
+    if (!fmap_observe_consumed_root_admission(ctx->fmap, &now) ||
+        now.bytes != s->admission.bytes || now.device != s->admission.device ||
+        now.inode != s->admission.inode || now.epoch != 0 ||
+        now.epoch != s->admission.epoch ||
+        memcmp(now.admitted_sha256, s->admission.admitted_sha256, 32) != 0)
+        return deferred_root_fail(s, CL_EREAD, "deferred root intact epoch0 admission unavailable");
+    return CL_SUCCESS;
+}
+/* Called only after canonical whole-original sealing. fmap_get_hash_ctx's
+ * consumed-root sealed branch (fmap.c) is health-checked CACHE COPY, with no
+ * byte fallback on that branch. Preserve immutable root digests independently
+ * of the ROI/fmap lifetime for a future metadata-only ancestor; not authority. */
+static cl_error_t deferred_capture_original_metadata(cli_ctx *ctx,
+    const struct roi_admission_observation *before,
+    struct cli_deferred_original_metadata *out)
+{
+    struct roi_admission_observation after;
+    struct cli_deferred_original_metadata value;
+    const cli_hash_type_t types[3] = {CLI_HASH_MD5, CLI_HASH_SHA1, CLI_HASH_SHA2_256};
+    const size_t sizes[3] = {16, 20, 32};
+    unsigned char *destinations[3];
+    uint8_t *digest;
+    size_t kind;
+    cl_error_t status;
+    if (!ctx || !before || !out)
+        return CL_ENULLARG;
+    if (!ctx->fmap || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level != 0 || ctx->recursion_stack[0].fmap != ctx->fmap ||
+        !fmap_has_consumed_ram(ctx->fmap) || ctx->fmap->aging_owner != ctx->fmap ||
+        ctx->fmap->offset != 0 || ctx->fmap->nested_offset != 0 ||
+        ctx->fmap->real_len != ctx->fmap->len)
+        return CL_EARG;
+    if ((size_t)(uint64_t)ctx->recursion_stack[0].object_id != ctx->recursion_stack[0].object_id)
+        return CL_ERESOURCE;
+    memset(&value, 0, sizeof(value));
+    destinations[0] = value.md5; destinations[1] = value.sha1; destinations[2] = value.sha256;
+    for (kind = 0; kind < 3; ++kind) {
+        digest = NULL;
+        status = fmap_get_hash_ctx(ctx->fmap, &digest, types[kind], ctx);
+        if (status != CL_SUCCESS)
+            return status;
+        if (!digest)
+            return CL_EREAD;
+        memcpy(destinations[kind], digest, sizes[kind]);
+    }
+    if (!fmap_observe_consumed_root_admission(ctx->fmap, &after) ||
+        before->epoch != 0 || after.epoch != before->epoch || after.bytes != before->bytes ||
+        after.device != before->device || after.inode != before->inode ||
+        memcmp(after.admitted_sha256, before->admitted_sha256, 32) != 0 ||
+        memcmp(value.sha256, before->admitted_sha256, 32) != 0)
+        return CL_EREAD;
+    value.root_bytes = before->bytes; value.root_device = before->device;
+    value.root_inode = before->inode; value.admission_epoch = before->epoch;
+    value.root_object_id = (uint64_t)ctx->recursion_stack[0].object_id;
+    memcpy(value.admission_sha256, before->admitted_sha256, 32);
+    value.format = CLI_DEFERRED_ORIGINAL_METADATA_FORMAT;
+    *out = value;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_deferred_root_open(cli_ctx *ctx, size_t metadata_cap,
+                                 size_t max_findings, struct cli_deferred_root **out)
+{
+    struct cli_deferred_root *s;
+    struct roi_admission_observation admission;
+    struct cli_deferred_original_metadata original_metadata;
+    size_t fixed;
+    cl_error_t status;
+    if (!ctx || !out)
+        return CL_ENULLARG;
+    if (*out != NULL || !max_findings || max_findings > 4096 ||
+        metadata_cap > DEFERRED_ROOT_METADATA_MAX || metadata_cap <= sizeof(*s))
+        return CL_EARG;
+    if (max_findings > (metadata_cap - sizeof(*s)) / sizeof(struct deferred_root_finding))
+        return CL_ERESOURCE;
+    fixed = sizeof(*s) + max_findings * sizeof(struct deferred_root_finding);
+    if (fixed >= metadata_cap)
+        return CL_ERESOURCE;
+    status = cli_deferred_root_reader_gate(ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    if (!ctx->dconf || ctx->dconf != ctx->engine->dconf || !ctx->monotonic_time_limit_set)
+        return CL_EARG;
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    status = fmap_seal_consumed_ram_original_hashes(ctx->fmap);
+    if (status != CL_SUCCESS)
+        return status;
+    if (!fmap_observe_consumed_root_admission(ctx->fmap, &admission) || admission.epoch != 0)
+        return CL_EREAD;
+    status = deferred_capture_original_metadata(ctx, &admission, &original_metadata);
+    if (status != CL_SUCCESS)
+        return status;
+    s = calloc(1, metadata_cap);
+    if (!s)
+        return CL_EMEM;
+    s->ctx = ctx; s->engine = ctx->engine;
+    s->profile_address = ctx->consumed_ram_profile;
+    s->profile = *ctx->consumed_ram_profile;
+    s->active_virus_found = ctx->engine->cb_virus_found;
+    s->active_meta = ctx->engine->cb_meta;
+    s->active_pre_cache = ctx->engine->cb_pre_cache;
+    s->active_post_scan = ctx->engine->cb_post_scan;
+    s->options = *ctx->options;
+    s->dconf_address = ctx->dconf;
+    memcpy(&s->dconf, ctx->dconf, sizeof(s->dconf));
+    s->roots = ctx->engine->root; s->fp_matcher = ctx->engine->hm_fp;
+    s->cache = ctx->engine->cache; s->report = ctx->report;
+    s->stack = ctx->recursion_stack; s->stack_size = ctx->recursion_stack_size;
+    s->object_id = ctx->recursion_stack[0].object_id;
+    s->map = ctx->fmap; s->admission = admission;
+    s->original_metadata = original_metadata;
+    deferred_root_engine_values(ctx->engine, s->engine_values);
+    s->deadline_ns = ctx->monotonic_time_limit_ns;
+    s->deadline_set = ctx->monotonic_time_limit_set;
+    s->allocated = metadata_cap; s->maximum = max_findings;
+    s->name_capacity = metadata_cap - fixed;
+    s->state = CLI_DEFERRED_COLLECTING;
+    *out = s;
+    return CL_SUCCESS;
+}
+/* History-only copy: deliberately does not dereference ctx/engine/map/ROI.
+ * In particular, a pending package has already stripped those capabilities. */
+static cl_error_t deferred_original_metadata_value(const struct cli_deferred_root *s,
+                                                   struct cli_deferred_original_metadata *out)
+{
+    if (!s || !out)
+        return CL_ENULLARG;
+    if (s->consuming_report)
+        return CL_EBUSY;
+    if (!s->collector_started || !s->collector_returned ||
+        s->original_metadata.format != CLI_DEFERRED_ORIGINAL_METADATA_FORMAT ||
+        s->original_metadata.root_bytes != s->admission.bytes ||
+        s->original_metadata.root_device != s->admission.device ||
+        s->original_metadata.root_inode != s->admission.inode ||
+        s->original_metadata.admission_epoch != 0 || s->admission.epoch != 0 ||
+        s->original_metadata.root_object_id != (uint64_t)s->object_id ||
+        memcmp(s->original_metadata.sha256, s->admission.admitted_sha256, 32) != 0 ||
+        memcmp(s->original_metadata.admission_sha256, s->admission.admitted_sha256, 32) != 0)
+        return CL_EARG;
+    *out = s->original_metadata;
+    return CL_SUCCESS;
+}
+static cl_error_t deferred_original_metadata_copy(const struct cli_deferred_root *s,
+                                                   bool pending,
+                                                   struct cli_deferred_original_metadata *out)
+{
+    if (!s || !out) return CL_ENULLARG;
+    if (s->consuming_report) return CL_EBUSY;
+    if (pending ? s->state != CLI_DEFERRED_PENDING_FAILURE :
+        (s->state != CLI_DEFERRED_ENDED && s->state != CLI_DEFERRED_COMMITTED))
+        return CL_EARG;
+    return deferred_original_metadata_value(s, out);
+}
+cl_error_t cli_deferred_root_original_metadata_copy(const struct cli_deferred_root *s,
+                                                   struct cli_deferred_original_metadata *out)
+{
+    return deferred_original_metadata_copy(s, false, out);
+}
+cl_error_t cli_deferred_pending_original_metadata_copy(const struct cli_deferred_pending *pending,
+                                                      struct cli_deferred_original_metadata *out)
+{
+    return deferred_original_metadata_copy((const struct cli_deferred_root *)pending, true, out);
+}
+
+#ifdef C_LINUX
+static __thread struct cli_deferred_root *deferred_root_active;
+/* Only the actual configured-limit helper can arm this transient publication.
+ * Pointers are borrowed for ONE synchronous append; no heap/FD/counter charge.
+ * Ordinary callbacks/engine lifetime remain serialized by the fixed profile. */
+static __thread struct cli_deferred_root *deferred_limit_publisher;
+static __thread const char *deferred_limit_name;
+#endif
+
+static bool deferred_root_publish_configured_limit(cli_ctx *ctx,
+    const char *name, cl_error_t limit_result)
+{
+#ifdef C_LINUX
+    struct cli_deferred_root *s, *collecting;
+    cl_error_t status;
+    if (!ctx || !ctx->report || !ctx->report->deferred_root_binding ||
+        ctx->report->deferred_binding_owned)
+        return false; /* Ordinary/default-off or detached history, no override. */
+    s = ctx->report->deferred_root_binding;
+    /* The actual helper enrolled the first limit BEFORE entering this route.
+     * No bytes, epoch, deadline, sticky state, counters or limits are reset. */
+    if (!name || !ctx->scan_incomplete || !ctx->limit_exceeded ||
+        ctx->limit_exceeded_result != limit_result ||
+        !ctx->options || !SCAN_HEURISTIC_EXCEEDS_MAX ||
+        s->consuming_report || !deferred_root_configuration_shared(s, ctx) ||
+        deferred_limit_publisher ||
+        (deferred_root_active && deferred_root_active != s) ||
+        fmap_original_ancestor_state(s->map) == FMAP_ORIGINAL_MOVING) {
+        (void)deferred_root_fail(s, CL_ERESOURCE,
+            "configured-limit publication lost its live deferred context");
+        return true; /* Never fall back through a mismatched/active collector. */
+    }
+    collecting = deferred_root_active;
+    deferred_root_active = NULL;
+    deferred_limit_publisher = s;
+    deferred_limit_name = name;
+    /* Execute ordinary append/evidence/FP/trust/callback policy, not a copied
+     * finding or synthetic report verdict. During root commit only this exact
+     * call bypasses the staged-name provider; the ordinary fmap hash getter
+     * then enforces PHYSICAL health or CLOSED_VERIFIED original metadata.
+     * A live/failed/moving metadata root cannot provide hashes or raw fallback. */
+    status = cli_append_potentially_unwanted(ctx, name);
+    deferred_limit_name = NULL;
+    deferred_limit_publisher = NULL;
+    deferred_root_active = collecting;
+    if (status != CL_SUCCESS && status != CL_VIRUS &&
+        status != CL_VERIFIED && status != CL_BREAK)
+        (void)deferred_root_fail(s, status,
+            "configured-limit ordinary publication failed");
+    /* ctx incomplete/timeout/limit remain sticky even when FP trusts the alert.
+     * Collector/commit will fail normally; existing consumer retains confirmed
+     * findings without replay. No callback or append is retried here. */
+    return true;
+#else
+    UNUSEDPARAM(ctx); UNUSEDPARAM(name); UNUSEDPARAM(limit_result);
+    return false;
+#endif
+}
+/* No new byte provider here: read immutable stage values after preserving
+ * all actual R8 context/configuration/health barriers. Never accept a bare
+ * caller-made digest record as authority, or route detached failure history
+ * back into a live FP/trust/publication path. */
+cl_error_t cli_deferred_root_fp_original_snapshot(struct cli_deferred_root *s,
+    cli_ctx *ctx, struct cli_deferred_original_metadata *out)
+{
+    cl_error_t status;
+    if (!s || !ctx || !out)
+        return CL_ENULLARG;
+    if (s->consuming_report || s->state != CLI_DEFERRED_ENDED ||
+        !s->collector_started || !s->collector_returned ||
+        !ctx->report || ctx->report->deferred_root_binding != s ||
+        ctx->recursion_level != 0)
+        return CL_EARG;
+#ifdef C_LINUX
+    if (deferred_root_active)
+        return CL_EBUSY;
+#endif
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    /* Statistics can call cli_genhash_pe; a callback's fd parameter can be
+     * an arbitrary reader. Refuse configuration; never disable callbacks. */
+    if (ctx->engine->cb_hash || ctx->engine->cb_stats_add_sample)
+        return CL_ERESOURCE;
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    if (fmap_original_ancestor_state(ctx->fmap) != FMAP_ORIGINAL_METADATA &&
+        fmap_owned_read_guard_failed(ctx->fmap))
+        return deferred_root_fail(s, CL_EREAD, "cached original FP root guard failed");
+    return cli_deferred_root_original_metadata_copy(s, out);
+}
+
+/* R15: only the actual commit's currently attempted, report-owned finding
+ * can select the original digest provider in the ordinary publishing FP path.
+ * No TLS callback/replay or caller Boolean can manufacture this route. */
+cl_error_t cli_deferred_root_publication_fp_snapshot(struct cli_deferred_root *s,
+    cli_ctx *ctx, const char *name, struct cli_deferred_original_metadata *out)
+{
+    struct deferred_root_finding *records, *record;
+    cl_error_t status;
+    if (!s || !ctx || !name || !out) return CL_ENULLARG;
+    if (s->consuming_report || s->state != CLI_DEFERRED_COMMITTING ||
+        !s->collector_started || !s->collector_returned ||
+        !ctx->report || ctx->report->deferred_root_binding != s ||
+        ctx->recursion_level != 0 || !s->publication_attempts ||
+        s->count > s->maximum || s->publication_attempts > s->count)
+        return CL_EARG;
+#ifdef C_LINUX
+    if (deferred_root_active) return CL_EBUSY;
+#endif
+    records = (struct deferred_root_finding *)(s + 1);
+    record = &records[s->publication_attempts - 1];
+    if (!record->publication_attempted || record->publication_completed ||
+        !record->fp_validated || record->flow.sequence != s->publication_attempts ||
+        record->reconcile_attempted ||
+        !record->publication_name || record->publication_name != name)
+        return CL_EARG;
+    if (!ctx->engine) return CL_ENULLARG;
+    if (ctx->engine->cb_hash || ctx->engine->cb_stats_add_sample)
+        return CL_ERESOURCE; /* Never disable arbitrary/raw-content callbacks. */
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS) return status;
+    if (fmap_original_ancestor_state(ctx->fmap) != FMAP_ORIGINAL_METADATA &&
+        fmap_owned_read_guard_failed(ctx->fmap))
+        return deferred_root_fail(s, CL_EREAD, "original publication FP root guard failed");
+    return deferred_original_metadata_value(s, out);
+}
+cl_error_t cli_deferred_root_publication_fp_provider(cli_ctx *ctx,
+    const char *name, struct cli_deferred_root **out)
+{
+    struct cli_deferred_root *s;
+    struct cli_deferred_original_metadata original;
+    cl_error_t status;
+    if (!out || *out) return CL_EARG;
+    /* Genuine default-off route: no stage dereference absent bound report.
+     * Preserve the ordinary FP function's own null-context diagnostics. */
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        !ctx->recursion_stack_size || ctx->recursion_level >= ctx->recursion_stack_size ||
+        !ctx->report || !ctx->report->deferred_root_binding)
+        return CL_SUCCESS;
+    s = ctx->report->deferred_root_binding;
+#ifdef C_LINUX
+    /* A genuine configured limit may arise in a commit-time deadline check.
+     * It is not the current staged signature and must not borrow its name or
+     * original-stage publication authority. Exact synchronous helper scope
+     * selects the ordinary provider, whose metadata getter still validates
+     * authentic closed-member/original-digest custody before returning hashes. */
+    if (deferred_limit_publisher == s && deferred_limit_name == name) {
+        if (!ctx->scan_incomplete || !ctx->limit_exceeded ||
+            !deferred_root_configuration_shared(s, ctx))
+            return deferred_root_fail(s, CL_ERESOURCE,
+                "configured-limit FP publication context changed");
+        return CL_SUCCESS;
+    }
+#endif
+    if (s->state != CLI_DEFERRED_COMMITTING)
+        return CL_SUCCESS; /* ENDED child/ancestor walks remain ordinary. */
+    status = cli_deferred_root_publication_fp_snapshot(s, ctx, name, &original);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "original publication FP provenance unavailable");
+    *out = s;
+    return CL_SUCCESS;
+}
+
+/* Actual ancestor layer source selection in the EXISTING FP walk. This is
+ * ORIGINAL digest provision from a real PREPARED physical root or an actual
+ * R17 metadata transition and tracked live member. NOT a reader certificate.
+ * Ordinary unpromoted
+ * descendants keep their existing provider; no parser/DB rule is disabled. */
+cl_error_t cli_deferred_root_ancestor_fp_snapshot(cli_ctx *ctx, uint32_t layer,
+    struct cli_deferred_original_metadata *out, struct cli_deferred_root **provider)
+{
+    struct cli_deferred_root *s;
+    struct cli_deferred_original_metadata original;
+    struct roi_admission_observation observed;
+    const struct cli_deferred_original_metadata *prepared;
+    cl_error_t status;
+    if (!out || !provider || *provider) return CL_EARG;
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        !ctx->recursion_stack_size || ctx->recursion_level >= ctx->recursion_stack_size ||
+        layer != 0 || ctx->recursion_level == 0 ||
+        !ctx->report || !ctx->report->deferred_root_binding)
+        return CL_SUCCESS; /* No override and NO out publication. */
+    s = ctx->report->deferred_root_binding;
+    if (s->state != CLI_DEFERRED_ENDED || !s->ancestor_prepared)
+        return CL_SUCCESS;
+    if (s->consuming_report || !s->collector_started || !s->collector_returned ||
+        !s->ancestor_recorded || s->ancestor_slot != &ctx->report->deferred_root_binding ||
+        !deferred_root_configuration_shared(s, ctx))
+        return deferred_root_fail(s, CL_EARG, "prepared original ancestor FP binding changed");
+#ifdef C_LINUX
+    if (deferred_root_active) return CL_EBUSY;
+#endif
+    /* The active stack's FIRST member must be the actual owning root edge.
+     * A bounded ordinary FD-derived child further down the stack need not be
+     * an owned ROI: its current provider remains ordinary, root is still root.
+     * No owning first edge => not this scope, preserve the intact raw provider. */
+    if (!ctx->recursion_stack[1].fmap)
+        return deferred_root_fail(s, CL_EARG, "prepared ancestor first member missing");
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "prepared ancestor FP deadline failed");
+    if (fmap_original_ancestor_state(s->map) == FMAP_ORIGINAL_METADATA) {
+        status = fmap_observe_consumed_metadata_ancestor(s->map, s->ancestor_slot,
+            ctx->recursion_stack[1].fmap, &observed);
+        /* Metadata ancestors have no intact original byte fallback. */
+    } else {
+        status = fmap_observe_consumed_prepared_ancestor(s->map, s->ancestor_slot,
+            ctx->recursion_stack[1].fmap, &observed);
+        if (status == CL_BREAK) return CL_SUCCESS; /* Physical ordinary edge only. */
+    }
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "prepared ancestor original epoch0 unavailable");
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "prepared ancestor FP observation exceeded deadline");
+    if ((uint64_t)ctx->recursion_stack[1].fmap->len != s->ancestor.catalogue.member_bytes)
+        return deferred_root_fail(s, CL_EARG, "prepared ancestor member extent changed");
+    status = deferred_original_metadata_value(s, &original);
+    if (status != CL_SUCCESS) return status;
+    prepared = &s->ancestor.original;
+    if (observed.bytes != original.root_bytes || observed.device != original.root_device ||
+        observed.inode != original.root_inode || observed.epoch != 0 ||
+        memcmp(observed.admitted_sha256, original.admission_sha256, 32) != 0 ||
+        prepared->format != original.format || prepared->root_bytes != original.root_bytes ||
+        prepared->root_device != original.root_device || prepared->root_inode != original.root_inode ||
+        prepared->admission_epoch != original.admission_epoch ||
+        prepared->root_object_id != original.root_object_id ||
+        memcmp(prepared->admission_sha256, original.admission_sha256, 32) != 0 ||
+        memcmp(prepared->md5, original.md5, 16) != 0 || memcmp(prepared->sha1, original.sha1, 20) != 0 ||
+        memcmp(prepared->sha256, original.sha256, 32) != 0)
+        return deferred_root_fail(s, CL_EREAD, "prepared original ancestor digest identity mismatch");
+    *out = original; *provider = s;
+    return CL_SUCCESS;
+}
+
+static bool deferred_catalogue_same(const struct cli_prepared_zip_catalogue *a,
+                                     const struct cli_prepared_zip_catalogue *b)
+{
+    return a->data_offset == b->data_offset && a->central_offset == b->central_offset &&
+        a->central_bytes == b->central_bytes && a->local_bytes == b->local_bytes &&
+        a->member_bytes == b->member_bytes && a->expected_crc == b->expected_crc &&
+        !memcmp(a->local, b->local, sizeof(a->local)) &&
+        !memcmp(a->central, b->central, sizeof(a->central)) &&
+        !memcmp(a->tail, b->tail, sizeof(a->tail)) && !memcmp(a->name, b->name, sizeof(a->name));
+}
+fmap_t *cli_deferred_root_prototype_consume_stored(cli_ctx *ctx,
+    size_t transform_cap, size_t member_cap, cl_error_t *status)
+{
+    struct cli_deferred_root *s;
+    struct cli_prepared_zip_catalogue actual;
+    char *name;
+    fmap_t *child;
+    if (!status) return NULL;
+    *status = CL_EARG;
+    if (!ctx || !ctx->report || !ctx->report->deferred_root_binding) return NULL;
+    s = ctx->report->deferred_root_binding;
+    if (s->state != CLI_DEFERRED_ENDED || !s->ancestor_prepared || !s->ancestor_recorded ||
+        s->ancestor_slot != &ctx->report->deferred_root_binding) return NULL;
+    *status = deferred_root_binding(s, ctx);
+    if (*status != CL_SUCCESS) return NULL;
+    *status = cli_deferred_zip_take_checked_catalogue(ctx, &actual);
+    if (*status != CL_SUCCESS) return NULL; /* no copied flags outside genuine TLS */
+    if (!deferred_catalogue_same(&actual, &s->ancestor.catalogue)) { *status = CL_EARG; return NULL; }
+    name = strdup(actual.name); /* fallible metadata allocation BEFORE consumption */
+    if (!name) { *status = CL_EMEM; return NULL; }
+    child = fmap_prototype_consume_prepared_stored(s->map, s->ancestor_slot,
+        actual.data_offset, actual.member_bytes, actual.expected_crc,
+        transform_cap, member_cap, status);
+    if (!child) {
+        free(name);
+        (void)deferred_root_fail(s, *status, "prototype Stored transition refused");
+        return NULL;
+    }
+    child->name = name; /* no fallible caller work after canonical member creation */
+    return child;
+}
+cl_error_t cli_deferred_root_check_metadata_catalogue(cli_ctx *ctx,
+    const struct cli_deferred_zip_plan *p)
+{
+    struct cli_deferred_root *s;
+    struct cli_prepared_zip_catalogue value;
+    struct fmap_original_transition ledger;
+    const struct cli_deferred_original_metadata *original;
+    cl_error_t status;
+    if (!ctx || !p || !ctx->report || !ctx->report->deferred_root_binding) return CL_ENULLARG;
+    s = ctx->report->deferred_root_binding;
+    if (!s->collector_started || !s->collector_returned || !s->ancestor_recorded ||
+        !s->ancestor_prepared || s->ancestor_slot != &ctx->report->deferred_root_binding ||
+        s->consuming_report || s->state == CLI_DEFERRED_PENDING_FAILURE ||
+        !deferred_root_configuration(s, ctx) || p->ctx != ctx || p->root != s->map ||
+        p->object_id != s->object_id || !p->parser_entered || !p->catalogue_checked)
+        return CL_EARG;
+    status = cli_checktimelimit(ctx); if (status != CL_SUCCESS) return status;
+    status = fmap_original_transition_snapshot(s->map, s->ancestor_slot, &ledger);
+    if (status != CL_SUCCESS) return status;
+    memset(&value, 0, sizeof(value));
+    value.data_offset = p->data_offset; value.central_offset = p->central_offset;
+    value.central_bytes = p->central_bytes; value.local_bytes = p->local_bytes;
+    value.member_bytes = p->member_bytes; value.expected_crc = p->expected_crc;
+    memcpy(value.local, p->local, sizeof(value.local)); memcpy(value.central, p->central, sizeof(value.central));
+    memcpy(value.tail, p->tail, sizeof(value.tail)); memcpy(value.name, p->name, sizeof(value.name));
+    original = &s->original_metadata;
+    if (!deferred_catalogue_same(&value, &s->ancestor.catalogue) ||
+        ledger.transaction.original_bytes != original->root_bytes ||
+        ledger.transaction.root_device != original->root_device ||
+        ledger.transaction.root_inode != original->root_inode ||
+        original->format != CLI_DEFERRED_ORIGINAL_METADATA_FORMAT ||
+        original->admission_epoch != 0 || original->root_object_id != (uint64_t)s->object_id ||
+        memcmp(ledger.transaction.original_md5, original->md5, 16) ||
+        memcmp(ledger.transaction.original_sha1, original->sha1, 20) ||
+        memcmp(ledger.transaction.original_sha256, original->sha256, 32) ||
+        memcmp(ledger.transaction.original_sha256, p->admission.admitted_sha256, 32) ||
+        ledger.transaction.original_bytes != p->admission.bytes ||
+        ledger.transaction.root_device != p->admission.device || ledger.transaction.root_inode != p->admission.inode ||
+        p->admission.epoch != 0 || ledger.transaction.source_offset != p->data_offset ||
+        ledger.transaction.member_bytes != p->member_bytes ||
+        ledger.transaction.member.crc32 != p->expected_crc)
+        return CL_EREAD;
+    /* Data/readback agreement only; do not clear any earlier ctx/stage error. */
+    return cli_checktimelimit(ctx);
+}
+
+/* Only the actual catalogue TLS gate can supply this value. The parent slot
+ * itself is a lifetime-bound identity, never emitted as reusable authority. */
+cl_error_t cli_deferred_root_prepare_ancestor(cli_ctx *ctx,
+    struct cli_deferred_root **owner_slot)
+{
+    struct cli_deferred_root *s;
+    struct cli_prepared_ancestor_value value;
+    cl_error_t status;
+    if (!ctx || !owner_slot || !*owner_slot) return CL_ENULLARG;
+    if (!ctx->report || owner_slot != &ctx->report->deferred_root_binding)
+        return CL_EARG;
+    s = *owner_slot;
+    if (s->ancestor_prepared || s->ancestor_recorded || s->consuming_report)
+        return CL_EBUSY;
+    if (s->state != CLI_DEFERRED_ENDED || !s->collector_started ||
+        !s->collector_returned)
+        return CL_EARG;
+#ifdef C_LINUX
+    if (deferred_root_active) return CL_EBUSY;
+#endif
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS) return status;
+    memset(&value, 0, sizeof(value));
+    status = cli_deferred_root_original_metadata_copy(s, &value.original);
+    if (status != CL_SUCCESS) return status;
+    status = cli_deferred_zip_checked_catalogue_copy(ctx, &value.catalogue);
+    if (status != CL_SUCCESS) return status;
+    status = fmap_consumed_ram_reserve_prepared(s->map, owner_slot);
+    if (status != CL_SUCCESS) return status;
+    /* No fallible operation follows reserve. Existing metadata_cap includes
+     * the enlarged sizeof(*s); no additional heap/FD/pin acquisition. */
+    s->ancestor = value; s->ancestor_slot = owner_slot;
+    s->ancestor_recorded = true; s->ancestor_prepared = true;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_root_finish_ancestor(cli_ctx *ctx,
+    struct cli_deferred_root **owner_slot)
+{
+    struct cli_deferred_root *s;
+    cl_error_t status;
+    if (!ctx || !owner_slot || !*owner_slot) return CL_ENULLARG;
+    if (!ctx->report || owner_slot != &ctx->report->deferred_root_binding)
+        return CL_EARG;
+    s = *owner_slot;
+    if (s->ctx != ctx || s->report != ctx->report || !s->map) return CL_EARG;
+    if (!s->ancestor_prepared) return CL_SUCCESS;
+    if (s->ancestor_slot != owner_slot) return CL_EARG;
+    status = fmap_consumed_ram_release_prepared(s->map, owner_slot);
+    if (status != CL_SUCCESS) return status; /* retain both exact owners */
+    s->ancestor_slot = NULL; s->ancestor_prepared = false;
+    return CL_SUCCESS;
+}
+static cl_error_t deferred_ancestor_copy(const struct cli_deferred_root *s,
+    bool pending, struct cli_prepared_ancestor_value *out)
+{
+    struct cli_deferred_original_metadata original;
+    cl_error_t status;
+    if (!s || !out) return CL_ENULLARG;
+    if (s->ancestor_prepared || s->consuming_report) return CL_EBUSY;
+    status = deferred_original_metadata_copy(s, pending, &original);
+    if (status != CL_SUCCESS) return status;
+    if (!s->ancestor_recorded || s->ancestor_slot ||
+        original.root_bytes != s->ancestor.original.root_bytes ||
+        original.root_device != s->ancestor.original.root_device ||
+        original.root_inode != s->ancestor.original.root_inode ||
+        original.admission_epoch != s->ancestor.original.admission_epoch ||
+        original.root_object_id != s->ancestor.original.root_object_id ||
+        original.format != s->ancestor.original.format ||
+        memcmp(original.admission_sha256, s->ancestor.original.admission_sha256, 32) != 0 ||
+        memcmp(original.md5, s->ancestor.original.md5, 16) != 0 ||
+        memcmp(original.sha1, s->ancestor.original.sha1, 20) != 0 ||
+        memcmp(original.sha256, s->ancestor.original.sha256, 32) != 0)
+        return CL_EARG;
+    *out = s->ancestor;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_root_ancestor_copy(const struct cli_deferred_root *s,
+    struct cli_prepared_ancestor_value *out)
+{
+    return deferred_ancestor_copy(s, false, out);
+}
+cl_error_t cli_deferred_pending_ancestor_copy(const struct cli_deferred_pending *pending,
+    struct cli_prepared_ancestor_value *out)
+{
+    return deferred_ancestor_copy((const struct cli_deferred_root *)pending, true, out);
+}
+
+cl_error_t cli_deferred_root_evaluate(struct cli_deferred_root *s, cli_ctx *ctx,
+                                     enum cli_deferred_entry entry, const char *name,
+                                     struct cli_deferred_flow *flow)
+{
+    struct deferred_root_finding *records, *record;
+    struct cli_deferred_flow result;
+    char *names;
+    size_t length, available;
+    IndicatorType type;
+    cl_error_t status;
+    if (!s)
+        return CL_ENULLARG;
+    if (!ctx || !name || !flow)
+        return deferred_root_fail(s, CL_ENULLARG, "deferred root missing finding argument");
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    if (s->state != CLI_DEFERRED_COLLECTING || s->terminal ||
+        (entry != CLI_DEFERRED_APPEND_VIRUS && entry != CLI_DEFERRED_APPEND_PUP))
+        return deferred_root_fail(s, CL_EARG, "deferred root invalid append continuation");
+    if (s->count == s->maximum)
+        return deferred_root_fail(s, CL_ERESOURCE, "deferred root finding capacity exhausted");
+    available = s->name_capacity - s->name_used;
+    for (length = 0; length < available && name[length] != '\0'; ++length) {}
+    if (length == available)
+        return deferred_root_fail(s, CL_ERESOURCE, "deferred root owned name capacity exhausted");
+    records = (struct deferred_root_finding *)(s + 1);
+    names = (char *)(records + s->maximum);
+    record = &records[s->count];
+    record->name = names + s->name_used;
+    memcpy(record->name, name, length + 1);
+    s->name_used += length + 1; record->entry = entry; ++s->count;
+    record->has_offset = cli_scan_report_take_match_offset(ctx->report, &record->offset);
+    if (record->has_offset && !cli_scan_match_offset_to_root(ctx, record->offset, &record->offset))
+        record->has_offset = false;
+    type = IndicatorType_Strong;
+    if (entry == CLI_DEFERRED_APPEND_PUP || strncmp(name, "PUA.", 4) == 0 ||
+        strncmp(name, "Heuristics.", 11) == 0 || strncmp(name, "BC.Heuristics.", 14) == 0) {
+        type = SCAN_HEURISTIC_PRECEDENCE ? IndicatorType_Strong : IndicatorType_PotentiallyUnwanted;
+    } else if (strncmp(name, "Weak.", 5) == 0) {
+        type = IndicatorType_Weak;
+    }
+    record->type = type;
+    status = cli_probe_deferred_root_fp(ctx, record->name);
+    record->fp_decision = status;
+    if (status != CL_VIRUS && status != CL_VERIFIED)
+        return deferred_root_fail(s, status, "deferred root FP decision failed");
+    record->fp_validated = true;
+    result.sequence = s->count;
+    result.abort_root = false;
+    if (status == CL_VERIFIED) {
+        result.matcher_status = CL_VERIFIED;
+    } else if (type == IndicatorType_Strong && !SCAN_ALLMATCHES) {
+        result.matcher_status = CL_VIRUS;
+        result.abort_root = true;
+    } else {
+        result.matcher_status = CL_SUCCESS;
+    }
+    record->flow = result; s->last_flow = result;
+    s->terminal = result.matcher_status != CL_SUCCESS;
+    *flow = result;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_root_end(struct cli_deferred_root *s, cli_ctx *ctx,
+                               cl_error_t matcher_status)
+{
+    cl_error_t status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    if (s->state != CLI_DEFERRED_COLLECTING)
+        return deferred_root_fail(s, CL_EARG, "deferred root collection already ended");
+    if (matcher_status != (s->terminal ? s->last_flow.matcher_status : CL_SUCCESS))
+        return deferred_root_fail(s, matcher_status, "deferred root matcher termination mismatch");
+    s->matcher_status = matcher_status;
+    s->state = CLI_DEFERRED_ENDED;
+    return CL_SUCCESS;
+}
+/* Evidence retains the original C name pointer, even though its lookup key
+ * is copied by Rust. Publish only a report-owned stable name. Link ownership
+ * BEFORE append: an error return may already have inserted evidence. Never
+ * roll this allocation back or replay an append after an ambiguous return.
+ * Report/evidence lifetime is serialized by the private caller contract. */
+static cl_error_t deferred_publication_name(cl_scan_report_t *report,
+                                          struct deferred_root_finding *record)
+{
+    struct cli_deferred_alert_storage *owned;
+    size_t length, bytes;
+    if (!report || !record || !record->name)
+        return CL_ENULLARG;
+    if (record->publication_name)
+        return CL_SUCCESS;
+    length = strlen(record->name);
+    if (length >= DEFERRED_ROOT_METADATA_MAX ||
+        sizeof(*owned) > DEFERRED_ROOT_METADATA_MAX - length)
+        return CL_ERESOURCE;
+    bytes = sizeof(*owned) + length;
+    if (report->deferred_publication_bytes > DEFERRED_ROOT_METADATA_MAX - bytes)
+        return CL_ERESOURCE;
+    owned = malloc(bytes);
+    if (!owned)
+        return CL_EMEM;
+    memcpy(owned->name, record->name, length + 1);
+    owned->next = report->deferred_publications;
+    report->deferred_publications = owned;
+    report->deferred_publication_bytes += bytes;
+    record->publication_name = owned->name;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_deferred_root_commit(struct cli_deferred_root *s, cli_ctx *ctx,
+                                  struct cli_deferred_flow *flow)
+{
+    struct deferred_root_finding *records, *record;
+    struct cli_deferred_flow result;
+    cl_error_t status;
+    uint64_t pending;
+    size_t index;
+    if (s && s->ancestor_prepared) return CL_EBUSY;
+    if (!s)
+        return CL_ENULLARG;
+    if (!ctx || !flow)
+        return deferred_root_fail(s, CL_ENULLARG, "deferred root missing commit argument");
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    if (s->state != CLI_DEFERRED_ENDED)
+        return deferred_root_fail(s, CL_EARG, "deferred root commit is not single-use ended collection");
+    /* Preserve unrelated pending bookkeeping exactly; never overwrite it. */
+    if (cli_scan_report_take_match_offset(ctx->report, &pending)) {
+        cli_scan_report_note_match_offset(ctx->report, pending);
+        return deferred_root_fail(s, CL_EBUSY, "deferred root unrelated pending match offset");
+    }
+    status = fmap_verify_consumed_ram_remaining(ctx->fmap);
+    if (status != CL_SUCCESS)
+        return deferred_root_fail(s, status, "deferred root required remaining verification failed");
+    status = deferred_root_binding(s, ctx);
+    if (status != CL_SUCCESS)
+        return status;
+    records = (struct deferred_root_finding *)(s + 1);
+    /* No publication until every decision passes the same immutable root. */
+    for (index = 0; index < s->count; ++index) {
+        record = &records[index];
+        status = cli_probe_deferred_original_root_fp(s, ctx, record->name);
+        if (status != record->fp_decision)
+            return deferred_root_fail(s, status, "deferred root FP decision drift at commit");
+    }
+    s->state = CLI_DEFERRED_COMMITTING;
+    memset(&result, 0, sizeof(result));
+    result.matcher_status = s->matcher_status;
+    for (index = 0; index < s->count; ++index) {
+        record = &records[index];
+        if (!deferred_root_configuration(s, ctx))
+            return deferred_root_fail(s, CL_EREAD, "deferred root publication configuration changed");
+        status = deferred_publication_name(s->report, record);
+        if (status != CL_SUCCESS)
+            return deferred_root_fail(s, status, "deferred root stable alert allocation failed");
+        if (record->has_offset)
+            cli_set_match_offset(ctx, record->offset);
+        /* Count attempted publication even when original append fails after
+         * adding evidence: there is deliberately no rollback/retry. */
+        ++s->publication_attempts;
+        record->publication_attempted = true;
+        status = record->entry == CLI_DEFERRED_APPEND_VIRUS ?
+            cli_append_virus(ctx, record->publication_name) : cli_append_potentially_unwanted(ctx, record->publication_name);
+        if (status != record->flow.matcher_status)
+            return deferred_root_fail(s, status, "deferred root original append disposition mismatch");
+        if (s->state != CLI_DEFERRED_COMMITTING || ctx->scan_incomplete ||
+            ctx->scan_timed_out || ctx->abort_scan != record->flow.abort_root ||
+            !deferred_root_configuration(s, ctx))
+            return deferred_root_fail(s, CL_EREAD, "deferred root callback/publication state changed");
+        record->publication_completed = true;
+        result = record->flow;
+    }
+    s->state = CLI_DEFERRED_COMMITTED;
+    *flow = result;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_root_inspect(const struct cli_deferred_root *s,
+                                   struct cli_deferred_stats *out)
+{
+    struct cli_deferred_stats result;
+    if (!s || !out)
+        return CL_ENULLARG;
+    result.allocated_bytes = s->allocated; result.findings = s->count;
+    result.publication_attempts = s->publication_attempts; result.state = s->state; result.failure = s->failure;
+    *out = result;
+    return CL_SUCCESS;
+}
+/* Unresolved findings cannot be erased by cleanup. Ownership transfer below
+ * retains copied metadata without borrowed map/engine/context lifetime. */
+static size_t deferred_root_unresolved(const struct cli_deferred_root *s)
+{
+    const struct deferred_root_finding *records;
+    size_t index, count = 0;
+    records = (const struct deferred_root_finding *)(s + 1);
+    for (index = 0; index < s->count; ++index) {
+        if (!records[index].publication_completed)
+            ++count;
+    }
+    return count;
+}
+cl_error_t cli_deferred_root_close(struct cli_deferred_root **slot)
+{
+    struct cli_deferred_root *s;
+    cl_error_t status;
+    if (!slot)
+        return CL_ENULLARG;
+    if (!*slot)
+        return CL_SUCCESS;
+    s = *slot;
+    if (s->ancestor_prepared) return CL_EBUSY;
+    if (s->consuming_report || s->state == CLI_DEFERRED_COMMITTING ||
+        s->state == CLI_DEFERRED_PENDING_FAILURE || deferred_root_unresolved(s) != 0)
+        return CL_EBUSY;
+    status = s->failure;
+    if (s->report && s->report->deferred_root_binding == s)
+        s->report->deferred_root_binding = NULL;
+    *slot = NULL;
+    free(s);
+    /* A cleared metadata owner is not proof that its scan succeeded. */
+    return status;
+}
+cl_error_t cli_deferred_root_abort_pending(struct cli_deferred_root **slot,
+                                           cl_error_t integration_failure,
+                                           struct cli_deferred_pending **out)
+{
+    struct cli_deferred_root *s;
+    if (!slot || !*slot || !out)
+        return CL_ENULLARG;
+    if (*out != NULL || integration_failure == CL_SUCCESS ||
+        integration_failure == CL_VIRUS || integration_failure == CL_VERIFIED)
+        return CL_EARG;
+    s = *slot;
+    if (s->ancestor_prepared) return CL_EBUSY;
+    if (s->consuming_report || s->state == CLI_DEFERRED_COMMITTING || s->state == CLI_DEFERRED_PENDING_FAILURE)
+        return CL_EBUSY;
+    if (deferred_root_unresolved(s) == 0)
+        return CL_EARG;
+    /* Genuine integration status must be supplied by the future scanner.
+     * Record it distinctly; it is not an independently observed child event. */
+    s->integration_failure = integration_failure;
+    if (s->ctx)
+        cli_mark_scan_incomplete(s->ctx, "deferred root findings require failure disposition");
+    s->state = CLI_DEFERRED_PENDING_FAILURE;
+    /* Detach all borrowed capabilities. The package keeps only owned names,
+     * decisions, historical admission/object identity and error obligation.
+     * It can outlive scan_common's stack without retaining its ctx pointer. */
+    s->ctx = NULL; s->engine = NULL; s->profile_address = NULL;
+    memset(&s->profile, 0, sizeof(s->profile));
+    s->active_virus_found=NULL; s->active_meta=NULL;
+    s->active_pre_cache=NULL; s->active_post_scan=NULL;
+    s->dconf_address = NULL; s->roots = NULL; s->fp_matcher = NULL; s->cache = NULL;
+    s->report = NULL; s->stack = NULL; s->map = NULL;
+    *slot = NULL;
+    *out = (struct cli_deferred_pending *)s;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_pending_inspect(const struct cli_deferred_pending *pending,
+                                       struct cli_deferred_pending_summary *out)
+{
+    const struct cli_deferred_root *s = (const struct cli_deferred_root *)pending;
+    const struct deferred_root_finding *records, *r;
+    struct cli_deferred_pending_summary result;
+    size_t index;
+    if (!s || !out)
+        return CL_ENULLARG;
+    if (s->state != CLI_DEFERRED_PENDING_FAILURE)
+        return CL_EARG;
+    memset(&result, 0, sizeof(result));
+    result.resolution = CLI_DEFERRED_NEEDS_FAILURE_DISPOSITION;
+    result.stage_failure = s->failure;
+    result.integration_failure = s->integration_failure;
+    result.allocated_bytes = s->allocated; result.findings = s->count;
+    result.publication_attempts = s->publication_attempts;
+    result.original_bytes = s->admission.bytes; result.original_device = s->admission.device;
+    result.original_inode = s->admission.inode; result.original_epoch = s->admission.epoch;
+    memcpy(result.original_sha256, s->admission.admitted_sha256, 32);
+    result.original_object_id = s->object_id;
+    records = (const struct deferred_root_finding *)(s + 1);
+    for (index = 0; index < s->count; ++index) {
+        r = &records[index];
+        if (r->publication_completed) {
+            ++result.append_completed;
+            continue;
+        }
+        ++result.unresolved;
+        if (r->publication_attempted)
+            ++result.ambiguous_attempts;
+        if (!r->fp_validated) {
+            ++result.fp_unvalidated;
+        } else if (r->fp_decision == CL_VERIFIED) {
+            ++result.fp_allowlisted;
+        } else if (r->type == IndicatorType_Strong) {
+            ++result.fp_kept_strong;
+        } else if (r->type == IndicatorType_PotentiallyUnwanted) {
+            ++result.fp_kept_pup;
+        } else {
+            ++result.fp_kept_weak;
+        }
+    }
+    *out = result;
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_pending_get(const struct cli_deferred_pending *pending,
+                                   size_t index, struct cli_deferred_pending_finding *out,
+                                   char *name, size_t name_capacity)
+{
+    const struct cli_deferred_root *s = (const struct cli_deferred_root *)pending;
+    const struct deferred_root_finding *records, *r;
+    struct cli_deferred_pending_finding result;
+    size_t length;
+    if (!s || !out || !name)
+        return CL_ENULLARG;
+    if (s->state != CLI_DEFERRED_PENDING_FAILURE || index >= s->count)
+        return CL_EARG;
+    records = (const struct deferred_root_finding *)(s + 1); r = &records[index];
+    length = strlen(r->name);
+    if (length >= name_capacity)
+        return CL_ERESOURCE;
+    memset(&result, 0, sizeof(result));
+    result.name_bytes = length + 1; result.entry = r->entry;
+    result.strength = r->type == IndicatorType_Strong ? CLI_DEFERRED_STRONG :
+        r->type == IndicatorType_PotentiallyUnwanted ? CLI_DEFERRED_PUP : CLI_DEFERRED_WEAK;
+    result.validation = !r->fp_validated ? CLI_DEFERRED_FP_UNVALIDATED :
+        r->fp_decision == CL_VERIFIED ? CLI_DEFERRED_FP_ALLOWLISTED : CLI_DEFERRED_FP_KEPT;
+    result.fp_status = r->fp_decision;
+    result.has_offset = r->has_offset; result.offset = r->offset;
+    result.publication = r->publication_completed ? CLI_DEFERRED_APPEND_COMPLETED :
+        r->publication_attempted ? CLI_DEFERRED_APPEND_AMBIGUOUS : CLI_DEFERRED_APPEND_UNTRIED;
+    result.flow_valid = r->fp_validated;
+    if (result.flow_valid)
+        result.flow = r->flow;
+    memcpy(name, r->name, length + 1);
+    *out = result;
+    return CL_SUCCESS;
+}
+#ifdef C_LINUX
+/* One current-thread collection; no ctx/Rust layout or process-global mode. */
+
+static bool deferred_root_route_if_active(cli_ctx *ctx, enum cli_deferred_entry entry,
+                                          const char *name, cl_error_t *status)
+{
+    struct cli_deferred_flow flow;
+    cl_error_t operation;
+    struct cli_deferred_root *s = deferred_root_active;
+    if (!s)
+        return false;
+    operation = cli_deferred_root_evaluate(s, ctx, entry, name, &flow);
+    if (operation != CL_SUCCESS) {
+        *status = operation;
+    } else {
+        s->local_abort |= flow.abort_root;
+        *status = flow.matcher_status;
+    }
+    return true;
+}
+#endif
+cl_error_t cli_deferred_root_collect(cli_ctx *ctx, size_t cap, size_t maximum,
+                                     cl_error_t *matcher_result,
+                                     struct cli_deferred_root **out)
+{
+#ifdef C_LINUX
+    struct cli_deferred_root *s = NULL;
+    struct cli_matched_type *types = NULL, *next;
+    cl_error_t operation, actual;
+    bool unexpected_types;
+    if (!ctx || !out || !matcher_result)
+        return CL_ENULLARG;
+    if (*out || deferred_root_active || !ctx->report || ctx->report->finalized ||
+        ctx->report->deferred_root_binding || ctx->report->deferred_receipts_json)
+        return CL_EBUSY;
+    operation = cli_deferred_root_open(ctx, cap, maximum, &s);
+    if (operation != CL_SUCCESS)
+        return operation;
+    *out = s; /* Every post-dispatch failure retains an owned stage. */
+    ctx->report->deferred_root_binding = s;
+    s->collector_started = true;
+    s->actual_work_before = ctx->matcher_work;
+    /* Root R24 context is emitted once by scan_common before dispatch. */
+    deferred_root_active = s;
+    /* Same recognized-ZIP virus-only raw matcher choice as scanraw(). */
+    actual = cli_scan_fmap(ctx, CL_TYPE_ZIP, false, &types, AC_SCAN_VIR, NULL);
+    deferred_root_active = NULL;
+    s->collector_returned = true;
+    s->actual_matcher_return = actual;
+    s->actual_work_after = ctx->matcher_work;
+    *matcher_result = actual;
+    unexpected_types = types != NULL;
+    while (types) {
+        next = types->next;
+        free(types);
+        types = next;
+    }
+    if (unexpected_types)
+        return deferred_root_fail(s, CL_EPARSE, "deferred ZIP matcher unexpectedly returned embedded types");
+    if (s->state == CLI_DEFERRED_FAILED)
+        return s->failure;
+    if (actual != CL_SUCCESS && actual != CL_VIRUS && actual != CL_VERIFIED)
+        return deferred_root_fail(s, actual, "actual deferred root matcher failed");
+    if (ctx->abort_scan || ctx->scan_incomplete || ctx->scan_timed_out)
+        return deferred_root_fail(s, CL_EREAD, "actual deferred root matcher left required failure");
+    return cli_deferred_root_end(s, ctx, actual);
+#else
+    UNUSEDPARAM(ctx); UNUSEDPARAM(cap); UNUSEDPARAM(maximum);
+    UNUSEDPARAM(matcher_result); UNUSEDPARAM(out);
+    return CL_ERESOURCE;
+#endif
+}
+
+#define DEFERRED_RECEIPT_LIMIT ((size_t)8 * 1024 * 1024)
+static cl_error_t deferred_json_owned(json_object *parent, const char *key,
+                                     json_object *value)
+{
+    if (!value)
+        return CL_EMEM;
+    if (json_object_object_add(parent, key, value) != 0) {
+        json_object_put(value);
+        return CL_EMEM;
+    }
+    return CL_SUCCESS;
+}
+static int deferred_verdict_rank(cl_verdict_t verdict)
+{
+    if (verdict == CL_VERDICT_STRONG_INDICATOR) return 4;
+    if (verdict == CL_VERDICT_POTENTIALLY_UNWANTED) return 3;
+    if (verdict == CL_VERDICT_TRUSTED) return 2;
+    return 1;
+}
+static bool deferred_live_reconciliation(struct cli_deferred_root *s, cli_ctx *ctx)
+{
+    struct roi_admission_observation now;
+    if (!ctx || s->ctx != ctx || !deferred_root_configuration(s, ctx) ||
+        ctx->report->finalized)
+        return false;
+    if (fmap_original_ancestor_state(s->map) == FMAP_ORIGINAL_METADATA) {
+        /* First-hit reconciliation is report-only, NOT a root continuation.
+         * Check original capsule/transaction and actual successful member
+         * close without the consumed original ROI or the abort-rejecting
+         * publication gate. Never invoke FP/trust/append here. */
+        return deferred_root_metadata_binding(s,ctx) == CL_SUCCESS;
+    }
+    if (!fmap_observe_consumed_root_admission(ctx->fmap, &now)) return false;
+    return now.epoch == 0 && now.bytes == s->admission.bytes &&
+        now.device == s->admission.device && now.inode == s->admission.inode &&
+        memcmp(now.admitted_sha256, s->admission.admitted_sha256, 32) == 0;
+}
+static cl_error_t deferred_consume_failure(struct cli_deferred_root *s, cli_ctx *ctx,
+                                          cl_error_t failure, cl_scan_report_t *report,
+                                          bool parser_first_hit)
+{
+    struct deferred_root_finding *records, *r, *best = NULL;
+    json_object *array = NULL, *receipt = NULL, *rows = NULL, *row = NULL;
+    const char *serialized;
+    char digest[65], *text = NULL, *alert = NULL;
+    size_t index, bytes;
+    cl_error_t status = CL_SUCCESS;
+    cl_verdict_t best_verdict = CL_VERDICT_NOTHING_FOUND;
+    unsigned i;
+    if (s && s->ancestor_prepared) return CL_EBUSY;
+    if (!s || !report)
+        return CL_ENULLARG;
+    if (!parser_first_hit && (failure == CL_SUCCESS || failure == CL_VIRUS || failure == CL_VERIFIED))
+        return CL_EARG;
+    if (parser_first_hit && (failure != CL_SUCCESS || !ctx || SCAN_ALLMATCHES ||
+        ctx->scan_incomplete || ctx->scan_timed_out || !ctx->abort_scan ||
+        evidence_num_indicators_type(ctx->this_layer_evidence, IndicatorType_Strong) == 0 ||
+        !deferred_live_reconciliation(s, ctx) || s->state != CLI_DEFERRED_ENDED))
+        return CL_EARG;
+    if (s->consuming_report || s->state == CLI_DEFERRED_COMMITTING)
+        return CL_EBUSY;
+#ifdef C_LINUX
+    if (deferred_root_active)
+        return CL_EBUSY;
+#endif
+    /* Neither arbitrary manually queued names nor an unrelated report can
+     * claim real matcher provenance. The actual collector binds this owner. */
+    if (!s->collector_started || !s->collector_returned ||
+        report->deferred_root_binding != s || report->deferred_receipts_json ||
+        s->admission.epoch != 0)
+        return CL_EARG;
+    s->consuming_report = true;
+    records = (struct deferred_root_finding *)(s + 1);
+    s->integration_failure = failure;
+    if (!parser_first_hit) {
+        report->deferred_required_failure = failure;
+        cli_scan_report_apply_deferred_failure(report);
+    }
+    /* Failure disposition is metadata-only, even with a still-live ctx.
+     * Root configuration/admission identity cannot authorize a baseline
+     * continuation the parser never reached. Do not re-probe FP, append,
+     * publish trust/evidence, or replay an attempted normal commit here.
+     * Only cli_deferred_root_commit at the actual healthy continuation
+     * may publish; recorded validation below remains historical evidence. */
+    for (index = 0; index < s->count; ++index) {
+        r = &records[index];
+        if (r->fp_validated && r->fp_decision == CL_VIRUS &&
+            r->type != IndicatorType_Weak) {
+            cl_verdict_t candidate = r->type == IndicatorType_Strong ?
+                CL_VERDICT_STRONG_INDICATOR : CL_VERDICT_POTENTIALLY_UNWANTED;
+            if (deferred_verdict_rank(candidate) >= deferred_verdict_rank(best_verdict)) {
+                best = r; best_verdict = candidate;
+            }
+        }
+    }
+    /* Build a complete owned report receipt before consuming the package.
+     * Failure leaves the caller's owner intact; attempted effects cannot be
+     * replayed if the caller retries only this metadata serialization. */
+    status = CL_EMEM;
+    array = json_object_new_array(); receipt = json_object_new_object(); rows = json_object_new_array();
+    if (!array || !receipt || !rows) goto error;
+#define DJSON(expression) do { status = (expression); if (status != CL_SUCCESS) goto error; } while (0)
+    DJSON(cli_jsonstr(receipt, "origin", "actual cli_scan_fmap ZIP AC_SCAN_VIR"));
+    DJSON(cli_jsonstr(receipt, "disposition", parser_first_hit ?
+        "baseline-parser-first-hit-no-root-publication" : "required-failure-reconciliation"));
+    DJSON(cli_jsonint(receipt, "required_failure", failure));
+    DJSON(cli_jsonint(receipt, "stage_failure", s->failure));
+    DJSON(cli_jsonint(receipt, "matcher_return", s->actual_matcher_return));
+    DJSON(cli_jsonuint64(receipt, "matcher_work_before", s->actual_work_before));
+    DJSON(cli_jsonuint64(receipt, "matcher_work_after", s->actual_work_after));
+    DJSON(cli_jsonuint64(receipt, "original_bytes", s->admission.bytes));
+    DJSON(cli_jsonuint64(receipt, "original_device", s->admission.device));
+    DJSON(cli_jsonuint64(receipt, "original_inode", s->admission.inode));
+    DJSON(cli_jsonuint64(receipt, "original_epoch", s->admission.epoch));
+    DJSON(cli_jsonuint64(receipt, "original_object_id", s->object_id));
+    for (i = 0; i < 32; ++i) snprintf(digest + i * 2, 3, "%02x", s->admission.admitted_sha256[i]);
+    DJSON(cli_jsonstr(receipt, "original_sha256", digest));
+    for (index = 0; index < s->count; ++index) {
+        r = &records[index]; row = json_object_new_object(); if (!row) { status = CL_EMEM; goto error; }
+        DJSON(cli_jsonstr(row, "name", r->name));
+        DJSON(cli_jsonint(row, "entry", r->entry));
+        DJSON(cli_jsonint(row, "strength", r->type));
+        DJSON(cli_jsonstr(row, "fp_validation", !r->fp_validated ? "unvalidated" :
+            r->fp_decision == CL_VERIFIED ? "allowlisted" : "kept"));
+        DJSON(cli_jsonint(row, "fp_status", r->fp_decision));
+        DJSON(cli_jsonstr(row, "publication", r->publication_completed ? "append_completed" :
+            r->publication_attempted ? "ambiguous_no_replay" : "historical_report_only"));
+        DJSON(deferred_json_owned(row, "has_offset", json_object_new_boolean(r->has_offset)));
+        if (r->has_offset) DJSON(cli_jsonuint64(row, "offset", r->offset));
+        if (r->reconcile_attempted) DJSON(cli_jsonint(row, "reconcile_return", r->reconcile_return));
+        if (json_object_array_add(rows, row) != 0) { status = CL_EMEM; goto error; }
+        row = NULL;
+    }
+    status = deferred_json_owned(receipt, "findings", rows); rows = NULL;
+    if (status != CL_SUCCESS) goto error;
+    if (json_object_array_add(array, receipt) != 0) { status = CL_EMEM; goto error; }
+    receipt = NULL;
+    serialized = json_object_to_json_string_ext(array, JSON_C_TO_STRING_PLAIN);
+    if (!serialized) { status = CL_EMEM; goto error; }
+    bytes = strlen(serialized);
+    if (bytes > DEFERRED_RECEIPT_LIMIT) { status = CL_ERESOURCE; goto error; }
+    text = strdup(serialized); if (!text) { status = CL_EMEM; goto error; }
+    if (best && !parser_first_hit) { alert = strdup(best->name); if (!alert) { status = CL_EMEM; goto error; } }
+    /* Actual report ownership is the disposition, not a caller bool ack.
+     * Existing stronger/same-rank primary alert remains authoritative. */
+    if (!parser_first_hit) {
+        report->deferred_required_failure = failure;
+        report->deferred_verdict = best_verdict;
+        report->deferred_alert = alert; alert = NULL;
+        report->deferred_alert_offset_valid = best && best->has_offset;
+        if (best) report->deferred_alert_offset = best->offset;
+    }
+    report->deferred_receipts_json = text; text = NULL;
+    report->deferred_receipts_bytes = bytes;
+    report->deferred_root_binding = NULL;
+    report->deferred_binding_owned = false;
+    cli_scan_report_apply_deferred_failure(report);
+    json_object_put(array);
+    return CL_SUCCESS;
+error:
+    s->consuming_report = false;
+    if (parser_first_hit) {
+        report->deferred_required_failure = status;
+        cli_mark_scan_incomplete(ctx, "R6 parser-halt finding receipt could not be owned");
+    }
+    if (s->failure == CL_SUCCESS) s->failure = status;
+    cli_scan_report_apply_deferred_failure(report);
+    free(text); free(alert);
+    if (row) json_object_put(row);
+    if (rows) json_object_put(rows);
+    if (receipt) json_object_put(receipt);
+    if (array) json_object_put(array);
+    return status;
+#undef DJSON
+}
+cl_error_t cli_deferred_root_consume_failure(struct cli_deferred_root **slot,
+                                            cli_ctx *ctx, cl_error_t failure,
+                                            cl_scan_report_t *report)
+{
+    struct cli_deferred_root *s;
+    cl_error_t status;
+    if (!slot || !*slot) return CL_ENULLARG;
+    s = *slot;
+    status = deferred_consume_failure(s, ctx, failure, report, false);
+    if (status != CL_SUCCESS) return status;
+    *slot = NULL; free(s);
+    return CL_SUCCESS;
+}
+cl_error_t cli_deferred_pending_consume_report(struct cli_deferred_pending **slot,
+                                              cl_scan_report_t *report)
+{
+    struct cli_deferred_root *s;
+    cl_error_t status;
+    if (!slot || !*slot) return CL_ENULLARG;
+    s = (struct cli_deferred_root *)*slot;
+    if (s->state != CLI_DEFERRED_PENDING_FAILURE) return CL_EARG;
+    status = deferred_consume_failure(s, NULL, s->integration_failure, report, false);
+    if (status != CL_SUCCESS) return status;
+    *slot = NULL; free(s);
+    return CL_SUCCESS;
+}
+/* A genuine first-hit parser alert is a baseline branch that never reaches
+ * root raw publication. Retain staged decisions, invoke NO extra callback or
+ * trust action, and preserve the actual parser's primary outcome. */
+cl_error_t cli_deferred_root_parser_halt(struct cli_deferred_root **slot,
+                                         cli_ctx *ctx, cl_scan_report_t *report)
+{
+    struct cli_deferred_root *s;
+    cl_error_t status;
+    if (!slot || !*slot) return CL_ENULLARG;
+    s=*slot;status=deferred_consume_failure(s,ctx,CL_SUCCESS,report,true);
+    if (status!=CL_SUCCESS) return status;
+    *slot=NULL;free(s);return CL_SUCCESS;
+}
+
+static const struct deferred_root_finding *deferred_pending_best(const struct cli_deferred_root *s)
+{
+    const struct deferred_root_finding *records,*best=NULL;
+    size_t i;
+    records=(const struct deferred_root_finding *)(s+1);
+    for (i=0;i<s->count;++i)
+        if (records[i].fp_validated && records[i].fp_decision==CL_VIRUS &&
+            records[i].type!=IndicatorType_Weak && (!best ||
+            (records[i].type==IndicatorType_Strong && best->type!=IndicatorType_Strong)))
+            best=&records[i];
+    return best;
+}
+/* Zero-allocation failure custody. This API cannot clear an obligation into
+ * clean: it marks the report required failure, strips borrowed capabilities,
+ * and retains the complete owned finding block until report disposal/flush. */
+cl_error_t cli_deferred_root_retain_report_failure(struct cli_deferred_root **slot,
+                                                   cli_ctx *ctx, cl_error_t failure,
+                                                   cl_scan_report_t *report)
+{
+    struct cli_deferred_root *s;
+    struct cli_deferred_pending *pending=NULL;
+    const struct deferred_root_finding *best;
+    cl_error_t status;
+    if (!slot || !*slot || !ctx || !report) return CL_ENULLARG;
+    s=*slot;
+    if (failure==CL_SUCCESS || failure==CL_VIRUS || failure==CL_VERIFIED) failure=CL_ERESOURCE;
+    if (report->deferred_root_binding!=s || report->deferred_binding_owned) return CL_EARG;
+    if (report->deferred_required_failure==CL_SUCCESS) report->deferred_required_failure=failure;
+    cli_mark_scan_incomplete(ctx,"R6 required deferred finding disposition retained by report");
+    if (deferred_root_unresolved(s)==0) {
+        status=cli_deferred_root_close(slot);
+        cli_scan_report_apply_deferred_failure(report);return status;
+    }
+    best=deferred_pending_best(s);
+    if (best) {
+        cl_verdict_t verdict=best->type==IndicatorType_Strong ? CL_VERDICT_STRONG_INDICATOR : CL_VERDICT_POTENTIALLY_UNWANTED;
+        if (deferred_verdict_rank(verdict)>deferred_verdict_rank(report->deferred_verdict)) {
+            report->deferred_verdict=verdict;
+            report->deferred_alert_offset_valid=best->has_offset;
+            report->deferred_alert_offset=best->offset;
+        }
+    }
+    status=cli_deferred_root_abort_pending(slot,failure,&pending);
+    if (status!=CL_SUCCESS) return status; /* Caller still owns *slot. */
+    report->deferred_root_binding=(struct cli_deferred_root *)pending;
+    report->deferred_binding_owned=true;
+    cli_scan_report_apply_deferred_failure(report);return CL_SUCCESS;
+}
+const char *cli_deferred_report_pending_alert(const cl_scan_report_t *report)
+{
+    const struct deferred_root_finding *best;
+    if (!report || !report->deferred_binding_owned || !report->deferred_root_binding) return NULL;
+    best=deferred_pending_best(report->deferred_root_binding);
+    return best ? best->name : NULL;
+}
+cl_error_t cli_deferred_report_flush_pending(cl_scan_report_t *report)
+{
+    struct cli_deferred_pending *pending;
+    cl_error_t status;
+    if (!report || !report->deferred_binding_owned) return CL_SUCCESS;
+    pending=(struct cli_deferred_pending *)report->deferred_root_binding;
+    status=cli_deferred_pending_consume_report(&pending,report);
+    if (status!=CL_SUCCESS) {
+        report->deferred_root_binding=(struct cli_deferred_root *)pending;
+        cli_scan_report_apply_deferred_failure(report);
+    }
+    return status;
+}
+void cli_deferred_report_dispose_pending(cl_scan_report_t *report)
+{
+    /* Explicit final report destruction, not a success acknowledgement.
+     * Only detached report-owned metadata is freed; never a live/borrowed ctx. */
+    if (report && report->deferred_binding_owned && report->deferred_root_binding) {
+        free(report->deferred_root_binding);
+        report->deferred_root_binding=NULL;report->deferred_binding_owned=false;
+    }
+}
+#undef DEFERRED_RECEIPT_LIMIT
+
+#undef DEFERRED_ROOT_METADATA_MAX
+#undef DEFERRED_ROOT_ENGINE_VALUES
+
+void cli_set_match_offset(cli_ctx *ctx, uint64_t offset)
+{
+    if ((NULL != ctx) && (NULL != ctx->report))
+        cli_scan_report_note_match_offset(ctx->report, offset);
 }
 
 const char *cli_get_last_virus(const cli_ctx *ctx)
@@ -2123,6 +3960,43 @@ const char *cli_get_last_virus_str(const cli_ctx *ctx)
     return "";
 }
 
+/* Same admission policy used by the real push, available BEFORE an owned
+ * transform consumes input. No file/byte counters or stack frame committed. */
+cl_error_t cli_recursion_stack_preflight(cli_ctx *ctx, uint64_t bytes, uint32_t attributes)
+{
+    cl_error_t status;
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 || ctx->recursion_level >= ctx->recursion_stack_size)
+        return CL_ENULLARG;
+    /* A normalized or handler-retyped layer is another view of the current
+     * logical object. It must not consume MaxScanSize or MaxFiles again (the
+     * matcher path charges the bytes it actually presents against
+     * MaxMatcherWork). Real extracted/decompressed children still use the
+     * ordinary logical-content admission path. */
+    if (attributes & (LAYER_ATTRIBUTES_NORMALIZED | LAYER_ATTRIBUTES_RETYPED)) {
+        status = cli_checktimelimit(ctx);
+    } else {
+        status = cli_checklimits("cli_recursion_stack_push", ctx, bytes, 0, 0);
+    }
+    if (CL_SUCCESS != status) {
+        cli_dbgmsg("cli_recursion_stack_push: Some content was skipped. The scan result will not be cached.\n");
+        emax_reached(ctx); // Disable caching for all recursion layers.
+        return status;
+    }
+
+    // Check the recursion limit
+    if (ctx->recursion_level == ctx->recursion_stack_size - 1) {
+        cli_dbgmsg("cli_recursion_stack_push: Archive recursion limit exceeded (%u, max: %u)\n", ctx->recursion_level, ctx->engine->max_recursion_level);
+        cli_dbgmsg("cli_recursion_stack_push: Some content was skipped. The scan result will not be cached.\n");
+        emax_reached(ctx); // Disable caching for all recursion layers.
+        cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxRecursion", CL_EMAXREC);
+        status = CL_EMAXREC;
+        return status;
+    }
+
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t type, bool is_new_buffer, uint32_t attributes)
 {
     cl_error_t status = CL_SUCCESS;
@@ -2138,33 +4012,17 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
     FFIError *mkdir_w32_error = NULL;
 #endif
 
+    if (!ctx || !map || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_errmsg("cli_recursion_stack_push: invalid scan context or recursion stack\n");
+        return CL_ENULLARG;
+    }
+
     old_recursion_level = ctx->recursion_level;
 
-    /* A normalized or handler-retyped layer is another view of the current
-     * logical object. It must not consume MaxScanSize or MaxFiles again (the
-     * matcher path charges the bytes it actually presents against
-     * MaxMatcherWork). Real extracted/decompressed children still use the
-     * ordinary logical-content admission path. */
-    if (attributes & (LAYER_ATTRIBUTES_NORMALIZED | LAYER_ATTRIBUTES_RETYPED)) {
-        status = cli_checktimelimit(ctx);
-    } else {
-        status = cli_checklimits("cli_recursion_stack_push", ctx, map->len, 0, 0);
-    }
-    if (CL_SUCCESS != status) {
-        cli_dbgmsg("cli_recursion_stack_push: Some content was skipped. The scan result will not be cached.\n");
-        emax_reached(ctx); // Disable caching for all recursion layers.
-        goto done;
-    }
-
-    // Check the recursion limit
-    if (ctx->recursion_level == ctx->recursion_stack_size - 1) {
-        cli_dbgmsg("cli_recursion_stack_push: Archive recursion limit exceeded (%u, max: %u)\n", ctx->recursion_level, ctx->engine->max_recursion_level);
-        cli_dbgmsg("cli_recursion_stack_push: Some content was skipped. The scan result will not be cached.\n");
-        emax_reached(ctx); // Disable caching for all recursion layers.
-        cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxRecursion", CL_EMAXREC);
-        status = CL_EMAXREC;
-        goto done;
-    }
+    status = cli_recursion_stack_preflight(ctx, map->len, attributes);
+    if (status != CL_SUCCESS) goto done;
 
     current_layer = &ctx->recursion_stack[ctx->recursion_level];
     ctx->recursion_level++;
@@ -2230,6 +4088,7 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
 
             if (NULL == new_temp_path) {
                 cli_errmsg("cli_magic_scan: Failed to generate temp directory name.\n");
+                cli_mark_scan_incomplete(ctx, "nested scan temporary directory could not be allocated");
                 status = CL_EMEM;
                 goto done;
             }
@@ -2240,6 +4099,7 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
             new_temp_path = cli_gentemp(parent_tmpdir);
             if (NULL == new_temp_path) {
                 cli_errmsg("cli_magic_scan: Failed to generate temp directory name.\n");
+                cli_mark_scan_incomplete(ctx, "nested scan temporary directory could not be allocated");
                 status = CL_EMEM;
                 goto done;
             }
@@ -2250,12 +4110,14 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
         if (!mkdir_w32(new_temp_path, &mkdir_w32_error)) {
             cli_errmsg("cli_magic_scan: Can't create tmp sub-directory (%s) for scan. Error: %s\n", new_temp_path, ffierror_fmt(mkdir_w32_error));
             ffierror_free(mkdir_w32_error);
+            cli_mark_scan_incomplete(ctx, "nested scan temporary directory could not be created");
             status = CL_EACCES;
             goto done;
         }
 #else
         if (mkdir(new_temp_path, 0700)) {
             cli_errmsg("cli_magic_scan: Can't create tmp sub-directory (%s) for scan. Error: %s\n", new_temp_path, strerror(errno));
+            cli_mark_scan_incomplete(ctx, "nested scan temporary directory could not be created");
             status = CL_EACCES;
             goto done;
         }
@@ -2298,7 +4160,13 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
                 status = CL_EMEM;
                 goto done;
             }
-            json_object_object_add(parent_object, array_name, arrobj);
+            if (json_object_object_add(parent_object, array_name, arrobj) != 0) {
+                cli_errmsg("cli_recursion_stack_push: failed to add layer metadata array to parent object\n");
+                json_object_put(arrobj);
+                cli_mark_scan_incomplete(ctx, "nested layer metadata could not be recorded");
+                status = CL_EMEM;
+                goto done;
+            }
         }
         new_object = json_object_new_object();
         if (NULL == new_object) {
@@ -2306,7 +4174,13 @@ cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t typ
             status = CL_EMEM;
             goto done;
         }
-        json_object_array_add(arrobj, new_object);
+        if (json_object_array_add(arrobj, new_object) != 0) {
+            cli_errmsg("cli_recursion_stack_push: failed to add layer metadata object to parent array\n");
+            json_object_put(new_object);
+            cli_mark_scan_incomplete(ctx, "nested layer metadata could not be recorded");
+            status = CL_EMEM;
+            goto done;
+        }
 
         ctx->recursion_stack[ctx->recursion_level].metadata_json = new_object;
         ctx->this_layer_metadata_json                            = new_object;
@@ -2446,7 +4320,9 @@ static cl_error_t json_add_child_array(json_object *parent, json_object *child, 
 
         if (json_object_object_add(parent, array_name, parent_layer_indicators)) {
             cli_errmsg("cli_recursion_stack_pop: failed to add json Indicators array to parent object\n");
-            status = CL_ERROR;
+            json_object_put(parent_layer_indicators);
+            parent_layer_indicators = NULL;
+            status = CL_EMEM;
             goto done;
         }
     }
@@ -2485,19 +4361,37 @@ static cl_error_t json_add_child_array(json_object *parent, json_object *child, 
                 json_object *new_depth = json_object_new_int(json_object_get_int(val) + 1);
                 if (NULL == new_depth) {
                     cli_errmsg("cli_recursion_stack_pop: no memory for json new_depth\n");
+                    json_object_put(indicator_copy);
                     status = CL_EMEM;
                     goto done;
                 }
-                json_object_object_add(indicator_copy, key, new_depth);
+                if (json_object_object_add(indicator_copy, key, new_depth) != 0) {
+                    cli_errmsg("cli_recursion_stack_pop: failed to add json new_depth to indicator copy\n");
+                    json_object_put(new_depth);
+                    json_object_put(indicator_copy);
+                    status = CL_EMEM;
+                    goto done;
+                }
             } else {
                 /* All other fields are shallow copied. Just need to increment the reference count */
                 json_object_get(val);
-                json_object_object_add(indicator_copy, key, val);
+                if (json_object_object_add(indicator_copy, key, val) != 0) {
+                    cli_errmsg("cli_recursion_stack_pop: failed to copy indicator property %s\n", key);
+                    json_object_put(val);
+                    json_object_put(indicator_copy);
+                    status = CL_EMEM;
+                    goto done;
+                }
             }
         }
 
         /* Add the copied indicator to the parent layer's indicators */
-        json_object_array_add(parent_layer_indicators, indicator_copy);
+        if (json_object_array_add(parent_layer_indicators, indicator_copy) != 0) {
+            cli_errmsg("cli_recursion_stack_pop: failed to copy indicator into parent metadata\n");
+            json_object_put(indicator_copy);
+            status = CL_EMEM;
+            goto done;
+        }
     }
 
 done:
@@ -2508,8 +4402,17 @@ cl_fmap_t *cli_recursion_stack_pop(cli_ctx *ctx)
 {
     cl_fmap_t *popped_map = NULL;
 
-    if (0 == ctx->recursion_level) {
-        cli_dbgmsg("cli_recursion_stack_pop: recursion_level == 0, cannot pop off more layers!\n");
+    if (!ctx || !ctx->engine || !ctx->recursion_stack ||
+        ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        if (!ctx || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+            ctx->recursion_level >= ctx->recursion_stack_size) {
+            cli_errmsg("cli_recursion_stack_pop: invalid scan context or recursion stack\n");
+        }
+        if (ctx && ctx->recursion_level == 0) {
+            cli_dbgmsg("cli_recursion_stack_pop: recursion_level == 0, cannot pop off more layers!\n");
+        }
         goto done;
     }
 
@@ -2534,6 +4437,7 @@ cl_fmap_t *cli_recursion_stack_pop(cli_ctx *ctx)
                 if (NULL != new_evidence_error) {
                     ffierror_free(new_evidence_error);
                 }
+                cli_mark_scan_incomplete(ctx, "nested evidence could not be recorded");
             }
 
             ctx->recursion_stack[ctx->recursion_level - 1].evidence = parent_evidence;
@@ -2552,6 +4456,7 @@ cl_fmap_t *cli_recursion_stack_pop(cli_ctx *ctx)
                 if (NULL != add_evidence_error) {
                     ffierror_free(add_evidence_error);
                 }
+                cli_mark_scan_incomplete(ctx, "nested evidence could not be recorded");
             }
         }
 
@@ -2574,12 +4479,14 @@ cl_fmap_t *cli_recursion_stack_pop(cli_ctx *ctx)
             ret = json_add_child_array(parent_object, this_layer_object, "Indicators");
             if (CL_SUCCESS != ret) {
                 cli_errmsg("cli_recursion_stack_pop: Failed to copy Indicators from child to parent: %s\n", cl_strerror(ret));
+                cli_mark_scan_incomplete(ctx, "nested indicator metadata could not be recorded");
             }
 
             // Copy alerts from this layer to the parent layer.
             ret = json_add_child_array(parent_object, this_layer_object, "Alerts");
             if (CL_SUCCESS != ret) {
                 cli_errmsg("cli_recursion_stack_pop: Failed to copy Alerts from child to parent: %s\n", cl_strerror(ret));
+                cli_mark_scan_incomplete(ctx, "nested alert metadata could not be recorded");
             }
         }
     }
@@ -2727,6 +4634,12 @@ cli_file_t cli_recursion_stack_get_type(cli_ctx *ctx, int index)
 {
     int index_ignoring_normalized_layers;
 
+    if (!ctx || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_errmsg("cli_recursion_stack_get_type: invalid scan context or recursion stack\n");
+        return CL_TYPE_ANY;
+    }
+
     // translate requested index into index of non-normalized layer
     index_ignoring_normalized_layers = recursion_stack_get(ctx, index);
 
@@ -2745,6 +4658,12 @@ cli_file_t cli_recursion_stack_get_type(cli_ctx *ctx, int index)
 size_t cli_recursion_stack_get_size(cli_ctx *ctx, int index)
 {
     int index_ignoring_normalized_layers;
+
+    if (!ctx || !ctx->recursion_stack || ctx->recursion_stack_size == 0 ||
+        ctx->recursion_level >= ctx->recursion_stack_size) {
+        cli_errmsg("cli_recursion_stack_get_size: invalid scan context or recursion stack\n");
+        return 0;
+    }
 
     // translate requested index into index of non-normalized layer
     index_ignoring_normalized_layers = recursion_stack_get(ctx, index);
@@ -3092,6 +5011,10 @@ cl_error_t cli_dispatch_scan_callback(cli_ctx *ctx, cl_scan_callback_t location)
         status = CL_ENULLARG;
         goto done;
     }
+    if (!ctx->engine) {
+        status = CL_ENULLARG;
+        goto done;
+    }
 
     /*
      * Determine which callback to use.
@@ -3204,14 +5127,8 @@ cl_error_t cli_dispatch_scan_callback(cli_ctx *ctx, cl_scan_callback_t location)
         } break;
 
         default: {
-            cli_warnmsg("dispatch_scan_callback: Ignoring bad return code from callback\n");
-            if (location == CL_SCAN_CALLBACK_ALERT) {
-                // Accept the alert.
-                status = CL_VIRUS;
-            } else {
-                // Keep scanning.
-                status = CL_SUCCESS;
-            }
+            cli_mark_scan_incomplete(ctx, "scan callback returned an unexpected status");
+            cli_warnmsg("dispatch_scan_callback: preserving callback return code %d\n", status);
         }
     }
 
@@ -3341,7 +5258,8 @@ static cl_error_t metadata_json_trust_this_layer(json_object *scan_layer_json, c
                 json_ret = json_object_object_add(indicator, "Ignored", ignored);
                 if (0 != json_ret) {
                     cli_errmsg("metadata_json_trust_this_layer: Failed to add Ignored boolean to indicator object\n");
-                    status = CL_ERROR;
+                    json_object_put(ignored);
+                    status = CL_EMEM;
                     goto done;
                 }
             }
@@ -3358,6 +5276,8 @@ static cl_error_t metadata_json_trust_this_layer(json_object *scan_layer_json, c
                     ret = metadata_json_trust_this_layer(contained_object, reason);
                     if (ret != CL_SUCCESS) {
                         cli_errmsg("metadata_json_trust_this_layer: failed to update metadata JSON for contained object: %s\n", cl_strerror(ret));
+                        status = ret;
+                        goto done;
                     }
                 }
             }
@@ -3374,6 +5294,8 @@ static cl_error_t metadata_json_trust_this_layer(json_object *scan_layer_json, c
                     ret = metadata_json_trust_this_layer(embedded_object, reason);
                     if (ret != CL_SUCCESS) {
                         cli_errmsg("metadata_json_trust_this_layer: failed to update metadata JSON for embedded object: %s\n", cl_strerror(ret));
+                        status = ret;
+                        goto done;
                     }
                 }
             }
@@ -3408,11 +5330,10 @@ cl_error_t cli_trust_this_layer(cli_ctx *ctx, const char *source)
         ctx->this_layer_evidence                            = NULL;
     }
 
-    ctx->recursion_stack[ctx->recursion_level].verdict = CL_VERDICT_TRUSTED;
-
     if (SCAN_COLLECT_METADATA && ctx->this_layer_metadata_json) {
         if (NULL == source) {
             cli_errmsg("cli_trust_this_layer: missing trust reason\n");
+            cli_mark_scan_incomplete(ctx, "trust-layer metadata reason is missing");
             status = CL_ENULLARG;
             goto done;
         }
@@ -3420,6 +5341,7 @@ cl_error_t cli_trust_this_layer(cli_ctx *ctx, const char *source)
         reason     = malloc(reason_len);
         if (!reason) {
             cli_errmsg("cli_trust_this_layer: no memory for reason string\n");
+            cli_mark_scan_incomplete(ctx, "trust-layer metadata reason could not be allocated");
             status = CL_EMEM;
             goto done;
         }
@@ -3429,10 +5351,12 @@ cl_error_t cli_trust_this_layer(cli_ctx *ctx, const char *source)
         status = metadata_json_trust_this_layer(ctx->this_layer_metadata_json, reason);
         if (status != CL_SUCCESS) {
             cli_errmsg("cli_trust_this_layer: failed to update metadata JSON to reflect trusted layer: %s\n", cl_strerror(status));
+            cli_mark_scan_incomplete(ctx, "trust-layer metadata could not be updated");
             goto done;
         }
     }
 
+    ctx->recursion_stack[ctx->recursion_level].verdict = CL_VERDICT_TRUSTED;
     status = CL_SUCCESS;
 
 done:
@@ -3464,29 +5388,34 @@ cl_error_t cli_trust_layers(cli_ctx *ctx, uint32_t start_layer, uint32_t end_lay
             ctx->this_layer_evidence         = NULL;
         }
 
-        ctx->recursion_stack[i].verdict = CL_VERDICT_TRUSTED;
-
         if (SCAN_COLLECT_METADATA && ctx->recursion_stack[i].metadata_json) {
             if (NULL == source) {
                 cli_errmsg("cli_trust_layers: missing trust reason\n");
+                cli_mark_scan_incomplete(ctx, "trusted-layer metadata reason is missing");
                 status = CL_ENULLARG;
                 goto done;
             }
             reason_len = strlen("Object ") + SIZE_T_CHARLEN + strlen(" trusted by ") + strlen(source) + 1;
             reason     = malloc(reason_len);
             if (!reason) {
-                cli_errmsg("dispatch_scan_callback: no memory for reason string\n");
-                return CL_EMEM;
+                cli_errmsg("cli_trust_layers: no memory for reason string\n");
+                cli_mark_scan_incomplete(ctx, "trusted-layer metadata reason could not be allocated");
+                status = CL_EMEM;
+                goto done;
             }
             snprintf(reason, reason_len, "Object %zu trusted by %s",
-                     ctx->recursion_stack[ctx->recursion_level].object_id, source);
+                     ctx->recursion_stack[i].object_id, source);
 
             status = metadata_json_trust_this_layer(ctx->recursion_stack[i].metadata_json, reason);
             if (status != CL_SUCCESS) {
                 cli_errmsg("cli_trust_this_layer: failed to update metadata JSON to reflect trusted layer: %s\n", cl_strerror(status));
+                cli_mark_scan_incomplete(ctx, "trusted-layer metadata could not be updated");
                 goto done;
             }
+            CLI_FREE_AND_SET_NULL(reason);
         }
+
+        ctx->recursion_stack[i].verdict = CL_VERDICT_TRUSTED;
     }
 
     status = CL_SUCCESS;

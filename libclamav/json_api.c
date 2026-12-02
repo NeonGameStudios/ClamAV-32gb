@@ -59,6 +59,17 @@ cl_error_t cli_json_parse_error(json_object *root, const char *errstr)
     return cli_jsonstr(perr, NULL, errstr);
 }
 
+static cl_error_t cli_json_object_add_owned(json_object *obj, const char *key, json_object *value)
+{
+    if (json_object_object_add(obj, key, value) != 0) {
+        if (value)
+            json_object_put(value);
+        return CL_EMEM;
+    }
+
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_jsonnull(json_object *obj, const char *key)
 {
     json_type objty;
@@ -75,9 +86,10 @@ cl_error_t cli_jsonnull(json_object *obj, const char *key)
             return CL_ENULLARG;
         }
 
-        json_object_object_add(obj, key, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
     } else if (objty == json_type_array) {
-        json_object_array_add(obj, fpobj);
+        if (json_object_array_add(obj, fpobj) != 0)
+            return CL_EMEM;
     }
 
     return CL_SUCCESS;
@@ -114,9 +126,11 @@ cl_error_t cli_jsonstr(json_object *obj, const char *key, const char *s)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -152,9 +166,11 @@ cl_error_t cli_jsonstrlen(json_object *obj, const char *key, const char *s, int 
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -185,9 +201,11 @@ cl_error_t cli_jsonint(json_object *obj, const char *key, int32_t i)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -218,9 +236,11 @@ cl_error_t cli_jsonint64(json_object *obj, const char *key, int64_t i)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -258,9 +278,11 @@ cl_error_t cli_jsonuint64(json_object *obj, const char *key, uint64_t i)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -291,9 +313,11 @@ cl_error_t cli_jsonbool(json_object *obj, const char *key, int i)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -324,9 +348,11 @@ cl_error_t cli_jsondouble(json_object *obj, const char *key, double d)
     }
 
     if (objty == json_type_object)
-        json_object_object_add(obj, key, fpobj);
-    else if (objty == json_type_array)
-        json_object_array_add(obj, fpobj);
+        return cli_json_object_add_owned(obj, key, fpobj);
+    else if (objty == json_type_array && json_object_array_add(obj, fpobj) != 0) {
+        json_object_put(fpobj);
+        return CL_EMEM;
+    }
 
     return CL_SUCCESS;
 }
@@ -349,11 +375,15 @@ json_object *cli_jsonarray(json_object *obj, const char *key)
         objty = json_object_get_type(obj);
 
         if (key && objty == json_type_object) {
-            json_object_object_add(obj, key, newobj);
+            if (json_object_object_add(obj, key, newobj) != 0) {
+                json_object_put(newobj);
+                return NULL;
+            }
             if (!json_object_object_get_ex(obj, key, &newobj))
                 return NULL;
-        } else if (objty == json_type_array) {
-            json_object_array_add(obj, newobj);
+        } else if (objty == json_type_array && json_object_array_add(obj, newobj) != 0) {
+            json_object_put(newobj);
+            return NULL;
         }
     }
 
@@ -381,11 +411,15 @@ json_object *cli_jsonobj(json_object *obj, const char *key)
         objty = json_object_get_type(obj);
 
         if (key && objty == json_type_object) {
-            json_object_object_add(obj, key, newobj);
+            if (json_object_object_add(obj, key, newobj) != 0) {
+                json_object_put(newobj);
+                return NULL;
+            }
             if (!json_object_object_get_ex(obj, key, &newobj))
                 return NULL;
-        } else if (objty == json_type_array) {
-            json_object_array_add(obj, newobj);
+        } else if (objty == json_type_array && json_object_array_add(obj, newobj) != 0) {
+            json_object_put(newobj);
+            return NULL;
         }
     }
 
@@ -418,7 +452,7 @@ cl_error_t cli_json_delowner(json_object *owner, const char *key, int idx)
     } else if (objty == json_type_array) {
         json_object *empty;
 
-        if (NULL == json_object_array_get_idx(owner, idx)) {
+        if (idx < 0 || NULL == json_object_array_get_idx(owner, (size_t)idx)) {
             cli_dbgmsg("json: owner array does not have content at idx %d\n", idx);
             return CL_EARG;
         }
@@ -428,7 +462,7 @@ cl_error_t cli_json_delowner(json_object *owner, const char *key, int idx)
         if (NULL == empty)
             return CL_EMEM;
 
-        if (0 != json_object_array_put_idx(owner, idx, empty)) {
+        if (0 != json_object_array_put_idx(owner, (size_t)idx, empty)) {
             /* this shouldn't be possible */
             cli_dbgmsg("json: cannot delete idx %d of owner array\n", idx);
             return CL_BREAK;

@@ -23,6 +23,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -65,6 +66,21 @@ static void onas_handle_signals(void);
 static int startup_checks(struct onas_context *ctx);
 static struct onas_context *g_ctx = NULL;
 
+static void onas_stop_worker_threads(void)
+{
+    if (ddd_pid > 0) {
+        pthread_cancel(ddd_pid);
+        pthread_join(ddd_pid, NULL);
+        ddd_pid = 0;
+    }
+
+    if (scan_queue_pid > 0) {
+        pthread_cancel(scan_queue_pid);
+        pthread_join(scan_queue_pid, NULL);
+        scan_queue_pid = 0;
+    }
+}
+
 static void onas_clamonacc_exit(int sig)
 {
     mprintf(LOGG_DEBUG, "Clamonacc: onas_clamonacc_exit(), signal %d\n", sig);
@@ -73,25 +89,14 @@ static void onas_clamonacc_exit(int sig)
     }
 
     if (g_ctx) {
-        if (g_ctx->fan_fd) {
+        if (g_ctx->fan_fd >= 0) {
             close(g_ctx->fan_fd);
         }
-        g_ctx->fan_fd = 0;
+        g_ctx->fan_fd = -1;
     }
 
-    mprintf(LOGG_DEBUG, "Clamonacc: attempting to stop ddd thread ... \n");
-    if (ddd_pid > 0) {
-        pthread_cancel(ddd_pid);
-        pthread_join(ddd_pid, NULL);
-    }
-    ddd_pid = 0;
-
-    mprintf(LOGG_DEBUG, "Clamonacc: attempting to stop event consumer thread ...\n");
-    if (scan_queue_pid > 0) {
-        pthread_cancel(scan_queue_pid);
-        pthread_join(scan_queue_pid, NULL);
-    }
-    scan_queue_pid = 0;
+    mprintf(LOGG_DEBUG, "Clamonacc: attempting to stop worker threads ...\n");
+    onas_stop_worker_threads();
 
     mprintf(LOGG_INFO, "Clamonacc: stopped\n");
     onas_cleanup(g_ctx);
@@ -117,9 +122,19 @@ int main(int argc, char **argv)
     opts = optparse(NULL, argc, argv, 1, OPT_CLAMONACC, OPT_CLAMSCAN, NULL);
     if (opts == NULL) {
         mprintf(LOGG_ERROR, "Clamonacc: can't parse command line options\n");
+        onas_cleanup(ctx);
         return 2;
     }
     ctx->opts = opts;
+
+    /* Help is a local command and must remain usable on a host that has not
+     * configured or started clamd yet.  Do not make it depend on parsing the
+     * daemon configuration or acquiring privileged fanotify state. */
+    if (optget(opts, "help")->enabled) {
+        help();
+        onas_cleanup(ctx);
+        return 0;
+    }
 
     /* initialize logger */
 
@@ -127,6 +142,7 @@ int main(int argc, char **argv)
         logg_file = opt->strarg;
         if (logg(LOGG_INFO, "--------------------------------------\n")) {
             mprintf(LOGG_ERROR, "ClamClient: problem with internal logger\n");
+            onas_cleanup(ctx);
             return CL_EARG;
         }
     } else {
@@ -138,14 +154,44 @@ int main(int argc, char **argv)
         logg_verbose    = 1;
     }
 
+    if (optget(opts, "report-json")->enabled) {
+        ctx->report_stream = fopen(optget(opts, "report-json")->strarg, "ab");
+        if (ctx->report_stream == NULL) {
+            mprintf(LOGG_ERROR, "Clamonacc: can't open structured scan report %s: %s\n",
+                    optget(opts, "report-json")->strarg, strerror(errno));
+            onas_cleanup(ctx);
+            return 2;
+        }
+    }
+    if (optget(opts, "fanotify-evidence")->enabled) {
+        ctx->fanotify_evidence_stream = fopen(optget(opts, "fanotify-evidence")->strarg, "ab");
+        if (ctx->fanotify_evidence_stream == NULL) {
+            mprintf(LOGG_ERROR, "Clamonacc: can't open fanotify evidence %s: %s\n",
+                    optget(opts, "fanotify-evidence")->strarg, strerror(errno));
+            onas_cleanup(ctx);
+            return 2;
+        }
+    }
+
     /* And our config file options */
     clamdopts = optparse(optget(opts, "config-file")->strarg, 0, NULL, 1, OPT_CLAMD, 0, NULL);
     if (clamdopts == NULL) {
         logg(LOGG_ERROR, "Clamonacc: can't parse clamd configuration file %s\n", optget(opts, "config-file")->strarg);
-        optfree((struct optstruct *)opts);
+        onas_cleanup(ctx);
         return 2;
     }
     ctx->clamdopts = clamdopts;
+
+    /* The queue consumer requires at least one worker. Keep the parsed
+     * long-long value within the context's native int32_t field before the
+     * thread pool is started; accepting zero would leave queued fanotify
+     * permission events with no worker to deliver a response. */
+    if (optget(clamdopts, "OnAccessMaxThreads")->numarg <= 0 ||
+        optget(clamdopts, "OnAccessMaxThreads")->numarg > INT32_MAX) {
+        logg(LOGG_ERROR, "Clamonacc: OnAccessMaxThreads must be between 1 and %lld\n", (long long)INT32_MAX);
+        onas_cleanup(ctx);
+        return 2;
+    }
 
     /* Make sure we're good to begin spinup */
     ret = startup_checks(ctx);
@@ -161,7 +207,8 @@ int main(int argc, char **argv)
     if (!optget(ctx->opts, "foreground")->enabled) {
         if (-1 == daemonize()) {
             logg(LOGG_ERROR, "Clamonacc: could not daemonize\n");
-            return 2;
+            ret = 2;
+            goto done;
         }
     }
 #endif
@@ -256,6 +303,7 @@ int main(int argc, char **argv)
 
 done:
     /* Clean up */
+    onas_stop_worker_threads();
     onas_cleanup(ctx);
     exit(ret);
 }
@@ -297,6 +345,7 @@ struct onas_context *onas_init_context(void)
     }
 
     memset(ctx, 0, sizeof(struct onas_context));
+    ctx->fan_fd = -1;
     return ctx;
 }
 
@@ -444,6 +493,8 @@ void help(void)
     mprintf(LOGG_INFO, "    --version              -V          Print version number and exit\n");
     mprintf(LOGG_INFO, "    --verbose              -v          Be verbose\n");
     mprintf(LOGG_INFO, "    --log=FILE             -l FILE     Save scanning output to FILE\n");
+    mprintf(LOGG_INFO, "    --report-json=FILE                 Save one structured scan report per event\n");
+    mprintf(LOGG_INFO, "    --fanotify-evidence=FILE           Save real fanotify permission decisions as JSONL\n");
     mprintf(LOGG_INFO, "    --foreground           -F          Output to foreground and do not daemonize\n");
     mprintf(LOGG_INFO, "    --watch-list=FILE      -W FILE     Watch directories from FILE\n");
     mprintf(LOGG_INFO, "    --exclude-list=FILE    -e FILE     Exclude directories from FILE\n");
@@ -458,7 +509,6 @@ void help(void)
     mprintf(LOGG_INFO, "    --stream                           Force streaming files to clamd (for debugging and unit testing)\n");
     mprintf(LOGG_INFO, "\n");
 
-    exit(0);
 }
 
 void onas_cleanup(struct onas_context *ctx)
@@ -469,7 +519,21 @@ void onas_cleanup(struct onas_context *ctx)
 
 void onas_context_cleanup(struct onas_context *ctx)
 {
-    close(ctx->fan_fd);
+    if (NULL == ctx) {
+        return;
+    }
+    if (ctx->fan_fd >= 0) {
+        close(ctx->fan_fd);
+        ctx->fan_fd = -1;
+    }
+    if (ctx->report_stream != NULL) {
+        fclose(ctx->report_stream);
+        ctx->report_stream = NULL;
+    }
+    if (ctx->fanotify_evidence_stream != NULL) {
+        fclose(ctx->fanotify_evidence_stream);
+        ctx->fanotify_evidence_stream = NULL;
+    }
     optfree((struct optstruct *)ctx->opts);
     optfree((struct optstruct *)ctx->clamdopts);
     ctx->opts      = NULL;

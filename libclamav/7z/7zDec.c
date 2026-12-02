@@ -26,10 +26,7 @@
 #define k_LZMA2 0x21
 #define k_LZMA  0x30101
 #define k_BCJ   0x03030103
-#define k_PPC   0x03030205
 #define k_ARM   0x03030501
-#define k_ARMT  0x03030701
-#define k_SPARC 0x03030805
 #define k_BCJ2  0x0303011B
 
 #ifdef _7ZIP_PPMD_SUPPPORT
@@ -49,18 +46,69 @@ typedef struct
   ILookInStream *inStream;
 } CByteInToLook;
 
+int SzPpmdInputAccountingAllowed(UInt64 processed, size_t buffered, UInt64 limit)
+{
+  UInt64 buffered64 = (UInt64)buffered;
+
+  return (size_t)buffered64 == buffered &&
+         processed <= limit &&
+         buffered64 <= limit - processed;
+}
+
+int SzPpmdInputWindowSize(const Byte *begin, const Byte *cur,
+    const Byte *end, size_t *buffered)
+{
+  if (buffered == NULL)
+    return 0;
+  *buffered = 0;
+  if (begin == NULL || cur == NULL || end == NULL)
+    return begin == NULL && cur == NULL && end == NULL;
+  if (cur < begin || cur > end)
+    return 0;
+  *buffered = (size_t)(cur - begin);
+  return 1;
+}
+
+int SzDecoderInputProgressAllowed(UInt64 remaining, size_t available, size_t consumed)
+{
+  UInt64 available64 = (UInt64)available;
+  UInt64 consumed64 = (UInt64)consumed;
+
+  return (size_t)available64 == available &&
+         (size_t)consumed64 == consumed &&
+         consumed64 <= available64 &&
+         consumed64 <= remaining;
+}
+
 static Byte ReadByte(void *pp)
 {
   CByteInToLook *p = (CByteInToLook *)pp;
-  if (p->cur != p->end)
+  size_t size;
+
+  if (p == NULL)
+    return 0;
+  if (p->cur != NULL && p->end != NULL && p->cur != p->end)
     return *p->cur++;
   if (p->res == SZ_OK)
   {
-    size_t size = p->cur - p->begin;
+    if (!SzPpmdInputWindowSize(p->begin, p->cur, p->end, &size)) {
+      p->res = SZ_ERROR_DATA;
+      p->extra = True;
+      return 0;
+    }
+    if (!SzPpmdInputAccountingAllowed(p->processed, size, p->limit)) {
+      p->res = SZ_ERROR_DATA;
+      p->extra = True;
+      return 0;
+    }
     p->processed += size;
     if (p->processed >= p->limit) {
       p->extra = True;
       return 0;
+    }
+    if (p->inStream == NULL) {
+      p->res = SZ_ERROR_READ;
+      goto fail;
     }
     p->res = p->inStream->Skip(p->inStream, size);
     if (p->res != SZ_OK) {
@@ -71,11 +119,18 @@ static Byte ReadByte(void *pp)
     if (size > p->limit - p->processed)
       size = (size_t)(p->limit - p->processed);
     p->res = p->inStream->Look(p->inStream, (const void **)&p->begin, &size);
+    if (p->res != SZ_OK)
+      goto fail;
+    if (size != 0 && p->begin == NULL) {
+      p->res = SZ_ERROR_READ;
+      goto fail;
+    }
     p->cur = p->begin;
-    p->end = p->begin + size;
+    p->end = size != 0 ? p->begin + size : p->begin;
     if (size != 0)
       return *p->cur++;;
   }
+fail:
   p->extra = True;
   return 0;
 }
@@ -87,6 +142,7 @@ static SRes SzDecodePpmd(CSzCoderInfo *coder, UInt64 inSize, ILookInStream *inSt
   CByteInToLook s;
   SRes res = SZ_OK;
 
+  memset(&s, 0, sizeof(s));
   s.p.Read = ReadByte;
   s.inStream = inStream;
   s.begin = s.end = s.cur = NULL;
@@ -131,8 +187,15 @@ static SRes SzDecodePpmd(CSzCoderInfo *coder, UInt64 inSize, ILookInStream *inSt
       }
       if (i != outSize)
         res = (s.res != SZ_OK ? s.res : SZ_ERROR_DATA);
-      else if (s.processed + (s.cur - s.begin) != inSize || !Ppmd7z_RangeDec_IsFinishedOK(&rc))
-        res = SZ_ERROR_DATA;
+      else
+      {
+        size_t buffered;
+        if (!SzPpmdInputWindowSize(s.begin, s.cur, s.end, &buffered) ||
+            !SzPpmdInputAccountingAllowed(s.processed, buffered, inSize) ||
+            s.processed + (UInt64)buffered != inSize ||
+            !Ppmd7z_RangeDec_IsFinishedOK(&rc))
+          res = SZ_ERROR_DATA;
+      }
     }
   }
   Ppmd7_Free(&ppmd, allocMain);
@@ -168,6 +231,10 @@ static SRes SzDecodeLzma(CSzCoderInfo *coder, UInt64 inSize, ILookInStream *inSt
       SizeT inProcessed = (SizeT)lookahead, dicPos = state.dicPos;
       ELzmaStatus status;
       res = LzmaDec_DecodeToDic(&state, outSize, inBuf, &inProcessed, LZMA_FINISH_END, &status);
+      if (!SzDecoderInputProgressAllowed(inSize, lookahead, (size_t)inProcessed)) {
+        res = SZ_ERROR_DATA;
+        break;
+      }
       lookahead -= inProcessed;
       inSize -= inProcessed;
       if (res != SZ_OK)
@@ -218,6 +285,10 @@ static SRes SzDecodeLzma2(CSzCoderInfo *coder, UInt64 inSize, ILookInStream *inS
       SizeT inProcessed = (SizeT)lookahead, dicPos = state.decoder.dicPos;
       ELzmaStatus status;
       res = Lzma2Dec_DecodeToDic(&state, outSize, inBuf, &inProcessed, LZMA_FINISH_END, &status);
+      if (!SzDecoderInputProgressAllowed(inSize, lookahead, (size_t)inProcessed)) {
+        res = SZ_ERROR_DATA;
+        break;
+      }
       lookahead -= inProcessed;
       inSize -= inProcessed;
       if (res != SZ_OK)
@@ -250,6 +321,8 @@ static SRes SzDecodeCopy(UInt64 inSize, ILookInStream *inStream, Byte *outBuffer
     RINOK(inStream->Look((void *)inStream, (const void **)&inBuf, &curSize));
     if (curSize == 0)
       return SZ_ERROR_INPUT_EOF;
+    if (!SzDecoderInputProgressAllowed(inSize, curSize, curSize) || inBuf == NULL)
+      return SZ_ERROR_DATA;
     memcpy(outBuffer, inBuf, curSize);
     outBuffer += curSize;
     inSize -= curSize;
@@ -265,6 +338,11 @@ static SRes SzStreamWrite(ISeqOutStream *outStream, const Byte *data, size_t siz
   return outStream->Write(outStream, data, size) == size ? SZ_OK : SZ_ERROR_WRITE;
 }
 
+/* Bound decompressor work between output/progress callbacks. The dictionary
+   remains fully allocated for codec semantics, but no decode step may produce
+   more than this window before the caller can enforce its deadline. */
+#define SZ_DECODE_OUTPUT_WINDOW_SIZE (1 << 18)
+
 static SRes SzDecodeCopyToStream(UInt64 inSize, ILookInStream *inStream, ISeqOutStream *outStream)
 {
   while (inSize > 0) {
@@ -275,6 +353,8 @@ static SRes SzDecodeCopyToStream(UInt64 inSize, ILookInStream *inStream, ISeqOut
     RINOK(inStream->Look((void *)inStream, &inBuf, &curSize));
     if (!curSize)
       return SZ_ERROR_INPUT_EOF;
+    if (!SzDecoderInputProgressAllowed(inSize, curSize, curSize) || inBuf == NULL)
+      return SZ_ERROR_DATA;
     RINOK(SzStreamWrite(outStream, (const Byte *)inBuf, curSize));
     inSize -= curSize;
     RINOK(inStream->Skip((void *)inStream, curSize));
@@ -311,7 +391,7 @@ static SRes SzDecodeLzmaToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt6
     const void *inBuf;
     size_t lookahead = (1 << 18);
     size_t oldPos, inProcessed;
-    SizeT produced;
+    SizeT dicLimit, outputWindow, produced;
     ELzmaStatus status;
     ELzmaFinishMode finishMode;
 
@@ -329,10 +409,24 @@ static SRes SzDecodeLzmaToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt6
       goto done;
     }
     oldPos = state.dicPos;
-    finishMode = remaining <= state.dicBufSize - state.dicPos ? LZMA_FINISH_END : LZMA_FINISH_ANY;
+    outputWindow = state.dicBufSize - state.dicPos;
+    if (outputWindow > SZ_DECODE_OUTPUT_WINDOW_SIZE)
+      outputWindow = SZ_DECODE_OUTPUT_WINDOW_SIZE;
+    if ((UInt64)outputWindow > remaining)
+      outputWindow = (SizeT)remaining;
+    if (outputWindow == 0) {
+      res = SZ_ERROR_DATA;
+      goto done;
+    }
+    dicLimit = state.dicPos + outputWindow;
+    finishMode = remaining <= outputWindow ? LZMA_FINISH_END : LZMA_FINISH_ANY;
     inProcessed = lookahead;
-    res = LzmaDec_DecodeToDic(&state, state.dicBufSize, (const Byte *)inBuf,
+    res = LzmaDec_DecodeToDic(&state, dicLimit, (const Byte *)inBuf,
                               &inProcessed, finishMode, &status);
+    if (!SzDecoderInputProgressAllowed(inSize, lookahead, inProcessed)) {
+      res = SZ_ERROR_DATA;
+      goto done;
+    }
     if (inProcessed) {
       res = inStream->Skip((void *)inStream, inProcessed);
       if (res != SZ_OK)
@@ -406,7 +500,7 @@ static SRes SzDecodeLzma2ToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt
     const void *inBuf;
     size_t lookahead = (1 << 18);
     size_t oldPos, inProcessed;
-    SizeT produced;
+    SizeT dicLimit, outputWindow, produced;
     ELzmaStatus status;
     ELzmaFinishMode finishMode;
 
@@ -424,10 +518,24 @@ static SRes SzDecodeLzma2ToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt
       goto done;
     }
     oldPos = state.decoder.dicPos;
-    finishMode = remaining <= state.decoder.dicBufSize - state.decoder.dicPos ? LZMA_FINISH_END : LZMA_FINISH_ANY;
+    outputWindow = state.decoder.dicBufSize - state.decoder.dicPos;
+    if (outputWindow > SZ_DECODE_OUTPUT_WINDOW_SIZE)
+      outputWindow = SZ_DECODE_OUTPUT_WINDOW_SIZE;
+    if ((UInt64)outputWindow > remaining)
+      outputWindow = (SizeT)remaining;
+    if (outputWindow == 0) {
+      res = SZ_ERROR_DATA;
+      goto done;
+    }
+    dicLimit = state.decoder.dicPos + outputWindow;
+    finishMode = remaining <= outputWindow ? LZMA_FINISH_END : LZMA_FINISH_ANY;
     inProcessed = lookahead;
-    res = Lzma2Dec_DecodeToDic(&state, state.decoder.dicBufSize, (const Byte *)inBuf,
+    res = Lzma2Dec_DecodeToDic(&state, dicLimit, (const Byte *)inBuf,
                                &inProcessed, finishMode, &status);
+    if (!SzDecoderInputProgressAllowed(inSize, lookahead, inProcessed)) {
+      res = SZ_ERROR_DATA;
+      goto done;
+    }
     if (inProcessed) {
       res = inStream->Skip((void *)inStream, inProcessed);
       if (res != SZ_OK)
@@ -479,6 +587,7 @@ static SRes SzDecodePpmdToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt6
 
   if (outSize == 0)
     return SZ_OK;
+  memset(&s, 0, sizeof(s));
   s.p.Read = ReadByte;
   s.inStream = inStream;
   s.begin = s.end = s.cur = NULL;
@@ -522,9 +631,15 @@ static SRes SzDecodePpmdToStream(const CSzCoderInfo *coder, UInt64 inSize, UInt6
         remaining -= count;
       }
     }
-    if (res == SZ_OK && remaining == 0 &&
-        (s.processed + (s.cur - s.begin) != inSize || !Ppmd7z_RangeDec_IsFinishedOK(&rc)))
-      res = SZ_ERROR_DATA;
+    if (res == SZ_OK && remaining == 0)
+    {
+      size_t buffered;
+      if (!SzPpmdInputWindowSize(s.begin, s.cur, s.end, &buffered) ||
+          !SzPpmdInputAccountingAllowed(s.processed, buffered, inSize) ||
+          s.processed + (UInt64)buffered != inSize ||
+          !Ppmd7z_RangeDec_IsFinishedOK(&rc))
+        res = SZ_ERROR_DATA;
+    }
   }
   Ppmd7_Free(&ppmd, allocMain);
   return res;
@@ -615,13 +730,24 @@ static SRes CheckSupportedFolder(const CSzFolder *f)
   return SZ_ERROR_UNSUPPORTED;
 }
 
-static UInt64 GetSum(const UInt64 *values, UInt32 index)
+static SRes SzPackStreamPosition(const UInt64 *packSizes, UInt32 packIndex,
+    UInt64 startPos, UInt64 *position)
 {
-  UInt64 sum = 0;
+  UInt64 offset = 0;
   UInt32 i;
-  for (i = 0; i < index; i++)
-    sum += values[i];
-  return sum;
+
+  if (packSizes == 0 || position == 0)
+    return SZ_ERROR_PARAM;
+  for (i = 0; i < packIndex; i++)
+  {
+    if ((UInt64)-1 - offset < packSizes[i])
+      return SZ_ERROR_DATA;
+    offset += packSizes[i];
+  }
+  if ((UInt64)-1 - startPos < offset)
+    return SZ_ERROR_DATA;
+  *position = startPos + offset;
+  return SZ_OK;
 }
 
 #define CASE_BRA_CONV(isa) case k_ ## isa: isa ## _Convert(outBuffer, outSize, 0, 0); break;
@@ -645,7 +771,7 @@ static SRes SzFolder_Decode2(const CSzFolder *folder, const UInt64 *packSizes,
     if (IS_MAIN_METHOD((UInt32)coder->MethodID))
     {
       UInt32 si = 0;
-      UInt64 offset;
+      UInt64 packPosition;
       UInt64 inSize;
       Byte *outBufCur = outBuffer;
       SizeT outSizeCur = outSize;
@@ -678,9 +804,9 @@ static SRes SzFolder_Decode2(const CSzFolder *folder, const UInt64 *packSizes,
       }
       if (!packSizes)
         return SZ_ERROR_FAIL;
-      offset = GetSum(packSizes, si);
       inSize = packSizes[si];
-      RINOK(LookInStream_SeekTo(inStream, startPos + offset));
+      RINOK(SzPackStreamPosition(packSizes, si, startPos, &packPosition));
+      RINOK(LookInStream_SeekTo(inStream, packPosition));
 
       if (coder->MethodID == k_Copy)
       {
@@ -707,12 +833,13 @@ static SRes SzFolder_Decode2(const CSzFolder *folder, const UInt64 *packSizes,
     }
     else if (coder->MethodID == k_BCJ2)
     {
-      UInt64 offset = GetSum(packSizes, 1);
+      UInt64 packPosition;
       UInt64 s3Size = packSizes[1];
       SRes res;
       if (ci != 3)
         return SZ_ERROR_UNSUPPORTED;
-      RINOK(LookInStream_SeekTo(inStream, startPos + offset));
+      RINOK(SzPackStreamPosition(packSizes, 1, startPos, &packPosition));
+      RINOK(LookInStream_SeekTo(inStream, packPosition));
       tempSizes[2] = (SizeT)s3Size;
       if (tempSizes[2] != s3Size)
         return SZ_ERROR_MEM;
@@ -781,6 +908,35 @@ static size_t SzCrcOutStream_Write(void *pp, const void *data, size_t size)
     p->crc = CrcUpdate(p->crc, data, written);
     p->written += written;
   }
+  return written;
+}
+
+typedef struct
+{
+  ISeqOutStream s;
+  ISeqOutStream *downstream;
+  ISzBcj2TempStreams *provider;
+  SRes status;
+} CSzProgressOutStream;
+
+static size_t SzProgressOutStream_Write(void *pp, const void *data,
+    size_t size)
+{
+  CSzProgressOutStream *p = (CSzProgressOutStream *)pp;
+  size_t written;
+
+  if (p == 0 || p->downstream == 0 || p->provider == 0 ||
+      p->provider->Checkpoint == 0 || p->status != SZ_OK)
+    return 0;
+  p->status = p->provider->Checkpoint(p->provider->opaque);
+  if (p->status != SZ_OK)
+    return 0;
+  written = p->downstream->Write(p->downstream, data, size);
+  if (written != size)
+    return written;
+  p->status = p->provider->Checkpoint(p->provider->opaque);
+  if (p->status != SZ_OK)
+    return 0;
   return written;
 }
 
@@ -907,11 +1063,39 @@ static SRes SzBranchOutStream_Finish(CSzBranchOutStream *p)
   return SZ_OK;
 }
 
-SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
-    ILookInStream *inStream, UInt64 startPos,
+static SRes SzDecodeMainCoderToStream(const CSzCoderInfo *coder,
+    UInt64 inSize, UInt64 outSize, ILookInStream *inStream,
     ISeqOutStream *outStream, ISzAlloc *allocMain)
 {
+  switch ((UInt32)coder->MethodID)
+  {
+    case k_Copy:
+      if (inSize != outSize)
+        return SZ_ERROR_DATA;
+      return SzDecodeCopyToStream(inSize, inStream, outStream);
+    case k_LZMA:
+      return SzDecodeLzmaToStream((CSzCoderInfo *)coder, inSize, outSize,
+          inStream, outStream, allocMain);
+    case k_LZMA2:
+      return SzDecodeLzma2ToStream((CSzCoderInfo *)coder, inSize, outSize,
+          inStream, outStream, allocMain);
+#ifdef _7ZIP_PPMD_SUPPPORT
+    case k_PPMD:
+      return SzDecodePpmdToStream((CSzCoderInfo *)coder, inSize, outSize,
+          inStream, outStream, allocMain);
+#endif
+    default:
+      return SZ_ERROR_UNSUPPORTED;
+  }
+}
+
+SRes SzFolder_DecodeToStreamEx(const CSzFolder *folder, const UInt64 *packSizes,
+    ILookInStream *inStream, UInt64 startPos,
+    ISeqOutStream *outStream, ISzAlloc *allocMain,
+    ISzBcj2TempStreams *tempStreams)
+{
   CSzCrcOutStream crcStream;
+  CSzProgressOutStream progressStream;
   CSzBranchOutStream branchStream;
   ISeqOutStream *target = outStream;
   Byte *branchBuffer = NULL;
@@ -920,8 +1104,8 @@ SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
 
   if (!folder || !packSizes || !inStream || !outStream)
     return SZ_ERROR_PARAM;
-  if ((folder->NumCoders != 1 && folder->NumCoders != 2) ||
-      folder->NumPackStreams != 1)
+  if (folder->NumCoders != 1 && folder->NumCoders != 2 &&
+      folder->NumCoders != 4)
     return SZ_ERROR_UNSUPPORTED;
   res = CheckSupportedFolder(folder);
   if (res != SZ_OK)
@@ -933,6 +1117,18 @@ SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
   crcStream.downstream = outStream;
   crcStream.crc     = CRC_INIT_VAL;
   target            = &crcStream.s;
+
+  memset(&progressStream, 0, sizeof(progressStream));
+  if (tempStreams != 0 && tempStreams->Checkpoint != 0)
+  {
+    progressStream.s.Write = SzProgressOutStream_Write;
+    progressStream.downstream = target;
+    progressStream.provider = tempStreams;
+    progressStream.status = tempStreams->Checkpoint(tempStreams->opaque);
+    if (progressStream.status != SZ_OK)
+      return progressStream.status;
+    target = &progressStream.s;
+  }
 
   memset(&branchStream, 0, sizeof(branchStream));
   if (folder->NumCoders == 2) {
@@ -948,36 +1144,109 @@ SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
     target = &branchStream.s;
   }
 
-  res = LookInStream_SeekTo(inStream, startPos);
-  if (res != SZ_OK)
-    goto done;
-  switch ((UInt32)folder->Coders[0].MethodID) {
-    case k_Copy:
-      if (packSizes[0] != outSize)
-        res = SZ_ERROR_DATA;
-      else
-        res = SzDecodeCopyToStream(packSizes[0], inStream, target);
-      break;
-    case k_LZMA:
-      res = SzDecodeLzmaToStream(&folder->Coders[0], packSizes[0], outSize,
-                                 inStream, target, allocMain);
-      break;
-    case k_LZMA2:
-      res = SzDecodeLzma2ToStream(&folder->Coders[0], packSizes[0], outSize,
-                                  inStream, target, allocMain);
-      break;
-#ifdef _7ZIP_PPMD_SUPPPORT
-    case k_PPMD:
-      res = SzDecodePpmdToStream(&folder->Coders[0], packSizes[0], outSize,
-                                 inStream, target, allocMain);
-      break;
-#endif
-    default:
+  if (folder->NumCoders == 4)
+  {
+    static const UInt32 packIndices[2] = { 3, 2 };
+    static const UInt32 inputIndices[2] = { 2, 1 };
+    ISeqInStream *bcj2Inputs[4] = { 0, 0, 0, 0 };
+    UInt64 bcj2Sizes[4] = { 0, 0, 0, 0 };
+    CBcj2MainOutStream *bcj2 = 0;
+    UInt32 ci;
+
+    if (tempStreams == 0 || tempStreams->Create == 0 ||
+        tempStreams->Finish == 0)
+    {
       res = SZ_ERROR_UNSUPPORTED;
-      break;
+      goto verify;
+    }
+
+    for (ci = 0; ci < 2; ci++)
+    {
+      UInt32 inputIndex = inputIndices[ci];
+      UInt32 packIndex = packIndices[ci];
+      ISeqOutStream *scratchOut = 0;
+      UInt64 packPosition;
+
+      bcj2Sizes[inputIndex] = folder->UnpackSizes[ci];
+      res = tempStreams->Create(tempStreams->opaque, inputIndex,
+          bcj2Sizes[inputIndex], &scratchOut);
+      if (res != SZ_OK)
+        goto verify;
+      res = SzPackStreamPosition(packSizes, packIndex, startPos,
+          &packPosition);
+      if (res != SZ_OK)
+        goto verify;
+      res = LookInStream_SeekTo(inStream, packPosition);
+      if (res != SZ_OK)
+        goto verify;
+      res = SzDecodeMainCoderToStream(&folder->Coders[ci],
+          packSizes[packIndex], bcj2Sizes[inputIndex], inStream,
+          scratchOut, allocMain);
+      if (res != SZ_OK)
+        goto verify;
+      res = tempStreams->Finish(tempStreams->opaque, inputIndex,
+          &bcj2Inputs[inputIndex]);
+      if (res != SZ_OK)
+        goto verify;
+    }
+
+    bcj2Sizes[3] = packSizes[1];
+    {
+      ISeqOutStream *scratchOut = 0;
+      UInt64 packPosition;
+      res = tempStreams->Create(tempStreams->opaque, 3, bcj2Sizes[3],
+          &scratchOut);
+      if (res != SZ_OK)
+        goto verify;
+      res = SzPackStreamPosition(packSizes, 1, startPos, &packPosition);
+      if (res != SZ_OK)
+        goto verify;
+      res = LookInStream_SeekTo(inStream, packPosition);
+      if (res != SZ_OK)
+        goto verify;
+      res = SzDecodeCopyToStream(packSizes[1], inStream, scratchOut);
+      if (res != SZ_OK)
+        goto verify;
+      res = tempStreams->Finish(tempStreams->opaque, 3, &bcj2Inputs[3]);
+      if (res != SZ_OK)
+        goto verify;
+    }
+
+    bcj2Sizes[0] = folder->UnpackSizes[2];
+    res = Bcj2MainOutStream_Create(&bcj2, bcj2Inputs, bcj2Sizes,
+        outSize, target, allocMain);
+    if (res == SZ_OK)
+    {
+      UInt64 packPosition;
+      res = SzPackStreamPosition(packSizes, 0, startPos, &packPosition);
+      if (res == SZ_OK)
+        res = LookInStream_SeekTo(inStream, packPosition);
+      if (res == SZ_OK)
+        res = SzDecodeMainCoderToStream(&folder->Coders[2], packSizes[0],
+            bcj2Sizes[0], inStream, Bcj2MainOutStream_GetStream(bcj2),
+            allocMain);
+      {
+        SRes finishRes = Bcj2MainOutStream_Finish(bcj2);
+        if (finishRes != SZ_OK && (res == SZ_OK || res == SZ_ERROR_WRITE))
+          res = finishRes;
+      }
+    }
+    Bcj2MainOutStream_Free(bcj2, allocMain);
   }
-  if (res == SZ_OK && folder->NumCoders == 2)
-    res = SzBranchOutStream_Finish(&branchStream);
+  else
+  {
+    res = LookInStream_SeekTo(inStream, startPos);
+    if (res == SZ_OK)
+      res = SzDecodeMainCoderToStream(&folder->Coders[0], packSizes[0],
+          outSize, inStream, target, allocMain);
+    if (res == SZ_OK && folder->NumCoders == 2)
+      res = SzBranchOutStream_Finish(&branchStream);
+  }
+
+verify:
+  if (progressStream.status != SZ_OK &&
+      (res == SZ_OK || res == SZ_ERROR_WRITE))
+    res = progressStream.status;
   if (res == SZ_OK) {
     if (crcStream.written != outSize)
       res = SZ_ERROR_DATA;
@@ -985,7 +1254,14 @@ SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
       res = SZ_ERROR_CRC;
   }
 
-done:
   IAlloc_Free(allocMain, branchBuffer);
   return res;
+}
+
+SRes SzFolder_DecodeToStream(const CSzFolder *folder, const UInt64 *packSizes,
+    ILookInStream *inStream, UInt64 startPos,
+    ISeqOutStream *outStream, ISzAlloc *allocMain)
+{
+  return SzFolder_DecodeToStreamEx(folder, packSizes, inStream, startPos,
+      outStream, allocMain, 0);
 }

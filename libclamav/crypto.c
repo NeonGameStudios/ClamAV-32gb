@@ -623,14 +623,31 @@ extern cl_error_t cl_hash_file_fd_ex(
         goto done;
     }
 
-#ifndef _WIN32
-    if (fstat(fd, &sb) < 0) {
+    if (FSTAT(fd, &sb) < 0) {
         cli_errmsg("cl_hash_data_ex: Failed to stat file descriptor %d: %s\n", fd, cl_strerror(CL_ESTAT));
         status = CL_ESTAT;
         goto done;
     }
 
+    if (sb.st_size < 0 || (uintmax_t)sb.st_size > (uintmax_t)SIZE_MAX) {
+        cli_errmsg("cl_hash_data_ex: File size is not representable\n");
+        status = CL_EREAD;
+        goto done;
+    }
+
+    if ((uintmax_t)offset > (uintmax_t)sb.st_size) {
+        cli_errmsg("cl_hash_data_ex: Offset %zu is outside the file\n", offset);
+        status = CL_ESEEK;
+        goto done;
+    }
+
+    if (length == 0)
+        length = (size_t)sb.st_size - offset;
+
+#ifndef _WIN32
     blocksize = sb.st_blksize;
+#else
+    blocksize = 8192;
 #endif
 
     block = (uint8_t *)malloc(blocksize);
@@ -750,6 +767,12 @@ extern cl_error_t cl_hash_file_fd_ex(
         }
 #endif
     } while (true);
+
+    if (byte_read != length) {
+        cli_errmsg("cl_hash_data_ex: Requested %zu bytes but read %zu\n", length, byte_read);
+        status = CL_EREAD;
+        goto done;
+    }
 
     if (!EVP_DigestFinal_ex(ctx, new_hash, &hash_len_final)) {
         cli_errmsg("cl_hash_data_ex: Failed to finalize digest context\n");
@@ -1285,7 +1308,10 @@ int cl_verify_signature_hash_x509_keyfile(char *x509path, const char *alg, unsig
         return -1;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        X509_free(x509);
+        return -1;
+    }
 
     res = cl_verify_signature_hash_x509(x509, alg, sig, siglen, digest);
 
@@ -1311,7 +1337,10 @@ int cl_verify_signature_fd_x509_keyfile(char *x509path, const char *alg, unsigne
         return -1;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        X509_free(x509);
+        return -1;
+    }
 
     res = cl_verify_signature_fd_x509(x509, alg, sig, siglen, fd);
 
@@ -1337,7 +1366,10 @@ int cl_verify_signature_x509_keyfile(char *x509path, const char *alg, unsigned c
         return -1;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        X509_free(x509);
+        return -1;
+    }
 
     res = cl_verify_signature_x509(x509, alg, sig, siglen, data, datalen, decode);
 
@@ -1411,7 +1443,10 @@ unsigned char *cl_sign_data_keyfile(char *keypath, const char *alg, unsigned cha
         return NULL;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        EVP_PKEY_free(pkey);
+        return NULL;
+    }
 
     res = cl_sign_data(pkey, alg, hash, olen, encode);
 
@@ -1512,7 +1547,10 @@ EVP_PKEY *cl_get_pkey_file(char *keypath)
         return NULL;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        EVP_PKEY_free(pkey);
+        return NULL;
+    }
 
     return pkey;
 }
@@ -1536,68 +1574,97 @@ int cl_validate_certificate_chain_ts_dir(char *tsdir, char *certpath)
 {
     char **authorities = NULL, **t;
     size_t nauths      = 0;
-    int res;
+    size_t tsdir_len;
+    size_t path_sep_len;
+    int res = -1;
     DIR *dp;
     struct dirent *dirent;
+
+    if (!tsdir || !certpath)
+        return -1;
+
+    tsdir_len    = strlen(tsdir);
+    path_sep_len = strlen(PATHSEP);
 
     dp = opendir(tsdir);
     if (!(dp))
         return CL_EOPEN;
 
-    while ((dirent = readdir(dp))) {
+    for (;;) {
+        size_t entry_len;
+        size_t path_len;
+
+        errno  = 0;
+        dirent = readdir(dp);
+        if (!dirent) {
+            if (errno != 0)
+                goto done;
+            break;
+        }
+
         if (dirent->d_name[0] == '.')
             continue;
 
         if (!cli_strbcasestr(dirent->d_name, ".crt"))
             continue;
 
-        t = (char **)realloc(authorities, sizeof(char **) * (nauths + 1));
-        if (!(t)) {
-            if (nauths) {
-                while (nauths > 0)
-                    free(authorities[--nauths]);
-                free(authorities);
-            }
+        entry_len = strlen(dirent->d_name);
+        if (tsdir_len > SIZE_MAX - path_sep_len)
+            goto done;
 
-            closedir(dp);
-            return -1;
+        path_len = tsdir_len + path_sep_len;
+        if (entry_len > SIZE_MAX - path_len)
+            goto done;
+
+        path_len += entry_len;
+        if (path_len == SIZE_MAX || nauths == SIZE_MAX ||
+            nauths + 1 > SIZE_MAX / sizeof(*authorities))
+            goto done;
+
+        t = (char **)realloc(authorities, sizeof(*authorities) * (nauths + 1));
+        if (!(t)) {
+            goto done;
         }
 
         authorities         = t;
-        authorities[nauths] = (char *)malloc(strlen(tsdir) + strlen(dirent->d_name) + 2);
+        authorities[nauths] = (char *)malloc(path_len + 1);
         if (!authorities[nauths]) {
-            if (nauths) {
-                while (nauths > 0)
-                    free(authorities[nauths--]);
-                free(authorities[0]);
-            }
-
-            free(authorities);
-            closedir(dp);
-            return -1;
+            goto done;
         }
 
-        sprintf(authorities[nauths], "%s" PATHSEP "%s", tsdir, dirent->d_name);
+        memcpy(authorities[nauths], tsdir, tsdir_len);
+        memcpy(authorities[nauths] + tsdir_len, PATHSEP, path_sep_len);
+        memcpy(authorities[nauths] + tsdir_len + path_sep_len, dirent->d_name, entry_len + 1);
         nauths++;
     }
 
-    closedir(dp);
+    res = closedir(dp);
+    dp  = NULL;
+    if (res != 0) {
+        res = -1;
+        goto done;
+    }
+    res = 0;
 
-    t = (char **)realloc(authorities, sizeof(char **) * (nauths + 1));
+    if (nauths == SIZE_MAX || nauths + 1 > SIZE_MAX / sizeof(*authorities))
+        goto done;
+
+    t = (char **)realloc(authorities, sizeof(*authorities) * (nauths + 1));
     if (!(t)) {
-        if (nauths) {
-            while (nauths > 0)
-                free(authorities[--nauths]);
-            free(authorities);
-        }
-
-        return -1;
+        goto done;
     }
 
     authorities         = t;
     authorities[nauths] = NULL;
 
     res = cl_validate_certificate_chain(authorities, NULL, certpath);
+
+done:
+    if (dp != NULL) {
+        if (closedir(dp) != 0)
+            res = -1;
+        dp = NULL;
+    }
 
     while (nauths > 0)
         free(authorities[--nauths]);
@@ -1825,7 +1892,11 @@ X509_CRL *cl_load_crl(const char *file)
 
     x = PEM_read_X509_CRL(fp, NULL, NULL, NULL);
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        if (x != NULL)
+            X509_CRL_free(x);
+        return NULL;
+    }
 
     if ((x)) {
         const ASN1_TIME *tme;

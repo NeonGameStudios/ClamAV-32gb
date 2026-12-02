@@ -33,13 +33,20 @@ from files.
 
 #include <yara_arena.h>
 #include "yara_clam.h"
+
+#ifndef REAL_YARA
+#define REAL_YARA 0
+#endif
+
 #if REAL_YARA
 #include <yara/mem.h>
 #include <yara/error.h>
 #include <yara/limits.h>
 #endif
 
+#if REAL_YARA
 #define ARENA_FILE_VERSION      3
+#endif
 
 
 #pragma pack(push)
@@ -59,6 +66,37 @@ typedef struct _ARENA_FILE_HEADER
 #define free_space(page) \
     ((page)->size - (page)->used)
 
+static void _yr_arena_rollback_relocations(
+    YR_ARENA_PAGE* page,
+    YR_RELOC* old_head,
+    YR_RELOC* old_tail)
+{
+  YR_RELOC* reloc;
+  YR_RELOC* next_reloc;
+
+  if (page == NULL)
+    return;
+
+  if (old_tail != NULL)
+  {
+    reloc = old_tail->next;
+    old_tail->next = NULL;
+  }
+  else
+  {
+    reloc = page->reloc_list_head;
+    page->reloc_list_head = old_head;
+  }
+  page->reloc_list_tail = old_tail;
+
+  while (reloc != NULL)
+  {
+    next_reloc = reloc->next;
+    yr_free(reloc);
+    reloc = next_reloc;
+  }
+}
+
 
 //
 // _yr_arena_new_page
@@ -72,10 +110,13 @@ typedef struct _ARENA_FILE_HEADER
 //    A pointer to the newly created YR_ARENA_PAGE structure
 //
 
-YR_ARENA_PAGE* _yr_arena_new_page(
+static YR_ARENA_PAGE* _yr_arena_new_page(
     size_t size)
 {
   YR_ARENA_PAGE* new_page;
+
+  if (size == 0)
+    return NULL;
 
   new_page = (YR_ARENA_PAGE*) yr_malloc(sizeof(YR_ARENA_PAGE));
 
@@ -115,11 +156,14 @@ YR_ARENA_PAGE* _yr_arena_new_page(
 //    resides.
 //
 
-YR_ARENA_PAGE* _yr_arena_page_for_address(
+static YR_ARENA_PAGE* _yr_arena_page_for_address(
     YR_ARENA* arena,
     void* address)
 {
   YR_ARENA_PAGE* page;
+
+  if (arena == NULL || address == NULL)
+    return NULL;
 
   // Most of the times this function is called with an address within
   // the current page, let's check the current page first to avoid
@@ -160,7 +204,7 @@ YR_ARENA_PAGE* _yr_arena_page_for_address(
 //    ERROR_SUCCESS if succeed or the corresponding error code otherwise.
 //
 
-int _yr_arena_make_relocatable(
+static int _yr_arena_make_relocatable(
     YR_ARENA* arena,
     void* base,
     va_list offsets)
@@ -170,26 +214,40 @@ int _yr_arena_make_relocatable(
 
   size_t offset;
   size_t base_offset;
+  YR_RELOC* old_head;
+  YR_RELOC* old_tail;
 
   int result = ERROR_SUCCESS;
 
   page = _yr_arena_page_for_address(arena, base);
 
-  assert(page != NULL);
+  if (page == NULL)
+    return ERROR_INVALID_ARGUMENT;
 
-  base_offset = (uint8_t*) base - page->address;
+  old_head = page->reloc_list_head;
+  old_tail = page->reloc_list_tail;
+  base_offset = (size_t)((uint8_t*)base - page->address);
   offset = va_arg(offsets, size_t);
 
   while (offset != EOL)
   {
-    assert(base_offset + offset <= page->used - sizeof(int64_t));
+    if (base_offset > page->used || page->used - base_offset < sizeof(int64_t) ||
+        offset > page->used - base_offset - sizeof(int64_t) ||
+        base_offset > INT32_MAX || offset > (size_t)INT32_MAX - base_offset)
+    {
+      _yr_arena_rollback_relocations(page, old_head, old_tail);
+      return ERROR_INVALID_FORMAT;
+    }
 
     reloc = yr_malloc(sizeof(YR_RELOC));
 
     if (reloc == NULL)
+    {
+      _yr_arena_rollback_relocations(page, old_head, old_tail);
       return ERROR_INSUFICIENT_MEMORY;
+    }
 
-    reloc->offset = base_offset + offset;
+    reloc->offset = (int32_t)(base_offset + offset);
     reloc->next = NULL;
 
     if (page->reloc_list_head == NULL)
@@ -229,7 +287,12 @@ int yr_arena_create(
   YR_ARENA* new_arena;
   YR_ARENA_PAGE* new_page;
 
+  if (arena == NULL)
+    return ERROR_INVALID_ARGUMENT;
   *arena = NULL;
+  if (initial_size == 0)
+    return ERROR_INVALID_ARGUMENT;
+
   new_arena = (YR_ARENA*) yr_malloc(sizeof(YR_ARENA));
 
   if (new_arena == NULL)
@@ -272,6 +335,9 @@ void yr_arena_destroy(
   YR_ARENA_PAGE* page;
   YR_ARENA_PAGE* next_page;
 
+  if (arena == NULL)
+    return;
+
   page = arena->page_list_head;
 
   while(page != NULL)
@@ -311,6 +377,9 @@ void yr_arena_destroy(
 void* yr_arena_base_address(
   YR_ARENA* arena)
 {
+  if (arena == NULL || arena->page_list_head == NULL)
+    return NULL;
+
   return arena->page_list_head->address;
 }
 
@@ -340,44 +409,30 @@ void* yr_arena_next_address(
   size_t offset)
 {
   YR_ARENA_PAGE* page;
+  size_t address_offset;
 
   page = _yr_arena_page_for_address(arena, address);
 
-  assert(page != NULL);
+  if (page == NULL)
+    return NULL;
 
-  if ((uint8_t*) address + offset >= page->address &&
-      (uint8_t*) address + offset < page->address + page->used)
-  {
-    return (uint8_t*) address + offset;
-  }
+  address_offset = (size_t)((uint8_t*)address - page->address);
+  if (address_offset >= page->used)
+    return NULL;
 
-  if (offset > 0)
+  if (offset < page->used - address_offset)
+    return page->address + address_offset + offset;
+
+  offset -= page->used - address_offset;
+  page = page->next;
+
+  while (page != NULL)
   {
-    offset -= page->address + page->used - (uint8_t*) address;
+    if (offset < page->used)
+      return page->address + offset;
+
+    offset -= page->used;
     page = page->next;
-
-    while (page != NULL)
-    {
-      if (offset < page->used)
-        return page->address + offset;
-
-      offset -= page->used;
-      page = page->next;
-    }
-  }
-  else
-  {
-    offset += page->used;
-    page = page->prev;
-
-    while (page != NULL)
-    {
-      if (offset < page->used)
-        return page->address + page->used + offset;
-
-      offset += page->used;
-      page = page->prev;
-    }
   }
 
   return NULL;
@@ -407,14 +462,37 @@ int yr_arena_coalesce(
 
   uint8_t** reloc_address;
   uint8_t* reloc_target;
-  int total_size = 0;
+  size_t total_size = 0;
+  size_t page_offset = 0;
+
+  if (arena == NULL || arena->page_list_head == NULL)
+    return ERROR_INVALID_ARGUMENT;
 
   page = arena->page_list_head;
 
   while(page != NULL)
   {
+    if (page->used > page->size || page->used > SIZE_MAX - total_size)
+      return ERROR_INVALID_FORMAT;
+
+    reloc = page->reloc_list_head;
+    while (reloc != NULL)
+    {
+      if (reloc->offset < 0 || page_offset > (size_t)INT32_MAX ||
+          (size_t)reloc->offset > (size_t)INT32_MAX - page_offset)
+        return ERROR_INVALID_FORMAT;
+      reloc = reloc->next;
+    }
+
     total_size += page->used;
+    page_offset = total_size;
     page = page->next;
+  }
+
+  if (total_size == 0)
+  {
+    arena->flags |= ARENA_FLAGS_COALESCED;
+    return ERROR_SUCCESS;
   }
 
   // Create a new page that will contain the entire arena.
@@ -435,7 +513,7 @@ int yr_arena_coalesce(
 
     while(reloc != NULL)
     {
-      reloc->offset += big_page->used;
+      reloc->offset += (int32_t)big_page->used;
       reloc = reloc->next;
     }
 
@@ -512,6 +590,11 @@ int yr_arena_reserve_memory(
   size_t new_page_size;
   void* new_page_address;
 
+  if (arena == NULL || arena->current_page == NULL)
+    return ERROR_INVALID_ARGUMENT;
+  if (arena->current_page->used > arena->current_page->size)
+    return ERROR_INVALID_FORMAT;
+
   if (size > free_space(arena->current_page))
   {
     if (arena->flags & ARENA_FLAGS_FIXED_SIZE)
@@ -520,10 +603,19 @@ int yr_arena_reserve_memory(
     // Requested space is bigger than current page's empty space,
     // lets calculate the size for a new page.
 
-    new_page_size = arena->current_page->size * 2;
+    new_page_size = arena->current_page->size;
+    if (new_page_size == 0)
+      new_page_size = 1;
 
     while (new_page_size < size)
+    {
+      if (new_page_size > SIZE_MAX / 2)
+      {
+        new_page_size = size;
+        break;
+      }
       new_page_size *= 2;
+    }
 
     if (arena->current_page->used == 0)
     {
@@ -576,7 +668,15 @@ int yr_arena_allocate_memory(
     size_t size,
     void** allocated_memory)
 {
-  FAIL_ON_ERROR(yr_arena_reserve_memory(arena, size));
+  int result;
+
+  if (allocated_memory == NULL)
+    return ERROR_INVALID_ARGUMENT;
+
+  *allocated_memory = NULL;
+  result = yr_arena_reserve_memory(arena, size);
+  if (result != ERROR_SUCCESS)
+    return result;
 
   *allocated_memory = arena->current_page->address + \
                       arena->current_page->used;
@@ -626,16 +726,57 @@ int yr_arena_allocate_struct(
     ...)
 {
   int result;
-
+  YR_ARENA_PAGE* old_page;
+  size_t old_used;
+  int old_flags;
   va_list offsets;
+  YR_ARENA_PAGE* new_page;
+
+  if (allocated_memory == NULL)
+    return ERROR_INVALID_ARGUMENT;
+
+  *allocated_memory = NULL;
+  old_page = arena != NULL ? arena->current_page : NULL;
+  old_used = old_page != NULL ? old_page->used : 0;
+  old_flags = arena != NULL ? arena->flags : 0;
   va_start(offsets, allocated_memory);
 
   result = yr_arena_allocate_memory(arena, size, allocated_memory);
 
-  if (result == ERROR_SUCCESS)
-    result = _yr_arena_make_relocatable(arena, *allocated_memory, offsets);
+  if (result != ERROR_SUCCESS)
+  {
+    va_end(offsets);
+    return result;
+  }
+
+  result = _yr_arena_make_relocatable(arena, *allocated_memory, offsets);
 
   va_end(offsets);
+
+  if (result != ERROR_SUCCESS)
+  {
+    if (arena != NULL && arena->current_page != old_page)
+    {
+      new_page = arena->current_page;
+
+      if (old_page != NULL)
+        old_page->next = NULL;
+      arena->current_page = old_page;
+      arena->flags = old_flags;
+      if (new_page != NULL)
+      {
+        new_page->prev = NULL;
+        yr_free(new_page->address);
+        yr_free(new_page);
+      }
+    }
+    else if (old_page != NULL)
+    {
+      old_page->used = old_used;
+    }
+    *allocated_memory = NULL;
+    return result;
+  }
 
   memset(*allocated_memory, 0, size);
 
@@ -701,6 +842,13 @@ int yr_arena_write_data(
   void* output;
   int result;
 
+  if (arena == NULL || arena->current_page == NULL || (size != 0 && data == NULL))
+    return ERROR_INVALID_ARGUMENT;
+  if (written_data != NULL)
+    *written_data = NULL;
+  if (arena->current_page->used > arena->current_page->size)
+    return ERROR_INVALID_FORMAT;
+
   if (size > free_space(arena->current_page))
   {
     result = yr_arena_allocate_memory(arena, size, &output);
@@ -743,6 +891,11 @@ int yr_arena_write_string(
     const char* string,
     char** written_string)
 {
+  if (written_string != NULL)
+    *written_string = NULL;
+  if (string == NULL)
+    return ERROR_INVALID_ARGUMENT;
+
   return yr_arena_write_data(
       arena,
       (void*) string,
@@ -769,9 +922,15 @@ int yr_arena_append(
     YR_ARENA* target_arena,
     YR_ARENA* source_arena)
 {
+  if (target_arena == NULL || source_arena == NULL || target_arena == source_arena ||
+      target_arena->current_page == NULL || source_arena->page_list_head == NULL ||
+      source_arena->current_page == NULL)
+    return ERROR_INVALID_ARGUMENT;
+
   target_arena->current_page->next = source_arena->page_list_head;
   source_arena->page_list_head->prev = target_arena->current_page;
   target_arena->current_page = source_arena->current_page;
+  target_arena->flags &= ~ARENA_FLAGS_COALESCED;
 
   yr_free(source_arena);
 

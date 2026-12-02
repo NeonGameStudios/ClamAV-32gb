@@ -37,6 +37,15 @@ struct mspack_name {
 struct mspack_system_ex {
     struct mspack_system ops;
     uint64_t max_size;
+    cli_ctx *ctx;
+    bool time_limit_exceeded;
+    bool read_failure;
+    bool position_failure;
+    bool limit_exceeded;
+    bool write_failure;
+    bool close_failure;
+    bool allocation_failure;
+    const char *time_limit_reason;
 };
 
 struct mspack_handle {
@@ -49,7 +58,55 @@ struct mspack_handle {
     FILE *f;
     uint64_t max_size;
     bool limit_exceeded;
+    struct mspack_system_ex *system_ex;
 };
+
+static struct mspack_system_ex *mspack_system_ex_from_ops(struct mspack_system *ops)
+{
+    if (ops == NULL)
+        return NULL;
+
+    return (struct mspack_system_ex *)((char *)ops - offsetof(struct mspack_system_ex, ops));
+}
+
+static bool mspack_deadline_ok(struct mspack_system_ex *system_ex)
+{
+    if (system_ex == NULL || system_ex->ctx == NULL)
+        return true;
+
+    if (cli_checktimelimit(system_ex->ctx) == CL_SUCCESS)
+        return true;
+
+    system_ex->time_limit_exceeded = true;
+    cli_mark_scan_incomplete(system_ex->ctx,
+                             system_ex->time_limit_reason ? system_ex->time_limit_reason : "MSPack decoder reached the configured time limit");
+    return false;
+}
+
+static cl_error_t mspack_decoder_failure(const struct mspack_system_ex *system_ex,
+                                         cl_error_t fallback)
+{
+    if (system_ex->time_limit_exceeded)
+        return CL_ETIMEOUT;
+    if (system_ex->read_failure)
+        return CL_EREAD;
+    if (system_ex->position_failure)
+        return CL_ESEEK;
+    if (system_ex->limit_exceeded)
+        return CL_EMAXSIZE;
+    if (system_ex->write_failure)
+        return CL_EWRITE;
+    if (system_ex->allocation_failure)
+        return CL_EMEM;
+    return fallback;
+}
+
+static cl_error_t mspack_reconcile_status(cli_ctx *ctx, cl_error_t status)
+{
+    if (ctx != NULL && (status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+    return status;
+}
 
 static int mspack_fmap_length(const fmap_t *map, off_t *length)
 {
@@ -88,14 +145,16 @@ static struct mspack_file *mspack_fmap_open(struct mspack_system *self,
     struct mspack_handle *mspack_handle;
     struct mspack_system_ex *self_ex;
     const char *fmode;
-    const struct mspack_system *mptr = self;
 
-    if (!filename) {
+    if (!self || !filename) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
         return NULL;
     }
+    self_ex = mspack_system_ex_from_ops(self);
     mspack_handle = malloc(sizeof(*mspack_handle));
     if (!mspack_handle) {
+        if (self_ex != NULL)
+            self_ex->allocation_failure = true;
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
         return NULL;
     }
@@ -109,6 +168,7 @@ static struct mspack_file *mspack_fmap_open(struct mspack_system *self,
             mspack_handle->fmap   = mspack_name->fmap;
             mspack_handle->org    = mspack_name->org;
             mspack_handle->offset = 0;
+            mspack_handle->system_ex = self_ex;
 
             return (struct mspack_file *)mspack_handle;
 
@@ -134,8 +194,8 @@ static struct mspack_file *mspack_fmap_open(struct mspack_system *self,
         goto out_err;
     }
 
-    self_ex                 = (struct mspack_system_ex *)((char *)mptr - offsetof(struct mspack_system_ex, ops));
     mspack_handle->max_size = self_ex->max_size;
+    mspack_handle->system_ex = self_ex;
     return (struct mspack_file *)mspack_handle;
 
 out_err:
@@ -152,9 +212,10 @@ static void mspack_fmap_close(struct mspack_file *file)
     if (!mspack_handle)
         return;
 
-    if (mspack_handle->type == FILETYPE_FILENAME)
-        if (mspack_handle->f)
-            fclose(mspack_handle->f);
+    if (mspack_handle->type == FILETYPE_FILENAME && mspack_handle->f) {
+        if (fclose(mspack_handle->f) != 0 && mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->close_failure = true;
+    }
 
     memset(mspack_handle, 0, (sizeof(*mspack_handle)));
     free(mspack_handle);
@@ -167,16 +228,19 @@ static int mspack_fmap_read(struct mspack_file *file, void *buffer, int bytes)
     struct mspack_handle *mspack_handle = (struct mspack_handle *)file;
     size_t offset;
     size_t count;
-    int ret;
 
     if (bytes < 0) {
         cli_dbgmsg("%s() %d\n", __func__, __LINE__);
         return -1;
     }
-    if (!mspack_handle) {
+    if (!mspack_handle || (bytes > 0 && buffer == NULL)) {
         cli_dbgmsg("%s() %d\n", __func__, __LINE__);
         return -1;
     }
+    if (!bytes)
+        return 0;
+    if (!mspack_deadline_ok(mspack_handle->system_ex))
+        return -1;
 
     if (mspack_handle->type == FILETYPE_FMAP) {
         /* Use fmap */
@@ -185,10 +249,19 @@ static int mspack_fmap_read(struct mspack_file *file, void *buffer, int bytes)
             return -1;
         }
 
+        /* fmap_readn() clips requests that cross the end of the map. Keep
+         * that distinction: a callback failure for the clipped prefix is
+         * decoder EOF/truncation, while a failure for a fully contained
+         * request is an operational read failure. */
+        bool request_in_range = offset <= mspack_handle->fmap->len &&
+                                (size_t)bytes <= mspack_handle->fmap->len - offset;
+
         count = fmap_readn(mspack_handle->fmap, buffer, offset, (size_t)bytes);
         if (count == (size_t)-1) {
+            if (request_in_range && mspack_handle->system_ex != NULL)
+                mspack_handle->system_ex->read_failure = true;
             cli_dbgmsg("%s() %d requested %d bytes, read failed (-1)\n", __func__, __LINE__, bytes);
-            return -1;
+            return request_in_range ? -1 : 0;
         } else if ((int)count < bytes) {
             cli_dbgmsg("%s() %d requested %d bytes, read %zu bytes\n", __func__, __LINE__, bytes, count);
         }
@@ -198,15 +271,23 @@ static int mspack_fmap_read(struct mspack_file *file, void *buffer, int bytes)
         return (int)count;
     } else {
         /* Use file descriptor */
-        count = fread(buffer, (size_t)bytes, 1, mspack_handle->f);
-        if (count < 1) {
+        if (mspack_handle->f == NULL)
+            return -1;
+
+        count = fread(buffer, 1, (size_t)bytes, mspack_handle->f);
+        if (ferror(mspack_handle->f)) {
+            if (mspack_handle->system_ex != NULL)
+                mspack_handle->system_ex->read_failure = true;
+            cli_dbgmsg("%s() requested %d bytes, filename-backed read failed after %zu bytes\n",
+                       __func__, bytes, count);
+            return -1;
+        }
+        if (count == 0) {
             cli_dbgmsg("%s() %d requested %d bytes, read failed (%zu)\n", __func__, __LINE__, bytes, count);
             return -1;
         }
 
-        ret = (int)count;
-
-        return ret;
+        return (int)count;
     }
 }
 
@@ -216,10 +297,12 @@ static int mspack_fmap_write(struct mspack_file *file, void *buffer, int bytes)
     size_t count;
     uint64_t max_size;
 
-    if (bytes < 0 || !mspack_handle) {
+    if (bytes < 0 || !mspack_handle || (bytes > 0 && buffer == NULL)) {
         cli_dbgmsg("%s() err %d\n", __func__, __LINE__);
         return -1;
     }
+    if (!mspack_deadline_ok(mspack_handle->system_ex))
+        return -1;
 
     if (mspack_handle->type == FILETYPE_FMAP) {
         cli_dbgmsg("%s() err %d\n", __func__, __LINE__);
@@ -236,20 +319,32 @@ static int mspack_fmap_write(struct mspack_file *file, void *buffer, int bytes)
     } else {
         if (!max_size) {
             mspack_handle->limit_exceeded = true;
+            if (mspack_handle->system_ex != NULL)
+                mspack_handle->system_ex->limit_exceeded = true;
             cli_dbgmsg("%s() extraction limit exhausted\n", __func__);
             return -1;
         }
 
-        if (max_size < (uint64_t)bytes)
+        if (max_size < (uint64_t)bytes) {
             mspack_handle->limit_exceeded = true;
+            if (mspack_handle->system_ex != NULL)
+                mspack_handle->system_ex->limit_exceeded = true;
+        }
 
         max_size = max_size < (uint64_t)bytes ? max_size : (uint64_t)bytes;
 
         mspack_handle->max_size -= max_size;
     }
 
+    /* Re-check after output-budget admission and immediately before
+     * materializing decoder output. */
+    if (!mspack_deadline_ok(mspack_handle->system_ex))
+        return -1;
+
     count = fwrite(buffer, max_size, 1, mspack_handle->f);
     if (count < 1) {
+        if (mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->write_failure = true;
         cli_dbgmsg("%s() err %d <%zu %d>\n", __func__, __LINE__, count, bytes);
         return -1;
     }
@@ -271,6 +366,8 @@ static int mspack_fmap_seek(struct mspack_file *file, off_t offset, int mode)
         cli_dbgmsg("%s() err %d\n", __func__, __LINE__);
         return -1;
     }
+    if (!mspack_deadline_ok(mspack_handle->system_ex))
+        return -1;
 
     if (mspack_handle->type == FILETYPE_FMAP) {
         off_t base;
@@ -315,6 +412,9 @@ static int mspack_fmap_seek(struct mspack_file *file, off_t offset, int mode)
         return 0;
     }
 
+    if (mspack_handle->f == NULL)
+        return -1;
+
     switch (mode) {
         case MSPACK_SYS_SEEK_START:
             mode = SEEK_SET;
@@ -330,7 +430,26 @@ static int mspack_fmap_seek(struct mspack_file *file, off_t offset, int mode)
             return -1;
     }
 
-    return fseek(mspack_handle->f, offset, mode);
+#if HAVE_FSEEKO
+    {
+        int status = fseeko(mspack_handle->f, offset, mode);
+        if (status != 0 && mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->position_failure = true;
+        return status;
+    }
+#else
+    if (offset > (off_t)LONG_MAX || offset < (off_t)LONG_MIN) {
+        if (mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->position_failure = true;
+        return -1;
+    }
+    {
+        int status = fseek(mspack_handle->f, (long)offset, mode);
+        if (status != 0 && mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->position_failure = true;
+        return status;
+    }
+#endif
 }
 
 static off_t mspack_fmap_tell(struct mspack_file *file)
@@ -340,10 +459,32 @@ static off_t mspack_fmap_tell(struct mspack_file *file)
     if (!mspack_handle)
         return -1;
 
+    /* Tell is part of the decoder callback loop as well; do not let a
+     * decoder avoid the shared deadline by issuing only position queries. */
+    if (!mspack_deadline_ok(mspack_handle->system_ex))
+        return -1;
+
     if (mspack_handle->type == FILETYPE_FMAP)
         return mspack_handle->offset;
 
-    return (off_t)ftell(mspack_handle->f);
+    if (mspack_handle->f == NULL)
+        return (off_t)-1;
+
+#if HAVE_FSEEKO
+    {
+        off_t position = ftello(mspack_handle->f);
+        if (position < 0 && mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->position_failure = true;
+        return position;
+    }
+#else
+    {
+        long position = ftell(mspack_handle->f);
+        if (position < 0 && mspack_handle->system_ex != NULL)
+            mspack_handle->system_ex->position_failure = true;
+        return (off_t)position;
+    }
+#endif
 }
 
 static void mspack_fmap_message(struct mspack_file *file, const char *fmt, ...)
@@ -374,8 +515,10 @@ static void mspack_fmap_message(struct mspack_file *file, const char *fmt, ...)
 
 static void *mspack_fmap_alloc(struct mspack_system *self, size_t num)
 {
-    UNUSEDPARAM(self);
-    void *addr = malloc(num);
+    struct mspack_system_ex *self_ex = mspack_system_ex_from_ops(self);
+    void *addr = cli_max_malloc(num);
+    if (addr == NULL && num != 0 && self_ex != NULL)
+        self_ex->allocation_failure = true;
     if (addr) {
         memset(addr, 0, num);
     }
@@ -417,8 +560,7 @@ static void mspack_cleanup_temp(cli_ctx *ctx, char **tmp_fname, bool *tempfile_e
         if (!ctx->engine->keeptmp && (tempfile_exists == NULL || *tempfile_exists) &&
             cli_unlink(*tmp_fname)) {
             cli_mark_scan_incomplete(ctx, unlink_reason);
-            if (*status == CL_SUCCESS || *status == CL_BREAK)
-                *status = CL_EUNLINK;
+            *status = cli_merge_cleanup_status(*status, CL_EUNLINK);
         }
         free(*tmp_fname);
         *tmp_fname = NULL;
@@ -429,6 +571,17 @@ static void mspack_cleanup_temp(cli_ctx *ctx, char **tmp_fname, bool *tempfile_e
         cli_scan_release_temporary(ctx, *temporary_reserved);
         *temporary_reserved = 0;
     }
+}
+
+bool cli_mspack_output_matches_declared(const char *path, uint64_t declared_size)
+{
+    STATBUF output_stat;
+
+    if (path == NULL || CLAMSTAT(path, &output_stat) != 0 || output_stat.st_size < 0 ||
+        !S_ISREG(output_stat.st_mode))
+        return false;
+
+    return (uint64_t)output_stat.st_size == declared_size;
 }
 
 cl_error_t cli_mscab_header_check(cli_ctx *ctx, size_t offset, size_t *size)
@@ -452,6 +605,11 @@ cl_error_t cli_mscab_header_check(cli_ctx *ctx, size_t offset, size_t *size)
     }
 
     *size            = 0;
+    if (NULL == ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "MSPack CAB header input map is unavailable");
+        status = CL_EPARSE;
+        goto done;
+    }
     mspack_fmap.fmap = ctx->fmap;
 
     /* File-type recognition proves only the four-byte MSCF marker. Require
@@ -487,12 +645,21 @@ cl_error_t cli_mscab_header_check(cli_ctx *ctx, size_t offset, size_t *size)
     mspack_fmap.org = (off_t)offset;
 
     ops_ex.ops = mspack_sys_fmap_ops;
+    ops_ex.ctx = ctx;
+    ops_ex.time_limit_reason = "CAB header inspection reached the configured time limit";
+    if (!mspack_deadline_ok(&ops_ex)) {
+        status = CL_ETIMEOUT;
+        goto done;
+    }
 
     cab_d = mspack_create_cab_decompressor(&ops_ex.ops);
     if (NULL == cab_d) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
-        cli_mark_scan_incomplete(ctx, "CAB decompressor could not be constructed");
-        status = CL_EUNPACK;
+        status = mspack_decoder_failure(&ops_ex, CL_EUNPACK);
+        if (status == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CAB decompressor could not be allocated");
+        else
+            cli_mark_scan_incomplete(ctx, "CAB decompressor could not be constructed");
         goto done;
     }
 
@@ -500,7 +667,25 @@ cl_error_t cli_mscab_header_check(cli_ctx *ctx, size_t offset, size_t *size)
     if (NULL == cab_h) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
         cli_mark_scan_incomplete(ctx, "CAB archive header could not be inspected completely");
-        status = CL_EPARSE;
+        status = mspack_decoder_failure(&ops_ex, CL_EPARSE);
+        if (status == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CAB archive metadata could not be allocated");
+        else if (status == CL_ESEEK)
+            cli_mark_scan_incomplete(ctx, "CAB archive header position could not be established");
+        goto done;
+    }
+    if (ops_ex.time_limit_exceeded) {
+        status = CL_ETIMEOUT;
+        goto done;
+    }
+    if (ops_ex.read_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB archive header could not be read completely");
+        status = CL_EREAD;
+        goto done;
+    }
+    if (ops_ex.position_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB archive header position could not be established");
+        status = CL_ESEEK;
         goto done;
     }
 
@@ -517,7 +702,7 @@ done:
         mspack_destroy_cab_decompressor(cab_d);
     }
 
-    return status;
+    return mspack_reconcile_status(ctx, status);
 }
 
 cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
@@ -534,6 +719,17 @@ cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
     bool tempfile_exists = false;
     uint64_t temporary_reserved = 0;
 
+    if (NULL == ctx)
+        return CL_ENULLARG;
+    if (NULL == ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "MSPack CAB input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (NULL == ctx->engine)
+        return CL_ENULLARG;
+    if (NULL == ctx->options)
+        return CL_ENULLARG;
+
     mspack_fmap.fmap = ctx->fmap;
 
     if ((off_t)sfx_offset < 0 || (uint64_t)(off_t)sfx_offset != (uint64_t)sfx_offset) {
@@ -546,12 +742,21 @@ cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
 
     memset(&ops_ex, 0, sizeof(struct mspack_system_ex));
     ops_ex.ops = mspack_sys_fmap_ops;
+    ops_ex.ctx = ctx;
+    ops_ex.time_limit_reason = "CAB decoder reached the configured time limit";
+    if (!mspack_deadline_ok(&ops_ex)) {
+        ret = CL_ETIMEOUT;
+        goto done;
+    }
 
     cab_d = mspack_create_cab_decompressor(&ops_ex.ops);
     if (!cab_d) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
-        cli_mark_scan_incomplete(ctx, "CAB decompressor could not be constructed");
-        ret = CL_EUNPACK;
+        ret = mspack_decoder_failure(&ops_ex, CL_EUNPACK);
+        if (ret == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CAB decompressor could not be allocated");
+        else
+            cli_mark_scan_incomplete(ctx, "CAB decompressor could not be constructed");
         goto done;
     }
 
@@ -564,7 +769,25 @@ cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
     if (NULL == cab_h) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
         cli_mark_scan_incomplete(ctx, "CAB archive could not be opened for inspection");
-        ret = CL_EFORMAT;
+        ret = mspack_decoder_failure(&ops_ex, CL_EFORMAT);
+        if (ret == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CAB archive metadata could not be allocated");
+        else if (ret == CL_ESEEK)
+            cli_mark_scan_incomplete(ctx, "CAB archive position could not be established");
+        goto done;
+    }
+    if (ops_ex.time_limit_exceeded) {
+        ret = CL_ETIMEOUT;
+        goto done;
+    }
+    if (ops_ex.read_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB archive could not be read completely");
+        ret = CL_EREAD;
+        goto done;
+    }
+    if (ops_ex.position_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB archive position could not be established");
+        ret = CL_ESEEK;
         goto done;
     }
 
@@ -597,14 +820,26 @@ cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
         } else {
             max_size = ctx->engine->maxfilesize ? ctx->engine->maxfilesize : UINT64_MAX;
         }
+        if (max_size > member_size)
+            max_size = member_size;
 
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
         ret = cli_scan_reserve_temporary(ctx, member_size);
         if (ret != CL_SUCCESS)
             goto done;
         temporary_reserved = member_size;
 
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+
         tmp_fname = cli_gentemp(ctx->this_layer_tmpdir);
         if (!tmp_fname) {
+            cli_mark_scan_incomplete(ctx, "CAB temporary output could not be created");
             ret = CL_EMEM;
             cli_scan_release_temporary(ctx, temporary_reserved);
             temporary_reserved = 0;
@@ -617,13 +852,63 @@ cl_error_t cli_scanmscab(cli_ctx *ctx, size_t sfx_offset)
         /* scan */
         ret             = cab_d->extract(cab_d, cab_f, tmp_fname);
         tempfile_exists = (access(tmp_fname, F_OK) == 0);
-        if (ret) {
+        if (ops_ex.time_limit_exceeded) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+    if (ops_ex.read_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB member input could not be read completely");
+        ret = CL_EREAD;
+        goto done;
+    }
+    if (ops_ex.position_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB member position could not be established");
+        ret = CL_ESEEK;
+        goto done;
+    }
+    if (ops_ex.limit_exceeded) {
+        cli_mark_scan_incomplete(ctx, "CAB member extraction reached the configured output limit");
+        ret = CL_EMAXSIZE;
+        goto done;
+    }
+    if (ops_ex.write_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB member output could not be written completely");
+        ret = CL_EWRITE;
+        goto done;
+    }
+    if (ops_ex.allocation_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB member decoder allocation failed");
+        ret = CL_EMEM;
+        goto done;
+    }
+    if (ops_ex.close_failure) {
+        cli_mark_scan_incomplete(ctx, "CAB member output could not be closed");
+        ret = cli_merge_cleanup_status(ret, CL_EWRITE);
+        goto done;
+    }
+    if (ret) {
             /* Salvage mode may leave a truncated member on disk. Never let
              * that partial object replace an extraction failure: content
              * beyond the truncation point would otherwise be reported clean. */
             cli_dbgmsg("%s() failed to extract %d; refusing to scan partial member\n", __func__, ret);
             cli_mark_scan_incomplete(ctx, "CAB member extraction was incomplete");
             ret = CL_EPARSE;
+            goto done;
+        }
+
+        if (tempfile_exists && !cli_mspack_output_matches_declared(tmp_fname, member_size)) {
+            cli_mark_scan_incomplete(ctx, "CAB extracted member size or type did not match its declaration");
+            ret = CL_EPARSE;
+            goto done;
+        }
+        if (!tempfile_exists && member_size != 0) {
+            cli_mark_scan_incomplete(ctx, "CAB extracted member output was not materialized");
+            ret = CL_EPARSE;
+            goto done;
+        }
+
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
             goto done;
         }
 
@@ -661,7 +946,7 @@ done:
         mspack_destroy_cab_decompressor(cab_d);
     }
 
-    return ret;
+    return mspack_reconcile_status(ctx, ret);
 }
 
 cl_error_t cli_scanmschm(cli_ctx *ctx)
@@ -671,23 +956,42 @@ cl_error_t cli_scanmschm(cli_ctx *ctx)
     struct mschmd_header *mschm_h      = NULL;
     struct mschmd_file *mschm_f        = NULL;
     int files;
-    struct mspack_name mspack_fmap = {
-        .fmap = ctx->fmap,
-    };
+    struct mspack_name mspack_fmap = {0};
     struct mspack_system_ex ops_ex;
 
     char *tmp_fname      = NULL;
     bool tempfile_exists = false;
     uint64_t temporary_reserved = 0;
 
+    if (NULL == ctx)
+        return CL_ENULLARG;
+    if (NULL == ctx->fmap) {
+        cli_mark_scan_incomplete(ctx, "MSPack CHM input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (NULL == ctx->engine)
+        return CL_ENULLARG;
+    if (NULL == ctx->options)
+        return CL_ENULLARG;
+    mspack_fmap.fmap = ctx->fmap;
+
     memset(&ops_ex, 0, sizeof(struct mspack_system_ex));
     ops_ex.ops = mspack_sys_fmap_ops;
+    ops_ex.ctx = ctx;
+    ops_ex.time_limit_reason = "CHM decoder reached the configured time limit";
+    if (!mspack_deadline_ok(&ops_ex)) {
+        ret = CL_ETIMEOUT;
+        goto done;
+    }
 
     mschm_d = mspack_create_chm_decompressor(&ops_ex.ops);
     if (!mschm_d) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
-        cli_mark_scan_incomplete(ctx, "CHM decompressor could not be constructed");
-        ret = CL_EUNPACK;
+        ret = mspack_decoder_failure(&ops_ex, CL_EUNPACK);
+        if (ret == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CHM decompressor could not be allocated");
+        else
+            cli_mark_scan_incomplete(ctx, "CHM decompressor could not be constructed");
         goto done;
     }
 
@@ -695,7 +999,25 @@ cl_error_t cli_scanmschm(cli_ctx *ctx)
     if (!mschm_h) {
         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
         cli_mark_scan_incomplete(ctx, "CHM archive could not be opened for inspection");
-        ret = CL_EFORMAT;
+        ret = mspack_decoder_failure(&ops_ex, CL_EFORMAT);
+        if (ret == CL_EMEM)
+            cli_mark_scan_incomplete(ctx, "CHM archive metadata could not be allocated");
+        else if (ret == CL_ESEEK)
+            cli_mark_scan_incomplete(ctx, "CHM archive position could not be established");
+        goto done;
+    }
+    if (ops_ex.time_limit_exceeded) {
+        ret = CL_ETIMEOUT;
+        goto done;
+    }
+    if (ops_ex.read_failure) {
+        cli_mark_scan_incomplete(ctx, "CHM archive could not be read completely");
+        ret = CL_EREAD;
+        goto done;
+    }
+    if (ops_ex.position_failure) {
+        cli_mark_scan_incomplete(ctx, "CHM archive position could not be established");
+        ret = CL_ESEEK;
         goto done;
     }
 
@@ -733,14 +1055,26 @@ cl_error_t cli_scanmschm(cli_ctx *ctx)
         } else {
             max_size = ctx->engine->maxfilesize ? ctx->engine->maxfilesize : UINT64_MAX;
         }
+        if (max_size > member_size)
+            max_size = member_size;
 
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
         ret = cli_scan_reserve_temporary(ctx, member_size);
         if (ret != CL_SUCCESS)
             goto done;
         temporary_reserved = member_size;
 
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+
         tmp_fname = cli_gentemp(ctx->this_layer_tmpdir);
         if (!tmp_fname) {
+            cli_mark_scan_incomplete(ctx, "CHM temporary output could not be created");
             ret = CL_EMEM;
             cli_scan_release_temporary(ctx, temporary_reserved);
             temporary_reserved = 0;
@@ -753,11 +1087,61 @@ cl_error_t cli_scanmschm(cli_ctx *ctx)
         /* scan */
         ret             = mschm_d->extract(mschm_d, mschm_f, tmp_fname);
         tempfile_exists = (access(tmp_fname, F_OK) == 0);
+        if (ops_ex.time_limit_exceeded) {
+            ret = CL_ETIMEOUT;
+            goto done;
+        }
+        if (ops_ex.read_failure) {
+            cli_mark_scan_incomplete(ctx, "CHM member input could not be read completely");
+            ret = CL_EREAD;
+            goto done;
+        }
+        if (ops_ex.position_failure) {
+            cli_mark_scan_incomplete(ctx, "CHM member position could not be established");
+            ret = CL_ESEEK;
+            goto done;
+        }
+        if (ops_ex.limit_exceeded) {
+            cli_mark_scan_incomplete(ctx, "CHM member extraction reached the configured output limit");
+            ret = CL_EMAXSIZE;
+            goto done;
+        }
+        if (ops_ex.write_failure) {
+            cli_mark_scan_incomplete(ctx, "CHM member output could not be written completely");
+            ret = CL_EWRITE;
+            goto done;
+        }
+        if (ops_ex.allocation_failure) {
+            cli_mark_scan_incomplete(ctx, "CHM member decoder allocation failed");
+            ret = CL_EMEM;
+            goto done;
+        }
+        if (ops_ex.close_failure) {
+            cli_mark_scan_incomplete(ctx, "CHM member output could not be closed");
+            ret = cli_merge_cleanup_status(ret, CL_EWRITE);
+            goto done;
+        }
         if (ret) {
             /* Failed to extract. Never scan the partial output. */
             cli_dbgmsg("%s() failed to extract %d; refusing to scan partial member\n", __func__, ret);
             cli_mark_scan_incomplete(ctx, "CHM member extraction was incomplete");
             ret = CL_EPARSE;
+            goto done;
+        }
+
+        if (tempfile_exists && !cli_mspack_output_matches_declared(tmp_fname, member_size)) {
+            cli_mark_scan_incomplete(ctx, "CHM extracted member size or type did not match its declaration");
+            ret = CL_EPARSE;
+            goto done;
+        }
+        if (!tempfile_exists && member_size != 0) {
+            cli_mark_scan_incomplete(ctx, "CHM extracted member output was not materialized");
+            ret = CL_EPARSE;
+            goto done;
+        }
+
+        if (!mspack_deadline_ok(&ops_ex)) {
+            ret = CL_ETIMEOUT;
             goto done;
         }
 
@@ -794,5 +1178,5 @@ done:
         mspack_destroy_chm_decompressor(mschm_d);
     }
 
-    return ret;
+    return mspack_reconcile_status(ctx, ret);
 }

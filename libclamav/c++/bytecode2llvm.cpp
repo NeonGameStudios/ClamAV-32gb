@@ -2356,7 +2356,17 @@ cl_error_t bytecode_init(void)
     sys::PrintStackTraceOnErrorSignal();
     llvm::EnablePrettyStackTrace();
 #endif
-    atexit(do_shutdown);
+    // LLVM's stderr stream is function-local static storage. Construct it
+    // before our exit callback so reverse exit order keeps it alive while
+    // do_shutdown clears stream errors. Register once even if cl_init repeats.
+    static const bool shutdown_registered = []() {
+        (void)errs();
+        return atexit(do_shutdown) == 0;
+    }();
+    if (!shutdown_registered) {
+        cli_errmsg("[Bytecode JIT]: cannot register shutdown handler\n");
+        return CL_EBYTECODE;
+    }
 
     // If we have a native target, initialize it to ensure it is linked in and
     // usable by the JIT.

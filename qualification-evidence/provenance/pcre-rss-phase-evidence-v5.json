@@ -1,0 +1,147 @@
+{
+  "proof_format_version": 5,
+  "evidence_type": "pcre-rss-phases",
+  "qualification_result": "pass",
+  "capability_kind": "matcher",
+  "capability_id": "pcre",
+  "source_manifest_sha256": "c9268d0b58fbc2c1f073ae7a37862aa3a8e9737813a87ed7497066807e5e03ff",
+  "platform": "Linux-x86_64",
+  "budgets": {
+    "rss_budget_kb": 33554432,
+    "pcre_rss_budget_kb": 41943040,
+    "post_pcre_rss_budget_kb": 12582912
+  },
+  "identity": {
+    "source_manifest": {
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/source-manifest.txt",
+      "sha256": "c9268d0b58fbc2c1f073ae7a37862aa3a8e9737813a87ed7497066807e5e03ff"
+    },
+    "build_identity": {
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/build-identity-CMakeCache.txt",
+      "sha256": "d003532d6c45c295fe9c8f3672afae3d55b056f94fec1b1f3292fed3f8e503a8"
+    }
+  },
+  "subject": {
+    "case_id": "matcher:pcre:full-subject-tail",
+    "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "expected_signature": "PcreZipTail32G.UNOFFICIAL",
+    "detected_signature": "PcreZipTail32G.UNOFFICIAL",
+    "expected_offset": 34359738091,
+    "detected_offset": 34359738091,
+    "completion": "DETECTION_TERMINATED",
+    "exit_code": 1
+  },
+  "continuation": {
+    "case_id": "matcher:pcre:full-subject-release",
+    "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "completion": "COMPLETE",
+    "exit_code": 0
+  },
+  "transition": {
+    "subject_released": true,
+    "deep_parse_started_after_release": true,
+    "phase_markers_are_runtime_events": true
+  },
+  "artifacts": [
+    {
+      "role": "fixture",
+      "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+      "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a"
+    },
+    {
+      "role": "scanner-binary",
+      "path": "clamav32gb-v4-fmapabi-repair-20261006/build-fmapabi-release/clamscan/clamscan",
+      "sha256": "015ffe7c264b8af79fa6142d06e43638967f81327adebf64b1c606de9fac53aa"
+    },
+    {
+      "role": "execution-context-original",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/execution-context.json",
+      "sha256": "35a5b648a154f5bad6deee4bf49481110134196192329dc2a0fddcccdd5500db"
+    },
+    {
+      "role": "execution-context",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/execution-context-reconciled-v3.json",
+      "sha256": "b00c33e343b16e48c3c6f97951c436ac3395979578b344e47bad6072f9b83fb9"
+    },
+    {
+      "role": "detection-container-id",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/detection-container.id",
+      "sha256": "68e3ea6587c57cd9d7c69f8910d352cc6a3c4f34511e40046a080ff0cc58127c"
+    },
+    {
+      "role": "continuation-container-id",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/continuation-container.id",
+      "sha256": "48f8c463c1ef2fa84944c5b0f3021acbcf98aa38c013f501c581c8629c88f648"
+    },
+    {
+      "role": "detection-config",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-config.json",
+      "sha256": "fff9e0591d4d8e87b1e79b3721838ed7ba952d50e5756863ea556e54dc203aad"
+    },
+    {
+      "role": "detection-database",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-database.ldb",
+      "sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a"
+    },
+    {
+      "role": "detection-rss-samples",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-rss-samples.tsv",
+      "sha256": "d3166ff09cfcd7cdf2bd53d21ba5d0250d388d07ab8f19b9dc3ee2e4cb8a7c92"
+    },
+    {
+      "role": "detection-scan-report",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-scan-report.json",
+      "sha256": "d3da20689e447f12dc5e72f3cbb1e53814e2d1c610cb22095068ab326345855e"
+    },
+    {
+      "role": "detection-process-log",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-process.log",
+      "sha256": "e216c541555624bd309dc9787290a87956210a30b00cd6fbf7382a55f9924620"
+    },
+    {
+      "role": "detection-resource-row",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-resource.tsv",
+      "sha256": "f2e705544f6f08b66fca024aebf141e205e7b48b3d9a756b4e9d35959b39461b"
+    },
+    {
+      "role": "detection-phase-events",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/detection.phase",
+      "sha256": "5ff7ea1673237c1debb5e805483872a86b575917ad51382e06e8b1373e927c20"
+    },
+    {
+      "role": "continuation-config",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-config.json",
+      "sha256": "988a5b0a86e126fa50569bd7d7cb72e29cb21aeefabcb6ca342e82a468e357dc"
+    },
+    {
+      "role": "continuation-database",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-database.ldb",
+      "sha256": "8f77f5744a5e40bd0884b65aed246834347988c96b73fd356618bc8d56574480"
+    },
+    {
+      "role": "continuation-rss-samples",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-rss-samples.tsv",
+      "sha256": "92cadc1892f83e53cc1d1615429ff2466b6c37ef2a80c6ff364068159f465f36"
+    },
+    {
+      "role": "continuation-scan-report",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-scan-report.json",
+      "sha256": "03ae31d4c3e2e54634afca127206c1185c71db410376dea028623f2994d7c5d9"
+    },
+    {
+      "role": "continuation-process-log",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-process.log",
+      "sha256": "8a988dc12b81512d5703836a3b6fcc6838e632d0a858d78cfa4b45a1b1bcaed1"
+    },
+    {
+      "role": "continuation-resource-row",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/continuation-resource.tsv",
+      "sha256": "6cc2632bc68297725f4e52595001db4c1cd27f0231b5f3168c8d10ad10aa06b8"
+    },
+    {
+      "role": "continuation-phase-events",
+      "path": "clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/provenance/continuation.phase",
+      "sha256": "5f8d8142307f4e5213610ee6d9278986eaed89d4246d38ad4dd650bd0ede6732"
+    }
+  ]
+}

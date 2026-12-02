@@ -71,9 +71,50 @@
 #include "conv.h"
 #include "entconv.h"
 
-char *pdf_convert_utf(char *begin, size_t sz);
+#define PDFNG_TIME_CHECK_INTERVAL (64U * 1024U)
+#define PDFNG_OBJECT_REFERENCE_TIMEOUT (-2)
 
-char *pdf_convert_utf(char *begin, size_t sz)
+static char *pdf_convert_utf(struct pdf_struct *pdf, char *begin, size_t sz);
+
+static int pdfng_checktimelimit(struct pdf_struct *pdf, const char *reason)
+{
+    if (pdf == NULL || pdf->ctx == NULL || cli_checktimelimit(pdf->ctx) == CL_SUCCESS)
+        return 0;
+
+    cli_mark_scan_incomplete(pdf->ctx, reason);
+    return 1;
+}
+
+static int pdfng_checktimelimit_at(struct pdf_struct *pdf, const char *reason, size_t progress)
+{
+    if ((progress % PDFNG_TIME_CHECK_INTERVAL) > 2U)
+        return 0;
+
+    return pdfng_checktimelimit(pdf, reason);
+}
+
+static void pdfng_mark_alloc_failure(struct pdf_struct *pdf, const char *reason)
+{
+    if (pdf != NULL && pdf->ctx != NULL)
+        cli_mark_scan_incomplete(pdf->ctx, reason);
+}
+
+static void pdfng_cleanup_referenced_object(struct pdf_struct *pdf, int *fd, char **path)
+{
+    if (fd && *fd >= 0) {
+        if (close(*fd) != 0 && pdf && pdf->ctx)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF referenced-object temporary input could not be closed");
+        *fd = -1;
+    }
+    if (path && *path) {
+        if (cli_unlink(*path) != 0 && pdf && pdf->ctx)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF referenced-object temporary input could not be removed");
+        free(*path);
+        *path = NULL;
+    }
+}
+
+static char *pdf_convert_utf(struct pdf_struct *pdf, char *begin, size_t sz)
 {
     char *res = NULL;
     char *buf, *outbuf;
@@ -87,15 +128,28 @@ char *pdf_convert_utf(char *begin, size_t sz)
 #endif
 
     buf = cli_max_calloc(1, sz + 1);
-    if (!(buf))
+    if (!(buf)) {
+        pdfng_mark_alloc_failure(pdf, "PDF UTF string conversion buffer could not be allocated");
         return NULL;
+    }
+
+    if (pdfng_checktimelimit(pdf, "PDF UTF string conversion reached the configured time limit")) {
+        free(buf);
+        return NULL;
+    }
     memcpy(buf, begin, sz);
+
+    if (pdfng_checktimelimit(pdf, "PDF UTF string conversion reached the configured time limit")) {
+        free(buf);
+        return NULL;
+    }
 
 #if HAVE_ICONV
     p1 = buf;
 
     p2 = outbuf = cli_max_calloc(1, sz + 1);
     if (!(outbuf)) {
+        pdfng_mark_alloc_failure(pdf, "PDF UTF string conversion output could not be allocated");
         free(buf);
         return NULL;
     }
@@ -115,26 +169,45 @@ char *pdf_convert_utf(char *begin, size_t sz)
 
         iconv(cd, (char **)(&p1), &inlen, &p2, &outlen);
 
+        if (pdfng_checktimelimit(pdf, "PDF UTF string conversion reached the configured time limit")) {
+            if (iconv_close(cd) != 0 && pdf && pdf->ctx)
+                cli_mark_scan_incomplete(pdf->ctx, "PDF UTF conversion state could not be closed");
+            break;
+        }
+
         if (outlen == sz) {
             /* Decoding unsuccessful right from the start */
-            iconv_close(cd);
+            if (iconv_close(cd) != 0 && pdf && pdf->ctx)
+                cli_mark_scan_incomplete(pdf->ctx, "PDF UTF conversion state could not be closed");
             continue;
         }
 
         outbuf[sz - outlen] = '\0';
 
         res = strdup(outbuf);
-        iconv_close(cd);
+        if (res == NULL)
+            pdfng_mark_alloc_failure(pdf, "PDF UTF string conversion result could not be allocated");
+        if (iconv_close(cd) != 0 && pdf && pdf->ctx)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF UTF conversion state could not be closed");
         break;
     }
 #else
     outbuf = cli_utf16_to_utf8(buf, sz, E_UTF16);
     if (!outbuf) {
+        pdfng_mark_alloc_failure(pdf, "PDF UTF string conversion result could not be allocated");
         free(buf);
         return NULL;
     }
 
+    if (pdfng_checktimelimit(pdf, "PDF UTF string conversion reached the configured time limit")) {
+        free(buf);
+        free(outbuf);
+        return NULL;
+    }
+
     res = strdup(outbuf);
+    if (res == NULL)
+        pdfng_mark_alloc_failure(pdf, "PDF UTF string conversion result could not be allocated");
 #endif
     free(buf);
     free(outbuf);
@@ -142,10 +215,11 @@ char *pdf_convert_utf(char *begin, size_t sz)
     return res;
 }
 
-int is_object_reference(char *begin, char **endchar, uint32_t *id)
+int is_object_reference(struct pdf_struct *pdf, char *begin, char **endchar, uint32_t *id)
 {
     char *end = *endchar;
     char *p1  = begin, *p2;
+    unsigned long object_number;
     unsigned long n;
     uint32_t t = 0;
 
@@ -159,8 +233,14 @@ int is_object_reference(char *begin, char **endchar, uint32_t *id)
      */
 
     /* Skip whitespace */
-    while (p1 < end && isspace(p1[0]))
+    while (p1 < end) {
+        if (pdfng_checktimelimit_at(pdf, "PDF indirect object reference parsing reached the configured time limit",
+                                    (size_t)(p1 - begin)))
+            return PDFNG_OBJECT_REFERENCE_TIMEOUT;
+        if (!isspace(p1[0]))
+            break;
         p1++;
+    }
 
     if (p1 == end)
         return 0;
@@ -170,8 +250,14 @@ int is_object_reference(char *begin, char **endchar, uint32_t *id)
 
     /* Ensure strtoul() isn't going to go past our buffer */
     p2 = p1 + 1;
-    while (p2 < end && !isspace(p2[0]))
+    while (p2 < end) {
+        if (pdfng_checktimelimit_at(pdf, "PDF indirect object reference parsing reached the configured time limit",
+                                    (size_t)(p2 - begin)))
+            return PDFNG_OBJECT_REFERENCE_TIMEOUT;
+        if (isspace(p2[0]))
+            break;
         p2++;
+    }
 
     if (p2 == end)
         return 0;
@@ -180,12 +266,18 @@ int is_object_reference(char *begin, char **endchar, uint32_t *id)
     if (n == ULONG_MAX && errno)
         return 0;
 
-    t = n << 8;
+    object_number = n;
 
     /* Skip more whitespace */
     p1 = p2;
-    while (p1 < end && isspace(p1[0]))
+    while (p1 < end) {
+        if (pdfng_checktimelimit_at(pdf, "PDF indirect object reference parsing reached the configured time limit",
+                                    (size_t)(p1 - begin)))
+            return PDFNG_OBJECT_REFERENCE_TIMEOUT;
+        if (!isspace(p1[0]))
+            break;
         p1++;
+    }
 
     if (p1 == end)
         return 0;
@@ -195,8 +287,14 @@ int is_object_reference(char *begin, char **endchar, uint32_t *id)
 
     /* Ensure strtoul() is going to go past our buffer */
     p2 = p1 + 1;
-    while (p2 < end && !isspace(p2[0]))
+    while (p2 < end) {
+        if (pdfng_checktimelimit_at(pdf, "PDF indirect object reference parsing reached the configured time limit",
+                                    (size_t)(p2 - begin)))
+            return PDFNG_OBJECT_REFERENCE_TIMEOUT;
+        if (isspace(p2[0]))
+            break;
         p2++;
+    }
 
     if (p2 == end)
         return 0;
@@ -205,17 +303,31 @@ int is_object_reference(char *begin, char **endchar, uint32_t *id)
     if (n == ULONG_MAX && errno)
         return 0;
 
-    t |= (n & 0xff);
-
     /* Skip even more whitespace */
     p1 = p2;
-    while (p1 < end && isspace(p1[0]))
+    while (p1 < end) {
+        if (pdfng_checktimelimit_at(pdf, "PDF indirect object reference parsing reached the configured time limit",
+                                    (size_t)(p1 - begin)))
+            return PDFNG_OBJECT_REFERENCE_TIMEOUT;
+        if (!isspace(p1[0]))
+            break;
         p1++;
+    }
 
     if (p1 == end)
         return 0;
 
     if (p1[0] == 'R') {
+        if (object_number > PDF_PACKED_OBJECT_NUMBER_MAX) {
+            cli_dbgmsg("is_object_reference: object number exceeds packed ID width\n");
+            return -1;
+        }
+        if (n > PDF_PACKED_GENERATION_NUMBER_MAX) {
+            cli_dbgmsg("is_object_reference: generation number exceeds packed ID width\n");
+            return -1;
+        }
+
+        t = (uint32_t)(object_number << 8) | (uint32_t)n;
         *endchar = p1 + 1;
         if (id)
             *id = t;
@@ -312,8 +424,10 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
 
     /* get a working copy */
     wrkstr = cli_max_calloc(len + 1, sizeof(char));
-    if (!wrkstr)
+    if (!wrkstr) {
+        pdfng_mark_alloc_failure(pdf, "PDF string working buffer could not be allocated");
         return NULL;
+    }
     memcpy(wrkstr, in, len);
 
     // cli_errmsg("pdf_final: start(%d):   %s\n", wrklen, wrkstr);
@@ -323,12 +437,19 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     if (strchr(wrkstr, '\\')) {
         output = cli_max_calloc(wrklen + 1, sizeof(char));
         if (!output) {
+            pdfng_mark_alloc_failure(pdf, "PDF string escape buffer could not be allocated");
             free(wrkstr);
             return NULL;
         }
 
         outlen = 0;
         for (i = 0; i < wrklen; ++i) {
+            if (pdfng_checktimelimit_at(pdf, "PDF string escape conversion reached the configured time limit", i)) {
+                free(output);
+                free(wrkstr);
+                return NULL;
+            }
+
             if ((i + 1 < wrklen) && wrkstr[i] == '\\') {
                 if ((i + 3 < wrklen) &&
                     (isdigit(wrkstr[i + 1]) && isdigit(wrkstr[i + 2]) && isdigit(wrkstr[i + 3]))) {
@@ -385,6 +506,7 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
         free(wrkstr);
         wrkstr = cli_max_calloc(outlen + 1, sizeof(char));
         if (!wrkstr) {
+            pdfng_mark_alloc_failure(pdf, "PDF string escape result could not be allocated");
             free(output);
             return NULL;
         }
@@ -404,6 +526,7 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
         if (output) {
             wrkstr = cli_max_calloc(outlen + 1, sizeof(char));
             if (!wrkstr) {
+                pdfng_mark_alloc_failure(pdf, "PDF decrypted string buffer could not be allocated");
                 free(output);
                 return NULL;
             }
@@ -419,6 +542,11 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
 
     /* check for UTF-* and convert to UTF-8 */
     for (i = 0; i < wrklen; ++i) {
+        if (pdfng_checktimelimit_at(pdf, "PDF string encoding inspection reached the configured time limit", i)) {
+            free(wrkstr);
+            return NULL;
+        }
+
         if (((unsigned char)wrkstr[i] > (unsigned char)0x7f) || (wrkstr[i] == '\0')) {
             likelyutf = 1;
             break;
@@ -426,7 +554,7 @@ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     }
 
     if (likelyutf) {
-        output = pdf_convert_utf(wrkstr, wrklen);
+        output = pdf_convert_utf(pdf, wrkstr, wrklen);
         free(wrkstr);
         wrkstr = output;
     }
@@ -443,6 +571,10 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
     size_t len, checklen;
     char *res = NULL;
     uint32_t objid;
+    int object_reference;
+
+    if (pdfng_checktimelimit(pdf, "PDF referenced-object parsing reached the configured time limit"))
+        return NULL;
 
     if (PDF_OBJECT_RECURSION_LIMIT < pdf->parse_recursion_depth) {
         cli_dbgmsg("pdf_parse_string: Recursion limit reached.\n");
@@ -479,9 +611,13 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
         if (objsize < strlen(str) + 3)
             return NULL;
 
-        for (p1 = (char *)q; (size_t)(p1 - q) < objsize - checklen; p1++)
+        for (p1 = (char *)q; (size_t)(p1 - q) < objsize - checklen; p1++) {
+            if (pdfng_checktimelimit_at(pdf, "PDF string key search reached the configured time limit",
+                                        (size_t)(p1 - q)))
+                return NULL;
             if (!strncmp(p1, str, checklen))
                 break;
+        }
 
         if ((size_t)(p1 - q) == objsize - checklen)
             return NULL;
@@ -491,8 +627,14 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
         p1 = (char *)q;
     }
 
-    while ((size_t)(p1 - q) < objsize && isspace(p1[0]))
+    while ((size_t)(p1 - q) < objsize) {
+        if (pdfng_checktimelimit_at(pdf, "PDF string whitespace scan reached the configured time limit",
+                                    (size_t)(p1 - q)))
+            return NULL;
+        if (!isspace(p1[0]))
+            break;
         p1++;
+    }
 
     if ((size_t)(p1 - q) == objsize)
         return NULL;
@@ -505,7 +647,15 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
      */
 
     p2 = (char *)(q + objsize);
-    if (is_object_reference(p1, &p2, &objid)) {
+    object_reference = is_object_reference(pdf, p1, &p2, &objid);
+    if (object_reference == PDFNG_OBJECT_REFERENCE_TIMEOUT)
+        return NULL;
+    if (object_reference < 0) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+        return NULL;
+    }
+
+    if (object_reference > 0) {
         cl_error_t ret;
         struct pdf_obj *newobj;
         char *begin, *p3;
@@ -551,42 +701,56 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
 
         fd = open(newobj->path, O_RDONLY | O_BINARY);
         if (fd == -1) {
-            cli_unlink(newobj->path);
-            free(newobj->path);
-            newobj->path = NULL;
+            pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
             return NULL;
         }
 
         if (FSTAT(fd, &sb)) {
-            close(fd);
-            cli_unlink(newobj->path);
-            free(newobj->path);
-            newobj->path = NULL;
+            pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
             return NULL;
         }
 
         if (sb.st_size) {
-            begin = calloc(1, sb.st_size + 1);
-            if (!(begin)) {
-                close(fd);
-                cli_unlink(newobj->path);
-                free(newobj->path);
-                newobj->path = NULL;
+            if ((uint64_t)sb.st_size >= (uint64_t)CLI_MAX_ALLOCATION) {
+                if (pdf->ctx)
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF referenced object exceeds the contiguous parser allocation ceiling");
+                pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
                 return NULL;
             }
 
+            begin = cli_max_calloc(1, (size_t)sb.st_size + 1);
+            if (!(begin)) {
+                pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
+                return NULL;
+            }
+
+            if (pdfng_checktimelimit(pdf, "PDF referenced-object reload reached the configured time limit")) {
+                pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
+                free(begin);
+                return NULL;
+            }
             if (read(fd, begin, sb.st_size) != sb.st_size) {
-                close(fd);
-                cli_unlink(newobj->path);
-                free(newobj->path);
-                newobj->path = NULL;
+                pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
+                free(begin);
+                return NULL;
+            }
+            if (pdfng_checktimelimit(pdf, "PDF referenced-object reload reached the configured time limit")) {
+                pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
                 free(begin);
                 return NULL;
             }
 
             p3       = begin;
             objsize2 = sb.st_size;
-            while ((size_t)(p3 - begin) < objsize2 && isspace(p3[0])) {
+            while ((size_t)(p3 - begin) < objsize2) {
+                if (pdfng_checktimelimit_at(pdf, "PDF referenced-object whitespace scan reached the configured time limit",
+                                            (size_t)(p3 - begin))) {
+                    pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
+                    free(begin);
+                    return NULL;
+                }
+                if (!isspace(p3[0]))
+                    break;
                 p3++;
                 objsize2--;
             }
@@ -603,10 +767,7 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
                     if (!res) {
                         res = cli_max_calloc(1, objsize2 + 1);
                         if (!(res)) {
-                            close(fd);
-                            cli_unlink(newobj->path);
-                            free(newobj->path);
-                            newobj->path = NULL;
+                            pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
                             free(begin);
                             return NULL;
                         }
@@ -627,10 +788,7 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
             free(begin);
         }
 
-        close(fd);
-        cli_unlink(newobj->path);
-        free(newobj->path);
-        newobj->path = NULL;
+        pdfng_cleanup_referenced_object(pdf, &fd, &newobj->path);
 
         if (endchar)
             *endchar = p2;
@@ -642,8 +800,14 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
         /* Hex string */
 
         p2 = p1 + 1;
-        while ((size_t)(p2 - objstart) < objsize && *p2 != '>')
+        while ((size_t)(p2 - objstart) < objsize) {
+            if (pdfng_checktimelimit_at(pdf, "PDF hex string scan reached the configured time limit",
+                                        (size_t)(p2 - objstart)))
+                return NULL;
+            if (*p2 == '>')
+                break;
             p2++;
+        }
 
         if ((size_t)(p2 - objstart) == objsize) {
             return NULL;
@@ -681,24 +845,39 @@ char *pdf_parse_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *
     /* Make a best effort to find the end of the string and determine if UTF-* */
     p2 = ++p1;
 
-    while (p2 < objstart + objsize) {
-        int shouldbreak = 0;
+    {
+        unsigned int nesting = 1;
 
-        switch (*p2) {
-            case '\\':
-                p2++;
+        while (p2 < objstart + objsize) {
+            int shouldbreak = 0;
+
+            if (pdfng_checktimelimit_at(pdf, "PDF literal string scan reached the configured time limit",
+                                        (size_t)(p2 - p1)))
+                return NULL;
+
+            switch (*p2) {
+                case '\\':
+                    if (p2 + 1 >= objstart + objsize)
+                        return NULL;
+                    p2++;
+                    break;
+                case '(':
+                    nesting++;
+                    break;
+                case ')':
+                    nesting--;
+                    if (nesting == 0)
+                        shouldbreak = 1;
+                    break;
+            }
+
+            if (shouldbreak) {
+                p2--;
                 break;
-            case ')':
-                shouldbreak = 1;
-                break;
-        }
+            }
 
-        if (shouldbreak) {
-            p2--;
-            break;
+            p2++;
         }
-
-        p2++;
     }
 
     if (p2 >= objstart + objsize)
@@ -737,7 +916,7 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
     struct pdf_dict_node *node = NULL;
     const char *objstart;
     char *end;
-    unsigned int in_string = 0, ninner = 0;
+    unsigned int in_string = 0, in_comment = 0, ninner = 0;
 
     /* Sanity checking */
     if (!(pdf) || !(obj) || !(begin))
@@ -761,15 +940,31 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
     end = begin;
     while ((size_t)(end - objstart) < objsize) {
         int increment = 1;
+
+        if (pdfng_checktimelimit_at(pdf, "PDF dictionary boundary scan reached the configured time limit",
+                                    (size_t)(end - objstart)))
+            return NULL;
+
         if (in_string) {
             if (*end == '\\') {
+                if ((size_t)(end - objstart) >= objsize - 1)
+                    return NULL;
                 end += 2;
                 continue;
             }
 
-            if (*end == ')')
-                in_string = 0;
+            if (*end == '(')
+                in_string++;
+            else if (*end == ')')
+                in_string--;
 
+            end++;
+            continue;
+        }
+
+        if (in_comment) {
+            if (*end == '\r' || *end == '\n')
+                in_comment = 0;
             end++;
             continue;
         }
@@ -777,6 +972,9 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
         switch (*end) {
             case '(':
                 in_string = 1;
+                break;
+            case '%':
+                in_comment = 1;
                 break;
             case '<':
                 if ((size_t)(end - objstart) <= objsize - 2 && end[1] == '<')
@@ -798,15 +996,17 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
     }
 
     /* More sanity checking */
-    if ((size_t)(end - objstart) >= objsize - 2)
+    if ((size_t)(end - objstart) > objsize - 2)
         return NULL;
 
     if (end[0] != '>' || end[1] != '>')
         return NULL;
 
     res = calloc(1, sizeof(struct pdf_dict));
-    if (!(res))
+    if (!(res)) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary allocation failed");
         return NULL;
+    }
 
     /* Loop through each element of the dictionary */
     begin += 2;
@@ -816,23 +1016,68 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
         struct pdf_array *arr = NULL;
         unsigned int nhex     = 0, i;
 
-        /* Skip any whitespaces */
-        while (begin < end && isspace(begin[0]))
-            begin++;
+        if (pdfng_checktimelimit_at(pdf, "PDF dictionary traversal reached the configured time limit",
+                                    (size_t)(begin - objstart))) {
+            pdf_free_dict(res);
+            return NULL;
+        }
+
+        /* Skip whitespace and PDF comments between dictionary objects. */
+        while (begin < end) {
+            if (pdfng_checktimelimit_at(pdf, "PDF dictionary whitespace scan reached the configured time limit",
+                                        (size_t)(begin - objstart))) {
+                pdf_free_dict(res);
+                return NULL;
+            }
+            if (isspace((unsigned char)begin[0])) {
+                begin++;
+                continue;
+            }
+            if (begin[0] != '%')
+                break;
+            while (begin < end && begin[0] != '\r' && begin[0] != '\n') {
+                if (pdfng_checktimelimit_at(pdf, "PDF dictionary comment scan reached the configured time limit",
+                                            (size_t)(begin - objstart))) {
+                    pdf_free_dict(res);
+                    return NULL;
+                }
+                begin++;
+            }
+        }
 
         if (begin == end)
             break;
 
+        if (begin[0] != '/') {
+            pdf_free_dict(res);
+            return NULL;
+        }
+
         /* Get the key */
         p1 = begin + 1;
-        while (p1 < end && !isspace(p1[0])) {
+        while (p1 < end) {
             int breakout = 0;
+
+            if (pdfng_checktimelimit_at(pdf, "PDF dictionary key scan reached the configured time limit",
+                                        (size_t)(p1 - objstart))) {
+                pdf_free_dict(res);
+                return NULL;
+            }
+
+            if (isspace((unsigned char)p1[0]))
+                break;
 
             switch (*p1) {
                 case '<':
+                case '>':
                 case '[':
+                case ']':
                 case '(':
+                case ')':
                 case '/':
+                case '%':
+                case '{':
+                case '}':
                 case '\r':
                 case '\n':
                 case ' ':
@@ -843,10 +1088,8 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                     /* Key name obfuscated with hex characters */
                     nhex++;
                     if (p1 > end - 3) {
-                        if (endchar) {
-                            *endchar = end;
-                        }
-                        return res;
+                        pdf_free_dict(res);
+                        return NULL;
                     }
 
                     break;
@@ -858,12 +1101,17 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
             p1++;
         }
 
-        if (p1 == end)
-            break;
+        if (p1 == end) {
+            pdf_free_dict(res);
+            return NULL;
+        }
 
         key = cli_max_calloc((p1 - begin) + 2, 1);
-        if (!(key))
-            break;
+        if (!(key)) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary key allocation failed");
+            pdf_free_dict(res);
+            return NULL;
+        }
 
         if (nhex == 0) {
             /* Key isn't obfuscated with hex. Just copy the string */
@@ -871,8 +1119,18 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
             key[p1 - begin] = '\0';
         } else {
             for (i = 0, p2 = begin; p2 < p1; p2++, i++) {
+                if (pdfng_checktimelimit_at(pdf, "PDF dictionary key decoding reached the configured time limit",
+                                            (size_t)(p2 - objstart))) {
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
                 if (*p2 == '#') {
-                    cli_hex2str_to(p2 + 1, key + i, 2);
+                    if (cli_hex2str_to(p2 + 1, key + i, 2) == -1) {
+                        free(key);
+                        pdf_free_dict(res);
+                        return NULL;
+                    }
                     p2 += 2;
                 } else {
                     key[i] = *p2;
@@ -883,13 +1141,35 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
         /* Now for the value */
         begin = p1;
 
-        /* Skip any whitespaces */
-        while (begin < end && isspace(begin[0]))
-            begin++;
+        /* Skip whitespace and PDF comments before the value. */
+        while (begin < end) {
+            if (pdfng_checktimelimit_at(pdf, "PDF dictionary value whitespace scan reached the configured time limit",
+                                        (size_t)(begin - objstart))) {
+                free(key);
+                pdf_free_dict(res);
+                return NULL;
+            }
+            if (isspace((unsigned char)begin[0])) {
+                begin++;
+                continue;
+            }
+            if (begin[0] != '%')
+                break;
+            while (begin < end && begin[0] != '\r' && begin[0] != '\n') {
+                if (pdfng_checktimelimit_at(pdf, "PDF dictionary value-comment scan reached the configured time limit",
+                                            (size_t)(begin - objstart))) {
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
+                begin++;
+            }
+        }
 
         if (begin == end) {
             free(key);
-            break;
+            pdf_free_dict(res);
+            return NULL;
         }
 
         switch (begin[0]) {
@@ -897,12 +1177,36 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                 pdf->parse_recursion_depth++;
                 val = pdf_parse_string(pdf, obj, begin, end - objstart, NULL, &p1, NULL);
                 pdf->parse_recursion_depth--;
+                if (pdfng_checktimelimit(pdf, "PDF dictionary string parsing reached the configured time limit")) {
+                    free(key);
+                    if (val)
+                        free(val);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
+                if (val == NULL) {
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
                 begin = p1 + 2;
                 break;
             case '[':
                 pdf->parse_recursion_depth++;
                 arr = pdf_parse_array(pdf, obj, end - objstart, begin, &p1);
                 pdf->parse_recursion_depth--;
+                if (pdfng_checktimelimit(pdf, "PDF dictionary array parsing reached the configured time limit")) {
+                    free(key);
+                    if (arr)
+                        pdf_free_array(arr);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
+                if (arr == NULL) {
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
                 begin = p1 + 1;
                 break;
             case '<':
@@ -911,6 +1215,18 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                         pdf->parse_recursion_depth++;
                         dict = pdf_parse_dict(pdf, obj, end - objstart, begin, &p1);
                         pdf->parse_recursion_depth--;
+                        if (pdfng_checktimelimit(pdf, "PDF nested dictionary parsing reached the configured time limit")) {
+                            free(key);
+                            if (dict)
+                                pdf_free_dict(dict);
+                            pdf_free_dict(res);
+                            return NULL;
+                        }
+                        if (dict == NULL) {
+                            free(key);
+                            pdf_free_dict(res);
+                            return NULL;
+                        }
                         begin = p1 + 2;
                         break;
                     }
@@ -919,17 +1235,59 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                 pdf->parse_recursion_depth++;
                 val = pdf_parse_string(pdf, obj, begin, end - objstart, NULL, &p1, NULL);
                 pdf->parse_recursion_depth--;
+                if (pdfng_checktimelimit(pdf, "PDF dictionary string parsing reached the configured time limit")) {
+                    free(key);
+                    if (val)
+                        free(val);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
+                if (val == NULL) {
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
                 begin = p1 + 2;
                 break;
-            default:
-                p1 = (begin[0] == '/') ? begin + 1 : begin;
+            default: {
+                bool name_value = begin[0] == '/';
+
+                p1 = name_value ? begin + 1 : begin;
                 while (p1 < end) {
                     int shouldbreak = 0;
-                    switch (p1[0]) {
-                        case '>':
-                        case '/':
-                            shouldbreak = 1;
-                            break;
+
+                    if (pdfng_checktimelimit_at(pdf, "PDF dictionary value scan reached the configured time limit",
+                                                (size_t)(p1 - objstart))) {
+                        free(key);
+                        pdf_free_dict(res);
+                        return NULL;
+                    }
+
+                    if (name_value) {
+                        switch (p1[0]) {
+                            case '(':
+                            case ')':
+                            case '<':
+                            case '>':
+                            case '[':
+                            case ']':
+                            case '/':
+                            case '%':
+                            case '{':
+                            case '}':
+                                shouldbreak = 1;
+                                break;
+                            default:
+                                shouldbreak = isspace((unsigned char)p1[0]);
+                                break;
+                        }
+                    } else {
+                        switch (p1[0]) {
+                            case '>':
+                            case '/':
+                                shouldbreak = 1;
+                                break;
+                        }
                     }
 
                     if (shouldbreak)
@@ -938,31 +1296,65 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                     p1++;
                 }
 
-                is_object_reference(begin, &p1, NULL);
+                if (!name_value) {
+                    int object_reference =
+                        is_object_reference(pdf, begin, &p1, NULL);
+
+                    if (object_reference == PDFNG_OBJECT_REFERENCE_TIMEOUT) {
+                        free(key);
+                        pdf_free_dict(res);
+                        return NULL;
+                    }
+                    if (object_reference < 0)
+                        cli_mark_scan_incomplete(
+                            pdf->ctx,
+                            "PDF indirect object reference exceeds the packed object-ID width");
+                }
 
                 val = cli_max_calloc((p1 - begin) + 2, 1);
-                if (!(val))
-                    break;
+                if (!(val)) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary value allocation failed");
+                    free(key);
+                    pdf_free_dict(res);
+                    return NULL;
+                }
 
                 strncpy(val, begin, p1 - begin);
                 val[p1 - begin] = '\0';
 
-                if (p1[0] != '/')
+                if (name_value)
+                    begin = p1;
+                else if (p1[0] != '/')
                     begin = p1 + 1;
                 else
                     begin = p1;
 
                 break;
+            }
+        }
+
+        if (pdfng_checktimelimit(pdf, "PDF dictionary value parsing reached the configured time limit")) {
+            free(key);
+            if (dict)
+                pdf_free_dict(dict);
+            if (val)
+                free(val);
+            if (arr)
+                pdf_free_array(arr);
+            pdf_free_dict(res);
+            return NULL;
         }
 
         if (!(val) && !(dict) && !(arr)) {
             free(key);
-            break;
+            pdf_free_dict(res);
+            return NULL;
         }
 
         if (!(res->nodes)) {
             res->nodes = res->tail = node = calloc(1, sizeof(struct pdf_dict_node));
             if (!(node)) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary node allocation failed");
                 free(key);
                 if (dict)
                     pdf_free_dict(dict);
@@ -970,11 +1362,13 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                     free(val);
                 if (arr)
                     pdf_free_array(arr);
-                break;
+                pdf_free_dict(res);
+                return NULL;
             }
         } else {
             node = calloc(1, sizeof(struct pdf_dict_node));
             if (!(node)) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary node allocation failed");
                 free(key);
                 if (dict)
                     pdf_free_dict(dict);
@@ -982,7 +1376,8 @@ struct pdf_dict *pdf_parse_dict(struct pdf_struct *pdf, struct pdf_obj *obj, siz
                     free(val);
                 if (arr)
                     pdf_free_array(arr);
-                break;
+                pdf_free_dict(res);
+                return NULL;
             }
 
             node->prev = res->tail;
@@ -1019,7 +1414,7 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
     struct pdf_array_node *node = NULL;
     const char *objstart;
     char *end;
-    int in_string = 0, ninner = 0;
+    int in_string = 0, in_comment = 0, ninner = 0;
 
     /* Sanity checking */
     if (!(pdf) || !(obj) || !(begin))
@@ -1042,15 +1437,30 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
     /* Find the end of the array */
     end = begin;
     while ((size_t)(end - objstart) < objsize) {
+        if (pdfng_checktimelimit_at(pdf, "PDF array boundary scan reached the configured time limit",
+                                    (size_t)(end - objstart)))
+            return NULL;
+
         if (in_string) {
             if (*end == '\\') {
+                if ((size_t)(end - objstart) >= objsize - 1)
+                    return NULL;
                 end += 2;
                 continue;
             }
 
-            if (*end == ')')
-                in_string = 0;
+            if (*end == '(')
+                in_string++;
+            else if (*end == ')')
+                in_string--;
 
+            end++;
+            continue;
+        }
+
+        if (in_comment) {
+            if (*end == '\r' || *end == '\n')
+                in_comment = 0;
             end++;
             continue;
         }
@@ -1058,6 +1468,9 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
         switch (*end) {
             case '(':
                 in_string = 1;
+                break;
+            case '%':
+                in_comment = 1;
                 break;
             case '[':
                 ninner++;
@@ -1081,8 +1494,10 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
         return NULL;
 
     res = calloc(1, sizeof(struct pdf_array));
-    if (!(res))
+    if (!(res)) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF array allocation failed");
         return NULL;
+    }
 
     begin++;
     while (begin < end) {
@@ -1090,8 +1505,33 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
         struct pdf_array *arr = NULL;
         struct pdf_dict *dict = NULL;
 
-        while (begin < end && isspace(begin[0]))
-            begin++;
+        if (pdfng_checktimelimit_at(pdf, "PDF array traversal reached the configured time limit",
+                                    (size_t)(begin - objstart))) {
+            pdf_free_array(res);
+            return NULL;
+        }
+
+        while (begin < end) {
+            if (pdfng_checktimelimit_at(pdf, "PDF array whitespace scan reached the configured time limit",
+                                        (size_t)(begin - objstart))) {
+                pdf_free_array(res);
+                return NULL;
+            }
+            if (isspace((unsigned char)begin[0])) {
+                begin++;
+                continue;
+            }
+            if (begin[0] != '%')
+                break;
+            while (begin < end && begin[0] != '\r' && begin[0] != '\n') {
+                if (pdfng_checktimelimit_at(pdf, "PDF array comment scan reached the configured time limit",
+                                            (size_t)(begin - objstart))) {
+                    pdf_free_array(res);
+                    return NULL;
+                }
+                begin++;
+            }
+        }
 
         if (begin == end)
             break;
@@ -1102,6 +1542,10 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
                     pdf->parse_recursion_depth++;
                     dict = pdf_parse_dict(pdf, obj, end - objstart, begin, &begin);
                     pdf->parse_recursion_depth--;
+                    if (dict == NULL) {
+                        pdf_free_array(res);
+                        return NULL;
+                    }
                     begin += 2;
                     break;
                 }
@@ -1112,60 +1556,106 @@ struct pdf_array *pdf_parse_array(struct pdf_struct *pdf, struct pdf_obj *obj, s
                 pdf->parse_recursion_depth++;
                 val = pdf_parse_string(pdf, obj, begin, end - objstart, NULL, &begin, NULL);
                 pdf->parse_recursion_depth--;
+                if (val == NULL) {
+                    pdf_free_array(res);
+                    return NULL;
+                }
                 begin += 2;
                 break;
             case '[':
                 pdf->parse_recursion_depth++;
                 arr = pdf_parse_array(pdf, obj, end - objstart, begin, &begin);
                 pdf->parse_recursion_depth--;
+                if (arr == NULL) {
+                    pdf_free_array(res);
+                    return NULL;
+                }
                 begin += 1;
                 break;
-            default:
+            default: {
                 p1 = end;
-                if (!is_object_reference(begin, &p1, NULL)) {
+                int object_reference = is_object_reference(pdf, begin, &p1, NULL);
+
+                if (object_reference == PDFNG_OBJECT_REFERENCE_TIMEOUT) {
+                    pdf_free_array(res);
+                    return NULL;
+                }
+
+                if (object_reference < 0) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+                    object_reference = 0;
+                }
+
+                if (object_reference == 0) {
                     p1 = begin + 1;
-                    while (p1 < end && !isspace(p1[0]))
+                    while (p1 < end) {
+                        if (pdfng_checktimelimit_at(pdf, "PDF array value scan reached the configured time limit",
+                                                    (size_t)(p1 - objstart))) {
+                            pdf_free_array(res);
+                            return NULL;
+                        }
+                        if (isspace((unsigned char)p1[0]))
+                            break;
                         p1++;
+                    }
                 }
 
                 val = cli_max_calloc((p1 - begin) + 2, 1);
-                if (!(val))
-                    break;
+                if (!(val)) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF array value allocation failed");
+                    pdf_free_array(res);
+                    return NULL;
+                }
 
                 strncpy(val, begin, p1 - begin);
                 val[p1 - begin] = '\0';
 
                 begin = p1;
                 break;
+            }
         }
 
-        /* Parse error, just return what we could */
-        if (!(val) && !(arr) && !(dict))
-            break;
+        if (pdfng_checktimelimit(pdf, "PDF array value parsing reached the configured time limit")) {
+            if (dict)
+                pdf_free_dict(dict);
+            if (val)
+                free(val);
+            if (arr)
+                pdf_free_array(arr);
+            pdf_free_array(res);
+            return NULL;
+        }
+
+        if (!(val) && !(arr) && !(dict)) {
+            pdf_free_array(res);
+            return NULL;
+        }
 
         if (!(node)) {
             res->nodes = res->tail = node = calloc(1, sizeof(struct pdf_array_node));
             if (!(node)) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF array node allocation failed");
                 if (dict)
                     pdf_free_dict(dict);
                 if (val)
                     free(val);
                 if (arr)
                     pdf_free_array(arr);
-
-                break;
+                pdf_free_array(res);
+                return NULL;
             }
         } else {
             node = calloc(1, sizeof(struct pdf_array_node));
             if (!(node)) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF array node allocation failed");
                 if (dict)
                     pdf_free_dict(dict);
                 if (val)
                     free(val);
                 if (arr)
                     pdf_free_array(arr);
-
-                break;
+                pdf_free_array(res);
+                return NULL;
             }
 
             node->prev = res->tail;

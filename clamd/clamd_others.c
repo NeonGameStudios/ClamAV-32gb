@@ -55,6 +55,7 @@
 #endif
 
 #include <pthread.h>
+#include <stdint.h>
 
 #if HAVE_POLL
 #if HAVE_POLL_H
@@ -211,6 +212,13 @@ int writen(int fd, void *buff, unsigned int count)
             }
             return -1;
         }
+        if (retval == 0) {
+            /* A successful zero-byte write cannot make progress when todo is
+             * non-zero.  Treat it as an I/O failure instead of spinning
+             * forever on a stalled descriptor. */
+            errno = EIO;
+            return -1;
+        }
         todo -= retval;
         current += retval;
     } while (todo > 0);
@@ -222,15 +230,21 @@ static int
 realloc_polldata(struct fd_data *data)
 {
 #ifdef HAVE_POLL
+    struct pollfd *poll_data;
+
     if (data->poll_data_nfds == data->nfds)
         return 0;
-    if (data->poll_data)
-        free(data->poll_data);
-    data->poll_data = malloc(data->nfds * sizeof(*data->poll_data));
-    if (!data->poll_data) {
+    if (data->nfds > SIZE_MAX / sizeof(*poll_data)) {
+        logg(LOGG_ERROR, "realloc_polldata: poll_data size overflow\n");
+        return -1;
+    }
+    poll_data = malloc(data->nfds * sizeof(*poll_data));
+    if (!poll_data) {
         logg(LOGG_ERROR, "realloc_polldata: Memory allocation failed for poll_data\n");
         return -1;
     }
+    free(data->poll_data);
+    data->poll_data = poll_data;
     data->poll_data_nfds = data->nfds;
 #endif
     return 0;
@@ -257,6 +271,13 @@ void fds_cleanup(struct fd_data *data)
 
     for (i = 0, j = 0; i < data->nfds; i++) {
         if (data->buf[i].fd < 0) {
+#ifdef HAVE_FD_PASSING
+            if (data->buf[i].recvfd != -1) {
+                logg(LOGG_DEBUG_NV, "Closing unclaimed FD: %d\n", data->buf[i].recvfd);
+                close(data->buf[i].recvfd);
+                data->buf[i].recvfd = -1;
+            }
+#endif
             if (data->buf[i].buffer)
                 free(data->buf[i].buffer);
             continue;
@@ -378,6 +399,7 @@ buf_init(struct fd_buf *buf, int listen_only, int timeout)
     buf->quota_source      = CLAMD_QUOTA_SOURCE_NONE;
     buf->structured_report = 0;
     buf->response_sent     = 0;
+    buf->stream_admission_reserved = 0;
     buf->dumpname          = NULL;
     buf->group             = NULL;
     buf->term              = '\0';
@@ -433,8 +455,11 @@ int fds_add(struct fd_data *data, int fd, int listen_only, int timeout)
     data->buf               = buf;
     data->nfds              = n;
     data->buf[n - 1].buffer = NULL;
-    if (buf_init(&data->buf[n - 1], listen_only, timeout) < 0)
+    data->buf[n - 1].fd     = -1;
+    if (buf_init(&data->buf[n - 1], listen_only, timeout) < 0) {
+        data->nfds--;
         return -1;
+    }
     data->buf[n - 1].fd = fd;
     return 0;
 }
@@ -477,7 +502,8 @@ void fds_remove(struct fd_data *data, int fd)
  * is received on any of the sockets.
  * Must be called with buf_mutex lock held.
  */
-/* TODO: handle ReadTimeout */
+/* Apply each descriptor's command/read deadline before polling. A zero
+ * timeout_at is the explicit no-deadline sentinel used by ReadTimeout=0. */
 int fds_poll_recv(struct fd_data *data, int timeout, int check_signals,
                   void *event)
 {
@@ -505,8 +531,8 @@ int fds_poll_recv(struct fd_data *data, int timeout, int check_signals,
         closest_timeout = 0;
     for (i = 0; i < data->nfds; i++) {
         time_t timeout_at = data->buf[i].timeout_at;
-        if (timeout_at && timeout_at < now) {
-            /* timed out */
+        if (timeout_at && timeout_at <= now) {
+            /* timed out at or beyond the configured deadline */
             data->buf[i].got_newdata = -2;
             /* we must return immediately from poll/select, we have a timeout! */
             closest_timeout = now;
@@ -540,7 +566,7 @@ int fds_poll_recv(struct fd_data *data, int timeout, int check_signals,
     }
     for (i = 0; i < data->nfds; i++) {
         data->poll_data[i].fd      = data->buf[i].fd;
-        data->poll_data[i].events  = POLLIN;
+        data->poll_data[i].events  = (data->buf[i].mode == MODE_WAITQUEUE) ? 0 : POLLIN;
         data->poll_data[i].revents = 0;
     }
     do {
@@ -626,7 +652,7 @@ int fds_poll_recv(struct fd_data *data, int timeout, int check_signals,
             FD_ZERO(&rfds);
             for (i = 0; i < data->nfds; i++) {
                 int fd = data->buf[i].fd;
-                if (fd >= 0)
+                if (fd >= 0 && data->buf[i].mode != MODE_WAITQUEUE)
                     FD_SET(fd, &rfds);
             }
             tv.tv_sec  = timeout;
@@ -711,15 +737,23 @@ void fds_free(struct fd_data *data)
     unsigned i;
     fds_lock(data);
     for (i = 0; i < data->nfds; i++) {
+#ifdef HAVE_FD_PASSING
+        if (data->buf[i].recvfd != -1) {
+            logg(LOGG_DEBUG_NV, "Closing unclaimed FD: %d\n", data->buf[i].recvfd);
+            close(data->buf[i].recvfd);
+            data->buf[i].recvfd = -1;
+        }
         if (data->buf[i].buffer) {
             free(data->buf[i].buffer);
         }
+#endif
     }
     if (data->buf)
         free(data->buf);
 #ifdef HAVE_POLL
     if (data->poll_data)
         free(data->poll_data);
+    data->poll_data_nfds = 0;
 #endif
     data->buf  = NULL;
     data->nfds = 0;

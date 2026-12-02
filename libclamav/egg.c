@@ -70,6 +70,7 @@
 
 #include "egg.h"
 #include "entconv.h"
+#include "scanners.h"
 #include "str.h"
 
 #ifndef WCHAR
@@ -323,6 +324,12 @@ typedef struct {
 } egg_filename;
 
 typedef struct {
+    size_t offset;
+    size_t length;
+    uint16_t codepage;
+} egg_metadata_range;
+
+typedef struct {
     encrypt_header* header; /* Global Encryption Header */
     union {
         aes_lea_128* al128;
@@ -353,6 +360,7 @@ typedef struct {
 
 typedef struct {
     fmap_t* map;
+    cli_ctx* ctx;
     size_t offset;
     uint64_t fileExtractionIndex;
     int bSolid; /* Solid == all files compressed together. */
@@ -365,7 +373,125 @@ typedef struct {
     egg_block** blocks;
     uint64_t nComments;
     char** comments;
+    uint64_t nMetadataRanges;
+    egg_metadata_range* metadataRanges;
+    uint64_t metadataRangesReserved;
 } egg_handle;
+
+static cl_error_t egg_checktimelimit(const egg_handle* handle)
+{
+    cl_error_t status;
+
+    if (handle == NULL || handle->ctx == NULL)
+        return CL_SUCCESS;
+
+    status = cli_checktimelimit(handle->ctx);
+    if (status != CL_SUCCESS)
+        cli_mark_scan_incomplete_specific(handle->ctx, "EGG traversal reached the configured time limit");
+
+    return status;
+}
+
+static cl_error_t egg_add_metadata_range(egg_handle* handle, size_t offset, size_t length,
+                                         uint16_t codepage)
+{
+    egg_metadata_range* ranges;
+    egg_metadata_range* range;
+    size_t old_size;
+    size_t new_size;
+    uint64_t growth;
+    cl_error_t status;
+
+    if (handle == NULL || length == 0 || offset > handle->map->len ||
+        length > handle->map->len - offset)
+        return CL_EARG;
+    if (handle->nMetadataRanges >= CLI_MAX_ALLOCATION / sizeof(*handle->metadataRanges))
+        return CL_EMAXSIZE;
+
+    old_size = sizeof(*handle->metadataRanges) * (size_t)handle->nMetadataRanges;
+    new_size = sizeof(*handle->metadataRanges) * (size_t)(handle->nMetadataRanges + 1);
+    growth   = (uint64_t)(new_size - old_size);
+
+    if (handle->ctx != NULL) {
+        status = cli_scan_reserve_contiguous(handle->ctx, growth);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
+    ranges = cli_max_realloc(handle->metadataRanges,
+                             new_size);
+    if (ranges == NULL) {
+        if (handle->ctx != NULL)
+            cli_scan_release_contiguous(handle->ctx, growth);
+        return CL_EMEM;
+    }
+    handle->metadataRanges = ranges;
+    handle->metadataRangesReserved += growth;
+
+    range           = &handle->metadataRanges[handle->nMetadataRanges++];
+    range->offset   = offset;
+    range->length   = length;
+    range->codepage = codepage;
+    return CL_SUCCESS;
+}
+
+static const uint8_t* egg_read_range(egg_handle* handle, size_t offset, size_t length, cl_error_t* status,
+                                     const char* truncated_reason, const char* read_failure_reason)
+{
+    const uint8_t* data;
+
+    if (handle == NULL || handle->map == NULL || length == 0 || offset > handle->map->len ||
+        length > handle->map->len - offset) {
+        if (status != NULL)
+            *status = CL_EPARSE;
+        if (handle != NULL && handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, truncated_reason);
+        return NULL;
+    }
+
+    data = (const uint8_t*)fmap_need_off_once(handle->map, offset, length);
+    if (data == NULL) {
+        if (status != NULL)
+            *status = CL_EREAD;
+        if (handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, read_failure_reason);
+        return NULL;
+    }
+
+    if (status != NULL)
+        *status = CL_SUCCESS;
+    return data;
+}
+
+static const uint8_t* egg_read_fixed_range(egg_handle* handle, size_t offset, size_t length, cl_error_t* status)
+{
+    return egg_read_range(handle, offset, length, status,
+                          "EGG fixed metadata is truncated",
+                          "EGG fixed metadata could not be read completely");
+}
+
+static const uint8_t* egg_read_extra_range(egg_handle* handle, size_t offset, size_t length, cl_error_t* status)
+{
+    return egg_read_range(handle, offset, length, status,
+                          "EGG extra-field data is truncated",
+                          "EGG extra-field data could not be read completely");
+}
+
+static bool egg_extra_span_present(egg_handle* handle, size_t offset, size_t length, cl_error_t* status)
+{
+    if (handle == NULL || handle->map == NULL || offset > handle->map->len ||
+        length > handle->map->len - offset) {
+        if (status != NULL)
+            *status = CL_EPARSE;
+        if (handle != NULL && handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG extra-field data is truncated");
+        return false;
+    }
+
+    if (status != NULL)
+        *status = CL_SUCCESS;
+    return true;
+}
 
 #define EGG_VALIDATE_HANDLE(h) \
     ((!handle || !handle->map || (handle->offset > handle->map->len)) ? CL_EARG : CL_SUCCESS)
@@ -591,6 +717,53 @@ done:
     return status;
 }
 
+static cl_error_t egg_parse_encrypt_header_bounded(egg_handle* handle, size_t offset, size_t size,
+                                                   egg_encrypt** encryptInfo)
+{
+    const uint8_t* index;
+    const encrypt_header* header;
+    size_t required;
+    cl_error_t status = CL_EPARSE;
+
+    if (handle == NULL || encryptInfo == NULL || size < sizeof(encrypt_header))
+        return CL_EPARSE;
+    if (!egg_extra_span_present(handle, offset, size, &status))
+        return status;
+
+    index = egg_read_extra_range(handle, offset, sizeof(encrypt_header), &status);
+    if (index == NULL)
+        return status;
+
+    header   = (const encrypt_header*)index;
+    required = sizeof(encrypt_header);
+    switch (header->encrypt_method) {
+        case ENCRYPT_HEADER_ENCRYPT_METHOD_XOR:
+            required += sizeof(zip2_xor_keybase);
+            if (size != required)
+                return CL_EPARSE;
+            break;
+        case ENCRYPT_HEADER_ENCRYPT_METHOD_AES128:
+        case ENCRYPT_HEADER_ENCRYPT_METHOD_LEA128:
+            required += sizeof(aes_lea_128);
+            if (size < required)
+                return CL_EPARSE;
+            break;
+        case ENCRYPT_HEADER_ENCRYPT_METHOD_AES256:
+        case ENCRYPT_HEADER_ENCRYPT_METHOD_LEA256:
+            required += sizeof(aes_lea_256);
+            if (size < required)
+                return CL_EPARSE;
+            break;
+        default:
+            break;
+    }
+
+    index = egg_read_extra_range(handle, offset, required, &status);
+    if (index == NULL)
+        return status;
+    return egg_parse_encrypt_header(index, size, encryptInfo);
+}
+
 static cl_error_t egg_parse_comment_header(const uint8_t* index, size_t size, extra_field* extraField, char** commentInfo)
 {
     cl_error_t status = CL_EPARSE;
@@ -681,7 +854,7 @@ static cl_error_t egg_parse_block_headers(egg_handle* handle, egg_block** block)
      * 1st:
      *   Block headers must start with the block_header.
      */
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(block_header));
+    index = egg_read_fixed_range(handle, handle->offset, sizeof(block_header), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_block_headers: File buffer too small to contain block header.\n");
         goto done;
@@ -725,13 +898,13 @@ static cl_error_t egg_parse_block_headers(egg_handle* handle, egg_block** block)
      *      a) EOFARC
      */
 
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(magic32_t));
+    index = egg_read_fixed_range(handle, handle->offset, sizeof(magic32_t), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_block_headers: File buffer too small to contain end of archive magic bytes.\n");
         goto done;
     }
 
-    magic = le32_to_host(*((uint32_t*)index));
+    magic = (uint32_t)cli_readint32(index);
     if (EOFARC != magic) {
         cli_dbgmsg("egg_parse_block_headers: EOFARC missing after block header.  Found these bytes instead: %08x. (%s)\n", magic, getMagicHeaderName(magic));
         goto done;
@@ -799,9 +972,13 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
     cl_error_t status = CL_EPARSE;
 
     const uint8_t* index    = NULL;
+    extra_field extraFieldStorage;
     extra_field* extraField = NULL;
     uint32_t magic          = 0;
     uint32_t size           = 0;
+    size_t size_field_size  = 0;
+    size_t payload_offset   = 0;
+    size_t payload_size     = 0;
 
     if (!handle) {
         cli_errmsg("egg_parse_archive_extra_field: Invalid args!\n");
@@ -814,13 +991,14 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
         goto done;
     }
 
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(extra_field));
+    index = egg_read_extra_range(handle, handle->offset, sizeof(extra_field), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_archive_extra_field: File buffer too small to contain extra_field header.\n");
         goto done;
     }
 
-    extraField = (extra_field*)index;
+    memcpy(&extraFieldStorage, index, sizeof(extraFieldStorage));
+    extraField = &extraFieldStorage;
 
     cli_dbgmsg("egg_parse_archive_extra_field: extra_field->magic:    %08x (%s)\n", le32_to_host(extraField->magic), getMagicHeaderName(le32_to_host(extraField->magic)));
     cli_dbgmsg("egg_parse_archive_extra_field: extra_field->bit_flag: %02x\n", extraField->bit_flag);
@@ -829,38 +1007,49 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
 
     if (extraField->bit_flag & EXTRA_FIELD_FLAGS_SIZE_IS_4BYTES) {
         /* size is uint32_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint32_t));
+        index = egg_read_extra_range(handle, handle->offset, sizeof(uint32_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_archive_extra_field: File buffer too small to contain extra_field header.\n");
             goto done;
         }
 
-        size = le32_to_host(*(uint32_t*)index);
+        size = (uint32_t)cli_readint32(index);
 
         handle->offset += sizeof(uint32_t);
+        size_field_size = sizeof(uint32_t);
     } else {
         /* size is uint16_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint16_t));
+        index = egg_read_extra_range(handle, handle->offset, sizeof(uint16_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_archive_extra_field: File buffer too small to contain extra_field header.\n");
             goto done;
         }
 
-        size = le16_to_host(*(uint16_t*)index);
+        size = (uint16_t)cli_readint16(index);
 
         handle->offset += sizeof(uint16_t);
+        size_field_size = sizeof(uint16_t);
     }
 
     cli_dbgmsg("egg_parse_archive_extra_field: extra_field->size:     %u\n", size);
 
-    if (size > CLI_MAX_ALLOCATION) {
-        cli_warnmsg("egg_parse_archive_extra_field: extra field exceeds bounded metadata limit\n");
-        status = CL_EMAXSIZE;
-        goto done;
+    magic          = le32_to_host(extraField->magic);
+    payload_offset = handle->offset;
+    payload_size   = size;
+    if (magic == ENCRYPT_HEADER_MAGIC) {
+        size_t header_size = sizeof(extra_field) + size_field_size;
+
+        if (payload_size < header_size) {
+            cli_warnmsg("egg_parse_archive_extra_field: encryption header size underflow\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+        payload_size -= header_size;
     }
+    if (!egg_extra_span_present(handle, payload_offset, payload_size, &status))
+        goto done;
 
-    magic = le32_to_host(extraField->magic);
-
+    status = CL_EFORMAT;
     switch (magic) {
         case SOLID_COMPRESSION_MAGIC: {
             /*
@@ -900,10 +1089,10 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
             handle->bSplit = 1;
             cli_warnmsg("egg_parse_archive_extra_field: Split archive. Split archives are single archives split into multiple .egg volumes.\n");
 
-            if (sizeof(split_compression) != size) {
-                cli_dbgmsg("egg_parse_archive_extra_field: size in extra_field is different than size of split_compression (%zu != %u).\n", sizeof(split_compression), size);
+            if (sizeof(split_compression) != payload_size) {
+                cli_dbgmsg("egg_parse_archive_extra_field: size in extra_field is different than size of split_compression (%zu != %zu).\n", sizeof(split_compression), payload_size);
             } else {
-                index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(split_compression));
+                index = egg_read_extra_range(handle, payload_offset, sizeof(split_compression), &status);
                 if (!index) {
                     cli_dbgmsg("egg_parse_archive_extra_field: File buffer too small to contain split compression header.\n");
                     goto done;
@@ -929,25 +1118,8 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
                 goto done;
             }
 
-            /*
-             * Fudge factor.
-             * The documentation is hazy about how the encrypt header works.
-             * From testing, it seems that for encrypted files, the size in the extra_field includes the size OF the extra field.
-             */
-            if (size < sizeof(extra_field) + sizeof(uint16_t)) {
-                cli_warnmsg("egg_parse_archive_extra_field: encryption header size underflow\n");
-                status = CL_EFORMAT;
-                goto done;
-            }
-            size -= sizeof(extra_field) + sizeof(uint16_t);
-
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, size);
-            if (!index) {
-                cli_errmsg("egg_parse_archive_extra_field: File buffer too small to contain encryption headers.\n");
-                goto done;
-            }
-
-            if (CL_SUCCESS != egg_parse_encrypt_header(index, size, &handle->encrypt)) {
+            if (CL_SUCCESS != (status = egg_parse_encrypt_header_bounded(handle, payload_offset,
+                                                                         payload_size, &handle->encrypt))) {
                 cli_errmsg("egg_parse_archive_extra_field: Failed to parse encryption headers.\n");
                 goto done;
             }
@@ -958,7 +1130,7 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
         }
     }
 
-    handle->offset += size;
+    handle->offset = payload_offset + payload_size;
 
     status = CL_SUCCESS;
 
@@ -1049,10 +1221,14 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
 {
     cl_error_t status = CL_EPARSE;
 
-    const uint8_t* index    = NULL;
-    extra_field* extraField = NULL;
-    uint32_t magic          = 0;
-    uint32_t size           = 0;
+    const uint8_t* index     = NULL;
+    extra_field extraFieldStorage;
+    extra_field* extraField  = NULL;
+    uint32_t magic           = 0;
+    uint32_t size            = 0;
+    size_t size_field_size   = 0;
+    size_t payload_offset    = 0;
+    size_t payload_size      = 0;
 
     if (!handle || !eggFile) {
         cli_errmsg("egg_parse_file_extra_field: Invalid args!\n");
@@ -1065,13 +1241,14 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
         goto done;
     }
 
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(extra_field));
+    index = egg_read_extra_range(handle, handle->offset, sizeof(extra_field), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain extra_field header.\n");
         goto done;
     }
 
-    extraField = (extra_field*)index;
+    memcpy(&extraFieldStorage, index, sizeof(extraFieldStorage));
+    extraField = &extraFieldStorage;
 
     cli_dbgmsg("egg_parse_file_extra_field: extra_field->magic:    %08x (%s)\n", le32_to_host(extraField->magic), getMagicHeaderName(le32_to_host(extraField->magic)));
     cli_dbgmsg("egg_parse_file_extra_field: extra_field->bit_flag: %02x\n", extraField->bit_flag);
@@ -1080,46 +1257,57 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
 
     if (extraField->bit_flag & EXTRA_FIELD_FLAGS_SIZE_IS_4BYTES) {
         /* size is uint32_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint32_t));
+        index = egg_read_extra_range(handle, handle->offset, sizeof(uint32_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain extra_field header.\n");
             goto done;
         }
 
-        size = le32_to_host(*(uint32_t*)index);
+        size = (uint32_t)cli_readint32(index);
 
         handle->offset += sizeof(uint32_t);
+        size_field_size = sizeof(uint32_t);
     } else {
         /* size is uint16_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint16_t));
+        index = egg_read_extra_range(handle, handle->offset, sizeof(uint16_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain extra_field header.\n");
             goto done;
         }
 
-        size = le16_to_host(*(uint16_t*)index);
+        size = (uint16_t)cli_readint16(index);
 
         handle->offset += sizeof(uint16_t);
+        size_field_size = sizeof(uint16_t);
     }
 
     cli_dbgmsg("egg_parse_file_extra_field: extra_field->size:     %u\n", size);
 
-    if (size > CLI_MAX_ALLOCATION) {
-        cli_warnmsg("egg_parse_file_extra_field: extra field exceeds bounded metadata limit\n");
-        status = CL_EMAXSIZE;
-        goto done;
+    magic          = le32_to_host(extraField->magic);
+    payload_offset = handle->offset;
+    payload_size   = size;
+    if (magic == ENCRYPT_HEADER_MAGIC) {
+        size_t header_size = sizeof(extra_field) + size_field_size;
+
+        if (payload_size < header_size) {
+            cli_warnmsg("egg_parse_file_extra_field: encryption header size underflow\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+        payload_size -= header_size;
     }
-
-    magic = le32_to_host(extraField->magic);
-
+    if (!egg_extra_span_present(handle, payload_offset, payload_size, &status))
+        goto done;
+    status = CL_EFORMAT;
     switch (magic) {
         case FILENAME_HEADER_MAGIC: {
             /*
              * File Filename Header
              */
             uint16_t codepage       = 0; /* Windows code page https://docs.microsoft.com/en-us/windows/desktop/Intl/code-page-identifiers) */
-            uint32_t name_size      = 0;
-            uint32_t remaining_size = size;
+            size_t name_offset      = payload_offset;
+            size_t name_size        = 0;
+            size_t remaining_size   = payload_size;
 
             char* name_utf8       = NULL;
             size_t name_utf8_size = 0;
@@ -1129,16 +1317,17 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                 goto done;
             }
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, size);
-            if (!index) {
-                cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain name fields.\n");
-                goto done;
-            }
-
             if (extraField->bit_flag & FILENAME_HEADER_FLAGS_ENCRYPT)
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->bit_flag: encrypted\n");
             else
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->bit_flag: not encrypted\n");
+
+            if (extraField->bit_flag & FILENAME_HEADER_FLAGS_ENCRYPT) {
+                if (handle->ctx != NULL)
+                    cli_mark_scan_incomplete(handle->ctx, "EGG encrypted filename prevents metadata inspection");
+                status = CL_EUNPACK;
+                goto done;
+            }
 
             if (extraField->bit_flag & FILENAME_HEADER_FLAGS_RELATIVE_PATH_INSTEAD_OF_ABSOLUTE)
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->bit_flag: relative-path\n");
@@ -1157,10 +1346,12 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                     cli_dbgmsg("egg_parse_file_extra_field: size too small for locale information.\n");
                     goto done;
                 }
-                codepage = *(uint16_t*)index;
+                index = egg_read_extra_range(handle, name_offset, sizeof(uint16_t), &status);
+                if (index == NULL)
+                    goto done;
+                codepage = (uint16_t)cli_readint16(index);
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->codepage:       %u\n", codepage);
-                index += sizeof(uint16_t);
-                handle->offset += sizeof(uint16_t);
+                name_offset += sizeof(uint16_t);
                 remaining_size -= sizeof(uint16_t);
             }
 
@@ -1171,10 +1362,12 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                     cli_dbgmsg("egg_parse_file_extra_field: size too small for parent_path_id.\n");
                     goto done;
                 }
-                eggFile->filename.parent_path_id = *(uint16_t*)index;
+                index = egg_read_extra_range(handle, name_offset, sizeof(uint32_t), &status);
+                if (index == NULL)
+                    goto done;
+                eggFile->filename.parent_path_id = (uint32_t)cli_readint32(index);
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->parent_path_id: %u\n", eggFile->filename.parent_path_id);
-                index += sizeof(uint32_t);
-                handle->offset += sizeof(uint32_t);
+                name_offset += sizeof(uint32_t);
                 remaining_size -= sizeof(uint32_t);
             }
 
@@ -1184,6 +1377,34 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
             }
             name_size = remaining_size;
 
+            if (0 == codepage)
+                codepage = CODEPAGE_UTF8;
+            status = egg_add_metadata_range(handle, name_offset, name_size, codepage);
+            if (status != CL_SUCCESS)
+                goto done;
+
+            if (name_size > CLI_MAX_ALLOCATION) {
+                if (handle->ctx == NULL) {
+                    cli_warnmsg("egg_parse_file_extra_field: filename exceeds legacy string-metadata limit\n");
+                    status = CL_EMAXSIZE;
+                    goto done;
+                }
+
+                eggFile->filename.name_utf8 = cli_genfname(NULL);
+                if (eggFile->filename.name_utf8 == NULL) {
+                    status = CL_EMEM;
+                    goto done;
+                }
+                cli_dbgmsg("egg_parse_file_extra_field: retained bounded generated name for oversized filename metadata\n");
+                break;
+            }
+
+            index = egg_read_extra_range(handle, name_offset, name_size, &status);
+            if (!index) {
+                cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain name string.\n");
+                goto done;
+            }
+
             /*
              * Store name as UTF-8 string.
              */
@@ -1191,16 +1412,9 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                 /* Convert ANSI codepage to UTF-8. EGG format explicitly supports:
                  * - 949 (Korean Unified Code)
                  * - 932 (Japanese Shift-JIS) */
-                if (0 == codepage) {
-                    if (CL_SUCCESS != cli_codepage_to_utf8((char*)index, name_size, CODEPAGE_UTF8, &name_utf8, &name_utf8_size)) {
-                        cli_dbgmsg("egg_parse_file_extra_field: failed to convert codepage \"0\" to UTF-8\n");
-                        name_utf8 = cli_genfname(NULL);
-                    }
-                } else {
-                    if (CL_SUCCESS != cli_codepage_to_utf8((char*)index, name_size, codepage, &name_utf8, &name_utf8_size)) {
-                        cli_dbgmsg("egg_parse_file_extra_field: failed to convert codepage %u to UTF-8\n", codepage);
-                        name_utf8 = cli_genfname(NULL);
-                    }
+                if (CL_SUCCESS != cli_codepage_to_utf8((char*)index, name_size, codepage, &name_utf8, &name_utf8_size)) {
+                    cli_dbgmsg("egg_parse_file_extra_field: failed to convert codepage %u to UTF-8\n", codepage);
+                    name_utf8 = cli_genfname(NULL);
                 }
             } else {
                 /* Should already be UTF-8. Use as-is.. */
@@ -1224,13 +1438,32 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
             cl_error_t retval = CL_EPARSE;
             char* comment     = NULL;
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, size);
+            if (extraField->bit_flag & COMMENT_HEADER_FLAGS_ENCRYPT) {
+                if (handle->ctx != NULL)
+                    cli_mark_scan_incomplete(handle->ctx, "EGG encrypted file comment prevents metadata inspection");
+                status = CL_EUNPACK;
+                goto done;
+            }
+
+            status = egg_add_metadata_range(handle, payload_offset, payload_size, CODEPAGE_UTF8);
+            if (status != CL_SUCCESS)
+                goto done;
+
+            if (handle->ctx != NULL && payload_size > CLI_MAX_ALLOCATION)
+                break;
+            if (payload_size > CLI_MAX_ALLOCATION) {
+                cli_warnmsg("egg_parse_file_extra_field: file comment exceeds legacy string-metadata limit\n");
+                status = CL_EMAXSIZE;
+                goto done;
+            }
+
+            index = egg_read_extra_range(handle, payload_offset, payload_size, &status);
             if (!index) {
                 cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain comment fields.\n");
                 goto done;
             }
 
-            if (CL_SUCCESS != (retval = egg_parse_comment_header(index, size, extraField, &comment))) {
+            if (CL_SUCCESS != (retval = egg_parse_comment_header(index, payload_size, extraField, &comment))) {
                 cli_dbgmsg("egg_parse_file_extra_field: Issue parsing comment header. Error code: %u\n", retval);
                 status = retval;
                 goto done;
@@ -1265,25 +1498,8 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                 goto done;
             }
 
-            /*
-             * Fudge factor.
-             * The documentation is hazy about how the encrypt header works.
-             * From testing, it seems that for encrypted files, the size in the extra_field includes the size OF the extra field.
-             */
-            if (size < sizeof(extra_field) + sizeof(uint16_t)) {
-                cli_warnmsg("egg_parse_file_extra_field: encryption header size underflow\n");
-                status = CL_EFORMAT;
-                goto done;
-            }
-            size -= sizeof(extra_field) + sizeof(uint16_t);
-
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, size);
-            if (!index) {
-                cli_errmsg("egg_parse_file_extra_field: File buffer too small to contain encryption fields.\n");
-                goto done;
-            }
-
-            if (CL_SUCCESS != egg_parse_encrypt_header(index, size, &eggFile->encrypt)) {
+            if (CL_SUCCESS != (status = egg_parse_encrypt_header_bounded(handle, payload_offset,
+                                                                         payload_size, &eggFile->encrypt))) {
                 cli_errmsg("egg_parse_file_extra_field: Failed to parse encrypt_header.\n");
                 goto done;
             }
@@ -1297,11 +1513,16 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                 goto done;
             }
 
-            if (sizeof(windows_file_information) != size) {
+            if (payload_size < sizeof(windows_file_information)) {
+                cli_warnmsg("egg_parse_file_extra_field: windows_file_information is truncated by its declared size!\n");
+                status = CL_EFORMAT;
+                goto done;
+            }
+            if (sizeof(windows_file_information) != payload_size) {
                 cli_warnmsg("egg_parse_file_extra_field: Invalid size of windows_file_information!\n");
             }
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(windows_file_information));
+            index = egg_read_extra_range(handle, payload_offset, sizeof(windows_file_information), &status);
             if (!index) {
                 cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain windows info.\n");
                 goto done;
@@ -1322,11 +1543,16 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                 goto done;
             }
 
-            if (sizeof(posix_file_information) != size) {
+            if (payload_size < sizeof(posix_file_information)) {
+                cli_warnmsg("egg_parse_file_extra_field: posix_file_information is truncated by its declared size!\n");
+                status = CL_EFORMAT;
+                goto done;
+            }
+            if (sizeof(posix_file_information) != payload_size) {
                 cli_warnmsg("egg_parse_file_extra_field: Invalid size of posix_file_information!\n");
             }
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(posix_file_information));
+            index = egg_read_extra_range(handle, payload_offset, sizeof(posix_file_information), &status);
             if (!index) {
                 cli_dbgmsg("egg_parse_file_extra_field: File buffer too small to contain posix info.\n");
                 goto done;
@@ -1358,7 +1584,7 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
         }
     }
 
-    handle->offset += size;
+    handle->offset = payload_offset + payload_size;
 
     status = CL_SUCCESS;
 
@@ -1395,7 +1621,7 @@ static cl_error_t egg_parse_file_headers(egg_handle* handle, egg_file** file)
      * 1st:
      *   File headers must start with the file_header.
      */
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(file_header));
+    index = egg_read_fixed_range(handle, handle->offset, sizeof(file_header), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_file_headers: File buffer too small to contain file header.\n");
         goto done;
@@ -1441,14 +1667,17 @@ static cl_error_t egg_parse_file_headers(egg_handle* handle, egg_file** file)
 
     while (handle->map->len > handle->offset) {
 
+        if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+            goto done;
+
         /* Get the next magic32_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(magic32_t));
+        index = egg_read_fixed_range(handle, handle->offset, sizeof(magic32_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_file_headers: File buffer too small to contain end of archive magic bytes.\n");
             goto done;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1527,6 +1756,12 @@ static void egg_free_egg_handle(egg_handle* handle)
         free(handle->comments);
         handle->comments = NULL;
     }
+    free(handle->metadataRanges);
+    handle->metadataRanges  = NULL;
+    handle->nMetadataRanges = 0;
+    if (handle->ctx != NULL && handle->metadataRangesReserved != 0)
+        cli_scan_release_contiguous(handle->ctx, handle->metadataRangesReserved);
+    handle->metadataRangesReserved = 0;
     free(handle);
 }
 
@@ -1556,7 +1791,7 @@ static cl_error_t egg_parse_archive_headers(egg_handle* handle)
      *   Archive headers begins with the egg_header.
      */
 
-    index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(egg_header));
+    index = egg_read_fixed_range(handle, handle->offset, sizeof(egg_header), &status);
     if (!index) {
         cli_dbgmsg("egg_parse_archive_headers: File buffer too small to contain egg_header.\n");
         goto done;
@@ -1574,9 +1809,14 @@ static cl_error_t egg_parse_archive_headers(egg_handle* handle)
     cli_dbgmsg("egg_parse_archive_headers: egg_header->header_id: %08x\n", le32_to_host(eggHeader->header_id));
     cli_dbgmsg("egg_parse_archive_headers: egg_header->reserved:  %08x\n", le32_to_host(eggHeader->reserved));
 
-    if (EGG_HEADER_VERSION != le16_to_host(eggHeader->version)) {
-        cli_dbgmsg("egg_parse_archive_headers: Unexpected EGG archive version #: %04x.\n",
-                   le16_to_host(eggHeader->version));
+    if (EGG_HEADER_VERSION != le16_to_host(eggHeader->version) ||
+        le32_to_host(eggHeader->header_id) == 0 ||
+        le32_to_host(eggHeader->reserved) != 0) {
+        cli_dbgmsg("egg_parse_archive_headers: Unsupported or malformed EGG archive header fields.\n");
+        if (handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG archive header fields are unsupported or malformed");
+        status = CL_EPARSE;
+        goto done;
     }
 
     handle->offset += sizeof(egg_header);
@@ -1592,14 +1832,17 @@ static cl_error_t egg_parse_archive_headers(egg_handle* handle)
 
     while (handle->map->len > handle->offset) {
 
+        if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+            goto done;
+
         /* Get the next magic32_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(magic32_t));
+        index = egg_read_fixed_range(handle, handle->offset, sizeof(magic32_t), &status);
         if (!index) {
             cli_dbgmsg("egg_parse_archive_headers: File buffer too small to contain end of archive magic bytes.\n");
             goto done;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1664,10 +1907,32 @@ cl_error_t cli_egg_header_check(fmap_t* map, size_t offset)
     return CL_SUCCESS;
 }
 
-cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t* nComments)
+cl_error_t cli_egg_sfx_header_check(cli_ctx *ctx, size_t offset)
+{
+    cl_error_t status;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "EGG SFX header input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    status = cli_egg_header_check(ctx->fmap, offset);
+    if (status == CL_EREAD) {
+        cli_mark_scan_incomplete(ctx, "EGG SFX header could not be read completely");
+        return status;
+    }
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
+cl_error_t cli_egg_open_ex(fmap_t* map, void** hArchive, char*** comments, uint32_t* nComments, cli_ctx* ctx)
 {
     cl_error_t status = CL_EPARSE;
-    cl_error_t retval;
+    cl_error_t retval = CL_SUCCESS;
     egg_handle* handle    = NULL;
     uint32_t magic        = 0;
     const uint8_t* index  = 0;
@@ -1689,7 +1954,11 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
         goto done;
     }
     handle->map    = map;
+    handle->ctx    = ctx;
     handle->offset = 0;
+
+    if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+        goto done;
 
     /*
      * 1st:
@@ -1710,15 +1979,17 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
      */
     while (CL_SUCCESS == retval) {
 
+        if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+            goto done;
+
         /* Get the next magic32_t */
-        index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(magic32_t));
+        index = egg_read_fixed_range(handle, handle->offset, sizeof(magic32_t), &status);
         if (!index) {
             cli_dbgmsg("cli_egg_open: No more data in archive.\n");
-            status = CL_EFORMAT;
             goto done;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1819,17 +2090,19 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
             /*
              * Parse extra field for archive comment header.
              */
+            extra_field extraFieldStorage;
             extra_field* extraField = NULL;
             char* comment           = NULL;
             uint32_t size           = 0;
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(extra_field));
+            index = egg_read_extra_range(handle, handle->offset, sizeof(extra_field), &status);
             if (!index) {
                 cli_dbgmsg("cli_egg_open: File buffer too small to contain extra_field header.\n");
                 goto done;
             }
 
-            extraField = (extra_field*)index;
+            memcpy(&extraFieldStorage, index, sizeof(extraFieldStorage));
+            extraField = &extraFieldStorage;
 
             cli_dbgmsg("cli_egg_open: archive comment extra_field->magic:    %08x (%s)\n", le32_to_host(extraField->magic), getMagicHeaderName(le32_to_host(extraField->magic)));
             cli_dbgmsg("cli_egg_open: archive comment extra_field->bit_flag: %02x\n", extraField->bit_flag);
@@ -1838,37 +2111,55 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
 
             if (extraField->bit_flag & EXTRA_FIELD_FLAGS_SIZE_IS_4BYTES) {
                 /* size is uint32_t */
-                index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint32_t));
+                index = egg_read_extra_range(handle, handle->offset, sizeof(uint32_t), &status);
                 if (!index) {
                     cli_dbgmsg("cli_egg_open: File buffer too small to contain archive comment extra_field header.\n");
                     goto done;
                 }
 
-                size = le32_to_host(*(uint32_t*)index);
+                size = (uint32_t)cli_readint32(index);
 
                 handle->offset += sizeof(uint32_t);
             } else {
                 /* size is uint16_t */
-                index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(uint16_t));
+                index = egg_read_extra_range(handle, handle->offset, sizeof(uint16_t), &status);
                 if (!index) {
                     cli_dbgmsg("cli_egg_open: File buffer too small to contain archive comment extra_field header.\n");
                     goto done;
                 }
 
-                size = le16_to_host(*(uint16_t*)index);
+                size = (uint16_t)cli_readint16(index);
 
                 handle->offset += sizeof(uint16_t);
             }
 
             cli_dbgmsg("cli_egg_open: archive comment extra_field->size:     %u\n", size);
 
+            if (!egg_extra_span_present(handle, handle->offset, size, &status))
+                goto done;
+
+            if (extraField->bit_flag & COMMENT_HEADER_FLAGS_ENCRYPT) {
+                if (handle->ctx != NULL)
+                    cli_mark_scan_incomplete(handle->ctx, "EGG encrypted archive comment prevents metadata inspection");
+                status = CL_EUNPACK;
+                goto done;
+            }
+
+            status = egg_add_metadata_range(handle, handle->offset, size, CODEPAGE_UTF8);
+            if (status != CL_SUCCESS)
+                goto done;
+
+            if (handle->ctx != NULL && size > CLI_MAX_ALLOCATION) {
+                handle->offset += size;
+                continue;
+            }
             if (size > CLI_MAX_ALLOCATION) {
-                cli_warnmsg("cli_egg_open: archive comment exceeds bounded metadata limit\n");
+                cli_warnmsg("cli_egg_open: archive comment exceeds legacy string-metadata limit\n");
                 status = CL_EMAXSIZE;
                 goto done;
             }
 
-            index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, size);
+            index = egg_read_extra_range(handle, handle->offset, size, &status);
             if (!index) {
                 cli_dbgmsg("cli_egg_open: File buffer too small to contain extra_field header.\n");
                 goto done;
@@ -1949,6 +2240,31 @@ done:
     return status;
 }
 
+cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t* nComments)
+{
+    return cli_egg_open_ex(map, hArchive, comments, nComments, NULL);
+}
+
+cl_error_t cli_egg_metadata_range(void* hArchive, uint64_t index, size_t* offset,
+                                  size_t* length, uint16_t* codepage)
+{
+    egg_handle* handle = hArchive;
+    egg_metadata_range* range;
+
+    if (handle == NULL || offset == NULL || length == NULL || codepage == NULL)
+        return CL_EARG;
+    if (CL_SUCCESS != EGG_VALIDATE_HANDLE(handle))
+        return CL_EARG;
+    if (index >= handle->nMetadataRanges)
+        return CL_BREAK;
+
+    range     = &handle->metadataRanges[index];
+    *offset   = range->offset;
+    *length   = range->length;
+    *codepage = range->codepage;
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_egg_peek_file_header(void* hArchive, cl_egg_metadata* file_metadata)
 {
     cl_error_t status  = CL_EPARSE;
@@ -1992,9 +2308,10 @@ cl_error_t cli_egg_peek_file_header(void* hArchive, cl_egg_metadata* file_metada
 
     if (handle->bSolid) {
         /*
-         * TODO: Add support for extracting files from solid archives.
-         *
-         * See the comments in cli_egg_extract_file() for more details.
+         * Solid archives share their compressed stream, so pack_size cannot
+         * be attributed to an individual file without replaying preceding
+         * blocks. The streaming extractor performs that replay when the
+         * member is actually scanned.
          */
         file_metadata->pack_size   = 0;
         file_metadata->unpack_size = le64_to_host(currFile->file->file_length);
@@ -2005,6 +2322,9 @@ cl_error_t cli_egg_peek_file_header(void* hArchive, cl_egg_metadata* file_metada
         }
         for (i = 0; i < currFile->nBlocks; i++) {
             egg_block* currBlock = currFile->blocks[i];
+
+            if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+                goto done;
 
             if (!currBlock->blockHeader) {
                 cli_errmsg("cli_egg_peek_file_header: egg_block missing block_header!\n");
@@ -2052,7 +2372,17 @@ typedef struct {
     void* opaque;
     uint64_t expected;
     uint64_t written;
+    uint32_t checksum;
 } egg_stream_output;
+
+typedef struct {
+    cli_egg_write_callback write;
+    void* opaque;
+    uint64_t target_start;
+    uint64_t target_end;
+    uint64_t stream_offset;
+    uint64_t written;
+} egg_solid_stream_output;
 
 static cl_error_t egg_stream_emit(egg_stream_output* output, const unsigned char* data, size_t length)
 {
@@ -2069,8 +2399,73 @@ static cl_error_t egg_stream_emit(egg_stream_output* output, const unsigned char
     if (status != CL_SUCCESS)
         return status;
 
+    output->checksum = (uint32_t)crc32(output->checksum, data, (uInt)length);
     output->written += (uint64_t)length;
     return CL_SUCCESS;
+}
+
+static cl_error_t egg_solid_stream_write(void* opaque, const void* data, size_t length)
+{
+    egg_solid_stream_output* output = (egg_solid_stream_output*)opaque;
+    uint64_t chunk_start;
+    uint64_t chunk_end;
+    uint64_t overlap_start;
+    uint64_t overlap_end;
+    size_t data_offset;
+    size_t overlap_length;
+    cl_error_t status;
+
+    if (output == NULL || output->write == NULL || data == NULL || length == 0)
+        return CL_EARG;
+    if (output->stream_offset > UINT64_MAX - (uint64_t)length)
+        return CL_EFORMAT;
+
+    chunk_start = output->stream_offset;
+    chunk_end   = chunk_start + (uint64_t)length;
+    overlap_start = (chunk_start > output->target_start) ? chunk_start : output->target_start;
+    overlap_end   = (chunk_end < output->target_end) ? chunk_end : output->target_end;
+
+    if (overlap_start < overlap_end) {
+        data_offset    = (size_t)(overlap_start - chunk_start);
+        overlap_length = (size_t)(overlap_end - overlap_start);
+        if (output->written > UINT64_MAX - (uint64_t)overlap_length)
+            return CL_EFORMAT;
+
+        status = output->write(output->opaque, (const uint8_t*)data + data_offset, overlap_length);
+        if (status != CL_SUCCESS)
+            return status;
+        output->written += (uint64_t)overlap_length;
+    }
+
+    output->stream_offset = chunk_end;
+    return CL_SUCCESS;
+}
+
+static uint32_t egg_crc32(const void* data, size_t length)
+{
+    const uint8_t* bytes = data;
+    uLong checksum       = crc32(0L, Z_NULL, 0);
+
+    while (length != 0) {
+        uInt chunk = length > UINT_MAX ? UINT_MAX : (uInt)length;
+
+        checksum = crc32(checksum, bytes, chunk);
+        bytes += chunk;
+        length -= chunk;
+    }
+    return (uint32_t)checksum;
+}
+
+static cl_error_t egg_check_block_crc(const egg_handle* handle, const egg_block* block,
+                                      uint32_t checksum)
+{
+    if (handle == NULL || block == NULL || block->blockHeader == NULL)
+        return CL_EARG;
+    if (checksum == le32_to_host(block->blockHeader->crc32))
+        return CL_SUCCESS;
+    if (handle->ctx != NULL)
+        cli_mark_scan_incomplete(handle->ctx, "EGG block CRC-32 did not match decoded output");
+    return CL_EUNPACK;
 }
 
 static cl_error_t egg_stream_read(const egg_handle* handle, const egg_block* block,
@@ -2094,11 +2489,17 @@ static cl_error_t egg_stream_read(const egg_handle* handle, const egg_block* blo
     chunk  = (available < (size_t)EGG_STREAM_CHUNK) ? available : (size_t)EGG_STREAM_CHUNK;
     offset = block->compressedDataOffset;
     if (offset > handle->map->len || *input_offset > handle->map->len - offset ||
-        chunk > handle->map->len - offset - *input_offset)
-        return CL_EREAD;
+        chunk > handle->map->len - offset - *input_offset) {
+        if (handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG compressed stream is truncated");
+        return CL_EPARSE;
+    }
 
-    if (fmap_readn(handle->map, buffer, offset + *input_offset, chunk) != chunk)
+    if (fmap_readn(handle->map, buffer, offset + *input_offset, chunk) != chunk) {
+        if (handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG compressed stream could not be read completely");
         return CL_EREAD;
+    }
 
     *input_offset += chunk;
     *buffer_length = chunk;
@@ -2117,6 +2518,9 @@ static cl_error_t egg_stream_store(const egg_handle* handle, const egg_block* bl
         return CL_EFORMAT;
 
     while (input_offset < (size_t)block->compressedSize) {
+        status = egg_checktimelimit(handle);
+        if (status != CL_SUCCESS)
+            return status;
         status = egg_stream_read(handle, block, &input_offset, buffer, &buffer_length);
         if (status != CL_SUCCESS)
             return status;
@@ -2129,6 +2533,28 @@ static cl_error_t egg_stream_store(const egg_handle* handle, const egg_block* bl
     }
 
     return (output->written == output->expected) ? CL_SUCCESS : CL_EFORMAT;
+}
+
+static cl_error_t egg_finalize_deflate(const egg_handle* handle, z_stream* stream,
+                                       cl_error_t status)
+{
+    if (inflateEnd(stream) != Z_OK) {
+        if (handle != NULL && handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG deflate decompressor could not be finalized");
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
+    }
+    return status;
+}
+
+static cl_error_t egg_finalize_bzip2(const egg_handle* handle, bz_stream* stream,
+                                     cl_error_t status)
+{
+    if (BZ2_bzDecompressEnd(stream) != BZ_OK) {
+        if (handle != NULL && handle->ctx != NULL)
+            cli_mark_scan_incomplete(handle->ctx, "EGG BZIP2 decompressor could not be finalized");
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
+    }
+    return status;
 }
 
 static cl_error_t egg_stream_deflate(const egg_handle* handle, const egg_block* block,
@@ -2150,6 +2576,9 @@ static cl_error_t egg_stream_deflate(const egg_handle* handle, const egg_block* 
     initialized = 1;
 
     for (;;) {
+        status = egg_checktimelimit(handle);
+        if (status != CL_SUCCESS)
+            goto done;
         if (stream.avail_in == 0 && input_offset < (size_t)block->compressedSize) {
             status = egg_stream_read(handle, block, &input_offset, input, &input_length);
             if (status != CL_SUCCESS)
@@ -2195,7 +2624,7 @@ static cl_error_t egg_stream_deflate(const egg_handle* handle, const egg_block* 
 
 done:
     if (initialized)
-        (void)inflateEnd(&stream);
+        status = egg_finalize_deflate(handle, &stream, status);
     return status;
 }
 
@@ -2218,6 +2647,9 @@ static cl_error_t egg_stream_bzip2(const egg_handle* handle, const egg_block* bl
     initialized = 1;
 
     for (;;) {
+        status = egg_checktimelimit(handle);
+        if (status != CL_SUCCESS)
+            goto done;
         if (stream.avail_in == 0 && input_offset < (size_t)block->compressedSize) {
             status = egg_stream_read(handle, block, &input_offset, input, &input_length);
             if (status != CL_SUCCESS)
@@ -2263,7 +2695,7 @@ static cl_error_t egg_stream_bzip2(const egg_handle* handle, const egg_block* bl
 
 done:
     if (initialized)
-        (void)BZ2_bzDecompressEnd(&stream);
+        status = egg_finalize_bzip2(handle, &stream, status);
     return status;
 }
 
@@ -2277,13 +2709,17 @@ static cl_error_t egg_stream_lzma(const egg_handle* handle, const egg_block* blo
     size_t produced;
     struct CLI_LZMA stream;
     uint64_t declared_size = UINT64_MAX;
-    bool decoder_ready     = false;
+    bool decoder_ready       = false;
+    bool decoder_initialized = false;
     int lzmastat;
     cl_error_t status = CL_EUNPACK;
 
     memset(&stream, 0, sizeof(stream));
 
     for (;;) {
+        status = egg_checktimelimit(handle);
+        if (status != CL_SUCCESS)
+            goto done;
         if (stream.avail_in == 0 && input_offset < (size_t)block->compressedSize) {
             status = egg_stream_read(handle, block, &input_offset, input, &input_length);
             if (status != CL_SUCCESS)
@@ -2307,6 +2743,7 @@ static cl_error_t egg_stream_lzma(const egg_handle* handle, const egg_block* blo
             }
 
             decoder_ready = true;
+            decoder_initialized = true;
             declared_size = stream.usize;
             if (declared_size != UINT64_MAX && declared_size != block->uncompressedSize) {
                 status = CL_EFORMAT;
@@ -2350,31 +2787,435 @@ static cl_error_t egg_stream_lzma(const egg_handle* handle, const egg_block* blo
     }
 
 done:
-    cli_LzmaShutdown(&stream);
+    if (decoder_initialized)
+        cli_LzmaShutdown(&stream);
     return status;
 }
 
 static cl_error_t egg_stream_block(const egg_handle* handle, const egg_block* block,
                                    egg_stream_output* output)
 {
+    cl_error_t status;
+
     if (handle == NULL || block == NULL || output == NULL || block->blockHeader == NULL ||
         block->compressedSize == 0)
         return CL_EFORMAT;
 
+    output->checksum = (uint32_t)crc32(0L, Z_NULL, 0);
     switch (block->compressionAlgorithm) {
         case BLOCK_HEADER_COMPRESS_ALGORITHM_STORE:
-            return egg_stream_store(handle, block, output);
+            status = egg_stream_store(handle, block, output);
+            break;
         case BLOCK_HEADER_COMPRESS_ALGORITHM_DEFLATE:
-            return egg_stream_deflate(handle, block, output);
+            status = egg_stream_deflate(handle, block, output);
+            break;
         case BLOCK_HEADER_COMPRESS_ALGORITHM_BZIP2:
-            return egg_stream_bzip2(handle, block, output);
+            status = egg_stream_bzip2(handle, block, output);
+            break;
         case BLOCK_HEADER_COMPRESS_ALGORITHM_LZMA:
-            return egg_stream_lzma(handle, block, output);
+            status = egg_stream_lzma(handle, block, output);
+            break;
         case BLOCK_HEADER_COMPRESS_ALGORITHM_AZO:
             return CL_EUNPACK;
         default:
             return CL_EFORMAT;
     }
+
+    if (status != CL_SUCCESS)
+        return status;
+    return egg_check_block_crc(handle, block, output->checksum);
+}
+
+static cl_error_t egg_stream_solid_deflate(const egg_handle* handle,
+                                           egg_solid_stream_output* solid_output,
+                                           uint64_t total_length,
+                                           uint64_t* output_length)
+{
+    unsigned char input[EGG_STREAM_CHUNK];
+    unsigned char decoded[EGG_STREAM_CHUNK];
+    z_stream stream;
+    uint64_t block_offset = 0;
+    uint64_t i;
+    int initialized = 0;
+    int stream_ended = 0;
+    cl_error_t status = CL_EUNPACK;
+
+    if (handle == NULL || solid_output == NULL || output_length == NULL ||
+        handle->nBlocks == 0 || handle->blocks == NULL)
+        return CL_EARG;
+
+    memset(&stream, 0, sizeof(stream));
+    if (inflateInit2(&stream, -15) != Z_OK)
+        return CL_EMEM;
+    initialized = 1;
+
+    for (i = 0; i < handle->nBlocks; i++) {
+        const egg_block* block = handle->blocks[i];
+        egg_stream_output block_output;
+        size_t input_offset = 0;
+        size_t input_length = 0;
+        int block_complete = 0;
+
+        if (block == NULL || block->blockHeader == NULL ||
+            block->compressionAlgorithm != BLOCK_HEADER_COMPRESS_ALGORITHM_DEFLATE ||
+            block->compressedSize == 0 || block->compressedDataOffset > handle->map->len ||
+            block->compressedSize > handle->map->len - block->compressedDataOffset ||
+            block_offset > UINT64_MAX - block->uncompressedSize ||
+            block_offset + block->uncompressedSize > total_length) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        memset(&block_output, 0, sizeof(block_output));
+        block_output.write    = egg_solid_stream_write;
+        block_output.opaque   = solid_output;
+        block_output.expected = block->uncompressedSize;
+        block_output.checksum = (uint32_t)crc32(0L, Z_NULL, 0);
+        solid_output->stream_offset = block_offset;
+
+        for (;;) {
+            uInt before_in;
+            uInt before_out;
+            size_t produced;
+            int zstat;
+
+            if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+                goto done;
+            if (stream.avail_in == 0 && input_offset < (size_t)block->compressedSize) {
+                status = egg_stream_read(handle, block, &input_offset, input, &input_length);
+                if (status != CL_SUCCESS)
+                    goto done;
+                stream.next_in  = input;
+                stream.avail_in = (uInt)input_length;
+            }
+
+            stream.next_out  = decoded;
+            stream.avail_out = (uInt)sizeof(decoded);
+            before_in        = stream.avail_in;
+            before_out       = stream.avail_out;
+            zstat             = inflate(&stream, Z_NO_FLUSH);
+            produced          = sizeof(decoded) - stream.avail_out;
+
+            status = egg_stream_emit(&block_output, decoded, produced);
+            if (status != CL_SUCCESS)
+                goto done;
+
+            if (zstat == Z_STREAM_END) {
+                if (i + 1U != handle->nBlocks || stream.avail_in != 0 ||
+                    input_offset < (size_t)block->compressedSize ||
+                    block_output.written != block_output.expected) {
+                    status = CL_EFORMAT;
+                    goto done;
+                }
+                stream_ended   = 1;
+                block_complete = 1;
+                break;
+            }
+
+            if (zstat != Z_OK && zstat != Z_BUF_ERROR) {
+                status = CL_EUNPACK;
+                goto done;
+            }
+
+            if (block_output.written == block_output.expected) {
+                /* A solid block may end before the raw DEFLATE stream does,
+                 * but its compressed extent must end at the same boundary.
+                 * Drain any zero-output flush bytes before accepting that
+                 * boundary; bytes that decode to another output byte make the
+                 * declared block size inconsistent. */
+                if (stream.avail_in != 0 || input_offset < (size_t)block->compressedSize)
+                    continue;
+                block_complete = 1;
+                break;
+            }
+
+            if (stream.avail_in == 0 && input_offset >= (size_t)block->compressedSize &&
+                before_in == stream.avail_in && before_out == stream.avail_out) {
+                status = CL_EUNPACK;
+                goto done;
+            }
+        }
+
+        if (!block_complete || block_output.written != block_output.expected) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+        if (CL_SUCCESS != (status = egg_check_block_crc(handle, block, block_output.checksum)))
+            goto done;
+        block_offset += block_output.written;
+    }
+
+    if (!stream_ended || block_offset != total_length ||
+        solid_output->written != solid_output->target_end - solid_output->target_start) {
+        status = CL_EUNPACK;
+        goto done;
+    }
+
+    *output_length = solid_output->written;
+    status         = CL_SUCCESS;
+
+done:
+    if (initialized)
+        status = egg_finalize_deflate(handle, &stream, status);
+    return status;
+}
+
+static cl_error_t egg_stream_solid_lzma(const egg_handle* handle,
+                                        egg_solid_stream_output* solid_output,
+                                        uint64_t total_length,
+                                        uint64_t* output_length)
+{
+    unsigned char input[EGG_STREAM_CHUNK];
+    unsigned char decoded[EGG_STREAM_CHUNK];
+    struct CLI_LZMA stream;
+    uint64_t block_offset = 0;
+    uint64_t i;
+    int initialized = 0;
+    int stream_ended = 0;
+    cl_error_t status = CL_EUNPACK;
+
+    if (handle == NULL || solid_output == NULL || output_length == NULL ||
+        handle->nBlocks == 0 || handle->blocks == NULL)
+        return CL_EARG;
+
+    memset(&stream, 0, sizeof(stream));
+
+    for (i = 0; i < handle->nBlocks; i++) {
+        const egg_block* block = handle->blocks[i];
+        egg_stream_output block_output;
+        size_t input_offset = 0;
+        size_t input_length = 0;
+        int block_complete = 0;
+
+        if (block == NULL || block->blockHeader == NULL ||
+            block->compressionAlgorithm != BLOCK_HEADER_COMPRESS_ALGORITHM_LZMA ||
+            block->compressedSize == 0 || block->compressedDataOffset > handle->map->len ||
+            block->compressedSize > handle->map->len - block->compressedDataOffset ||
+            block_offset > UINT64_MAX - block->uncompressedSize ||
+            block_offset + block->uncompressedSize > total_length) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+
+        memset(&block_output, 0, sizeof(block_output));
+        block_output.write    = egg_solid_stream_write;
+        block_output.opaque   = solid_output;
+        block_output.expected = block->uncompressedSize;
+        block_output.checksum = (uint32_t)crc32(0L, Z_NULL, 0);
+        solid_output->stream_offset = block_offset;
+
+        for (;;) {
+            SizeT before_in;
+            SizeT before_out;
+            size_t produced;
+            int lzmastat;
+
+            if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+                goto done;
+            if (stream.avail_in == 0 && input_offset < (size_t)block->compressedSize) {
+                status = egg_stream_read(handle, block, &input_offset, input, &input_length);
+                if (status != CL_SUCCESS)
+                    goto done;
+                stream.next_in  = input;
+                stream.avail_in = input_length;
+            }
+
+            if (!stream.freeme) {
+                lzmastat = cli_LzmaInit(&stream, 0);
+                if (lzmastat != LZMA_RESULT_OK) {
+                    status = CL_EUNPACK;
+                    goto done;
+                }
+                if (!stream.freeme) {
+                    if (stream.avail_in == 0 && input_offset >= (size_t)block->compressedSize) {
+                        status = CL_EUNPACK;
+                        goto done;
+                    }
+                    continue;
+                }
+
+                initialized = 1;
+                if (stream.usize != UINT64_MAX && stream.usize != total_length) {
+                    status = CL_EFORMAT;
+                    goto done;
+                }
+            }
+
+            stream.next_out  = decoded;
+            stream.avail_out = sizeof(decoded);
+            before_in        = stream.avail_in;
+            before_out       = stream.avail_out;
+            lzmastat          = cli_LzmaDecode(&stream);
+            produced          = sizeof(decoded) - stream.avail_out;
+
+            status = egg_stream_emit(&block_output, decoded, produced);
+            if (status != CL_SUCCESS)
+                goto done;
+
+            if (lzmastat == LZMA_STREAM_END) {
+                if (i + 1U != handle->nBlocks || stream.avail_in != 0 ||
+                    input_offset < (size_t)block->compressedSize ||
+                    block_output.written != block_output.expected) {
+                    status = CL_EFORMAT;
+                    goto done;
+                }
+                stream_ended   = 1;
+                block_complete = 1;
+                break;
+            }
+
+            if (lzmastat != LZMA_RESULT_OK) {
+                status = CL_EUNPACK;
+                goto done;
+            }
+
+            if (block_output.written == block_output.expected) {
+                /* A solid LZMA block may end before the shared stream does.
+                 * Consume any remaining input before accepting the block
+                 * boundary; decoded bytes beyond the declared size are
+                 * rejected by egg_stream_emit(). */
+                if (stream.avail_in != 0 || input_offset < (size_t)block->compressedSize)
+                    continue;
+                block_complete = 1;
+                break;
+            }
+
+            if (stream.avail_in == 0 && input_offset >= (size_t)block->compressedSize &&
+                before_in == stream.avail_in && before_out == stream.avail_out) {
+                status = CL_EUNPACK;
+                goto done;
+            }
+        }
+
+        if (!block_complete || block_output.written != block_output.expected) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+        if (CL_SUCCESS != (status = egg_check_block_crc(handle, block, block_output.checksum)))
+            goto done;
+        block_offset += block_output.written;
+    }
+
+    if (!stream_ended || block_offset != total_length ||
+        solid_output->written != solid_output->target_end - solid_output->target_start) {
+        status = CL_EUNPACK;
+        goto done;
+    }
+
+    *output_length = solid_output->written;
+    status         = CL_SUCCESS;
+
+done:
+    if (initialized)
+        cli_LzmaShutdown(&stream);
+    return status;
+}
+
+static cl_error_t egg_stream_solid(const egg_handle* handle, const egg_file* currFile,
+                                   cli_egg_write_callback write, void* opaque,
+                                   uint64_t* output_length)
+{
+    egg_solid_stream_output solid_output;
+    uint64_t target_start = 0;
+    uint64_t target_end;
+    uint64_t total_length = 0;
+    uint64_t block_offset = 0;
+    uint64_t file_length;
+    uint64_t i;
+    cl_error_t status;
+
+    if (handle == NULL || currFile == NULL || currFile->file == NULL || write == NULL ||
+        output_length == NULL || handle->fileExtractionIndex >= handle->nFiles)
+        return CL_EARG;
+
+    for (i = 0; i < handle->nFiles; i++) {
+        const egg_file* file = handle->files[i];
+        uint64_t length;
+
+        if (file == NULL || file->file == NULL)
+            return CL_EFORMAT;
+        length = le64_to_host(file->file->file_length);
+        if (total_length > UINT64_MAX - length)
+            return CL_EFORMAT;
+        if (i < handle->fileExtractionIndex) {
+            if (target_start > UINT64_MAX - length)
+                return CL_EFORMAT;
+            target_start += length;
+        }
+        total_length += length;
+    }
+
+    file_length = le64_to_host(currFile->file->file_length);
+    if (target_start > UINT64_MAX - file_length)
+        return CL_EFORMAT;
+    target_end = target_start + file_length;
+
+    if (handle->nBlocks != 0 && handle->blocks == NULL)
+        return CL_EFORMAT;
+    if (handle->nBlocks == 0) {
+        if (total_length != 0)
+            return CL_EFORMAT;
+        *output_length = 0;
+        return CL_SUCCESS;
+    }
+
+    memset(&solid_output, 0, sizeof(solid_output));
+    solid_output.write        = write;
+    solid_output.opaque       = opaque;
+    solid_output.target_start = target_start;
+    solid_output.target_end   = target_end;
+
+    if (handle->blocks[0] != NULL &&
+        handle->blocks[0]->compressionAlgorithm == BLOCK_HEADER_COMPRESS_ALGORITHM_DEFLATE)
+        return egg_stream_solid_deflate(handle, &solid_output, total_length, output_length);
+    if (handle->blocks[0] != NULL &&
+        handle->blocks[0]->compressionAlgorithm == BLOCK_HEADER_COMPRESS_ALGORITHM_LZMA)
+        return egg_stream_solid_lzma(handle, &solid_output, total_length, output_length);
+
+    for (i = 0; i < handle->nBlocks; i++) {
+        const egg_block* block = handle->blocks[i];
+        egg_stream_output block_output;
+
+        if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+            return status;
+        if (block == NULL || block->blockHeader == NULL || block->compressedSize == 0 ||
+            block->compressedDataOffset > handle->map->len ||
+            block->compressedSize > handle->map->len - block->compressedDataOffset)
+            return CL_EFORMAT;
+        if (block_offset > UINT64_MAX - block->uncompressedSize ||
+            block_offset + block->uncompressedSize > total_length)
+            return CL_EFORMAT;
+
+        /* STORE and BZIP2 blocks are independently framed. A solid stream
+         * that switches to a codec requiring persistent state, or to an
+         * unsupported codec, remains explicitly fail-visible. */
+        if (block->compressionAlgorithm != BLOCK_HEADER_COMPRESS_ALGORITHM_STORE &&
+            block->compressionAlgorithm != BLOCK_HEADER_COMPRESS_ALGORITHM_BZIP2) {
+            if (handle->ctx != NULL)
+                cli_mark_scan_incomplete(handle->ctx,
+                                         "solid EGG codec requires persistent decoder state");
+            return CL_EUNPACK;
+        }
+
+        memset(&block_output, 0, sizeof(block_output));
+        block_output.write    = egg_solid_stream_write;
+        block_output.opaque   = &solid_output;
+        block_output.expected = block->uncompressedSize;
+        solid_output.stream_offset = block_offset;
+
+        status = egg_stream_block(handle, block, &block_output);
+        if (status != CL_SUCCESS)
+            return status;
+        if (block_output.written != block->uncompressedSize)
+            return CL_EFORMAT;
+        block_offset += block_output.written;
+    }
+
+    if (block_offset != total_length || solid_output.written != file_length)
+        return CL_EFORMAT;
+
+    *output_length = solid_output.written;
+    return CL_SUCCESS;
 }
 
 cl_error_t cli_egg_extract_file_stream(void* hArchive, cli_egg_write_callback write,
@@ -2403,9 +3244,11 @@ cl_error_t cli_egg_extract_file_stream(void* hArchive, cli_egg_write_callback wr
         goto done;
 
     if (handle->bSolid) {
-        cli_warnmsg("cli_egg_extract_file_stream: solid EGG extraction is unsupported\n");
-        status = CL_EUNPACK;
-        goto done;
+        status = egg_stream_solid(handle, currFile, write, opaque, &extracted);
+        if (status != CL_SUCCESS)
+            goto done;
+        file_length = le64_to_host(currFile->file->file_length);
+        goto finalize;
     }
 
     file_length = le64_to_host(currFile->file->file_length);
@@ -2416,6 +3259,9 @@ cl_error_t cli_egg_extract_file_stream(void* hArchive, cli_egg_write_callback wr
     for (i = 0; i < currFile->nBlocks; i++) {
         egg_block* block = currFile->blocks[i];
         egg_stream_output output;
+
+        if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+            goto done;
 
         if (block == NULL || block->blockHeader == NULL || block->compressedSize == 0 ||
             block->compressedDataOffset > handle->map->len ||
@@ -2437,6 +3283,7 @@ cl_error_t cli_egg_extract_file_stream(void* hArchive, cli_egg_write_callback wr
         extracted += output.written;
     }
 
+finalize:
     if (extracted != file_length)
         goto done;
 
@@ -2580,9 +3427,8 @@ cl_error_t cli_egg_deflate_decompress(char* compressed, size_t compressed_size, 
 
 done:
 
-    if (stream_initialized) {
-        (void)inflateEnd(&stream);
-    }
+    if (stream_initialized && inflateEnd(&stream) != Z_OK)
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
 
     if (NULL != decoded) {
         free(decoded);
@@ -2703,8 +3549,8 @@ cl_error_t cli_egg_bzip2_decompress(char* compressed, size_t compressed_size, ch
 
 done:
 
-    if (stream_initialized)
-        (void)BZ2_bzDecompressEnd(&stream);
+    if (stream_initialized && BZ2_bzDecompressEnd(&stream) != BZ_OK)
+        status = cli_merge_cleanup_status(status, CL_EUNPACK);
 
     if (NULL != decoded) {
         free(decoded);
@@ -2903,11 +3749,19 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
         status = CL_EUNPACK;
         goto done;
     } else {
-        if (le64_to_host(currFile->file->file_length) > CLI_MAX_ALLOCATION) {
+        const uint64_t file_length = le64_to_host(currFile->file->file_length);
+
+        if (file_length > CLI_MAX_ALLOCATION) {
             status = CL_EMAXSIZE;
             goto done;
         }
-        if (currFile->nBlocks == 0 || currFile->blocks == NULL) {
+        if ((currFile->nBlocks == 0 && file_length != 0) ||
+            (currFile->nBlocks != 0 && currFile->blocks == NULL)) {
+            cli_warnmsg("cli_egg_extract_file: file block table is inconsistent with file length\n");
+            status = CL_EFORMAT;
+            goto done;
+        }
+        if (currFile->nBlocks == 0) {
             cli_dbgmsg("cli_egg_extract_file: Empty file!\n");
         }
 
@@ -2917,9 +3771,13 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
             const char* compressedData;
             uint64_t next_size;
 
-            if (NULL == currBlock->blockHeader) {
+            if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+                goto done;
+
+            if (NULL == currBlock || NULL == currBlock->blockHeader) {
                 cli_errmsg("cli_egg_extract_file: current egg_block missing header!\n");
-                break;
+                status = CL_EFORMAT;
+                goto done;
             }
             if (decompressed_size > CLI_MAX_ALLOCATION || currBlock->compressedSize == 0) {
                 status = (decompressed_size > CLI_MAX_ALLOCATION) ? CL_EMAXSIZE : CL_EFORMAT;
@@ -2931,11 +3789,14 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                 status = CL_EMAXSIZE;
                 goto done;
             }
-            if (currBlock->compressedDataOffset > handle->map->len ||
-                currBlock->compressedSize > handle->map->len - currBlock->compressedDataOffset ||
-                (compressedData = fmap_need_off_once(handle->map, currBlock->compressedDataOffset, currBlock->compressedSize)) == NULL) {
-                cli_warnmsg("cli_egg_extract_file: compressed block is outside the input map\n");
-                status = CL_EREAD;
+            compressedData = (const char*)egg_read_range(handle,
+                                                        currBlock->compressedDataOffset,
+                                                        currBlock->compressedSize,
+                                                        &status,
+                                                        "EGG compressed block is truncated",
+                                                        "EGG compressed block could not be read completely");
+            if (compressedData == NULL) {
+                cli_warnmsg("cli_egg_extract_file: compressed block could not be read completely\n");
                 goto done;
             }
             switch (currBlock->compressionAlgorithm) {
@@ -2966,6 +3827,14 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                     memcpy(decompressed + decompressed_size, compressedData, currBlock->compressedSize);
                     decompressed_size = next_size;
 
+                    if (CL_SUCCESS != (retval = egg_check_block_crc(handle, currBlock,
+                                                                      egg_crc32(decompressed +
+                                                                                    decompressed_size - currBlock->compressedSize,
+                                                                                currBlock->compressedSize)))) {
+                        status = retval;
+                        goto done;
+                    }
+
                     retval = CL_SUCCESS;
                     break;
                 }
@@ -2985,6 +3854,13 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                     if (decompressed_block_size != currBlock->uncompressedSize) {
                         free(decompressed_block);
                         status = CL_EFORMAT;
+                        goto done;
+                    }
+                    if (CL_SUCCESS != (retval = egg_check_block_crc(handle, currBlock,
+                                                                      egg_crc32(decompressed_block,
+                                                                                decompressed_block_size)))) {
+                        free(decompressed_block);
+                        status = retval;
                         goto done;
                     }
                     /* Decompressed block. Add it to the file data */
@@ -3026,6 +3902,13 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                         status = CL_EFORMAT;
                         goto done;
                     }
+                    if (CL_SUCCESS != (retval = egg_check_block_crc(handle, currBlock,
+                                                                      egg_crc32(decompressed_block,
+                                                                                decompressed_block_size)))) {
+                        free(decompressed_block);
+                        status = retval;
+                        goto done;
+                    }
                     /* Decompressed block. Add it to the file data */
                     if (decompressed_block_size > CLI_MAX_ALLOCATION - decompressed_size) {
                         free(decompressed_block);
@@ -3049,11 +3932,13 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                 }
                 case BLOCK_HEADER_COMPRESS_ALGORITHM_AZO: {
                     cli_warnmsg("cli_egg_extract_file: AZO decompression not yet supported.\n");
+                    status = CL_EUNPACK;
                     goto done;
                     // break;
                 }
                 case BLOCK_HEADER_COMPRESS_ALGORITHM_LZMA: {
                     cli_warnmsg("cli_egg_extract_file: LZMA decompression not yet supported.\n");
+                    status = CL_EUNPACK;
                     goto done;
                     // char* decompressed_block       = NULL;
                     // size_t decompressed_block_size = 0;
@@ -3085,6 +3970,7 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
                 default: {
                     cli_errmsg("cli_egg_extract_file: unknown compression algorithm: %d!\n",
                                currBlock->compressionAlgorithm);
+                    status = CL_EFORMAT;
                     goto done;
                 }
             }
@@ -3095,9 +3981,9 @@ cl_error_t cli_egg_extract_file(void* hArchive, const char** filename, const cha
             }
 
             if ((i == currFile->nBlocks - 1) &&                                     // last block ?
-                (decompressed_size != le64_to_host(currFile->file->file_length))) { // right amount of data ?
+                (decompressed_size != file_length)) {                               // right amount of data ?
                 cli_warnmsg("cli_egg_extract_file: alleged filesize (%" PRIu64 ") != actual filesize (%" PRIu64 ")!\n",
-                            le64_to_host(currFile->file->file_length),
+                            file_length,
                             decompressed_size);
                 status = CL_EFORMAT;
                 goto done;
@@ -3144,6 +4030,9 @@ cl_error_t cli_egg_skip_file(void* hArchive)
         goto done;
     }
 
+    if (CL_SUCCESS != (status = egg_checktimelimit(handle)))
+        goto done;
+
     if (handle->fileExtractionIndex >= handle->nFiles) {
         cli_warnmsg("cli_egg_skip_file: File index exceeds number of files in archive!\n");
         status = CL_BREAK;
@@ -3153,11 +4042,11 @@ cl_error_t cli_egg_skip_file(void* hArchive)
     handle->fileExtractionIndex += 1;
     if (handle->fileExtractionIndex >= handle->nFiles) {
         status = CL_BREAK;
+    } else {
+        status = CL_SUCCESS;
     }
 
     cli_dbgmsg("cli_egg_skip_file: File skipped.\n");
-
-    status = CL_SUCCESS;
 done:
     return status;
 }

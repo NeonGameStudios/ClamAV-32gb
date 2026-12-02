@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <limits.h>
 
 #include <json.h>
 
@@ -55,8 +56,15 @@
 #include "crtmgr.h"
 #include "scan_layer.h"
 #include "scan_report.h"
+#include "ram_residency_observer.h"
 
 #include "unrar_iface.h"
+
+/* yara_clam.h stores the active scan context before the complete internal
+ * context definition below is available. Keep the type visible without
+ * exposing any fields early. */
+typedef struct cli_ctx_tag cli_ctx;
+struct cli_consumed_ram_profile;
 
 #ifdef HAVE_YARA
 #include "yara_clam.h"
@@ -93,9 +101,7 @@ extern uint8_t cli_always_gen_section_hash;
     ((size_t)(bb_size) > 0 && (size_t)(sb_size) > 0 &&                       \
      (size_t)(sb_size) <= (size_t)(bb_size) &&                               \
      (size_t)(sb) >= (size_t)(bb) &&                                         \
-     (size_t)(sb) + (size_t)(sb_size) <= (size_t)(bb) + (size_t)(bb_size) && \
-     (size_t)(sb) + (size_t)(sb_size) > (size_t)(bb) &&                      \
-     (size_t)(sb) < (size_t)(bb) + (size_t)(bb_size))
+     (size_t)(sb) - (size_t)(bb) <= (size_t)(bb_size) - (size_t)(sb_size))
 
 /*
  * CLI_ISCONTAINED_0_TO(bb_size, sb, sb_size) checks if sb (small offset) is
@@ -112,8 +118,7 @@ extern uint8_t cli_always_gen_section_hash;
 #define CLI_ISCONTAINED_0_TO(bb_size, sb, sb_size)            \
     ((size_t)(bb_size) > 0 && (size_t)(sb_size) > 0 &&        \
      (size_t)(sb_size) <= (size_t)(bb_size) &&                \
-     (size_t)(sb) + (size_t)(sb_size) <= (size_t)(bb_size) && \
-     (size_t)(sb) < (size_t)(bb_size))
+     (size_t)(sb) <= (size_t)(bb_size) - (size_t)(sb_size))
 
 /*
  * CLI_ISCONTAINED_2(bb, bb_size, sb, sb_size) checks if sb (small buffer) is
@@ -126,9 +131,7 @@ extern uint8_t cli_always_gen_section_hash;
     ((size_t)(bb_size) > 0 &&                                                \
      (size_t)(sb_size) <= (size_t)(bb_size) &&                               \
      (size_t)(sb) >= (size_t)(bb) &&                                         \
-     (size_t)(sb) + (size_t)(sb_size) <= (size_t)(bb) + (size_t)(bb_size) && \
-     (size_t)(sb) + (size_t)(sb_size) >= (size_t)(bb) &&                     \
-     (size_t)(sb) <= (size_t)(bb) + (size_t)(bb_size))
+     (size_t)(sb) - (size_t)(bb) <= (size_t)(bb_size) - (size_t)(sb_size))
 
 /*
  * CLI_ISCONTAINED_2(bb, bb_size, sb, sb_size) checks if sb (small buffer) is
@@ -143,8 +146,7 @@ extern uint8_t cli_always_gen_section_hash;
 #define CLI_ISCONTAINED_2_0_TO(bb_size, sb, sb_size)          \
     ((size_t)(bb_size) > 0 &&                                 \
      (size_t)(sb_size) <= (size_t)(bb_size) &&                \
-     (size_t)(sb) + (size_t)(sb_size) <= (size_t)(bb_size) && \
-     (size_t)(sb) <= (size_t)(bb_size))
+     (size_t)(sb) <= (size_t)(bb_size) - (size_t)(sb_size))
 
 #define CLI_MAX_ALLOCATION (1024 * 1024 * 1024)
 
@@ -213,6 +215,7 @@ typedef struct cli_ctx_tag {
     struct cli_dconf *dconf;
     bitset_t *hook_lsig_matches;
     void *cb_ctx;
+    const struct cli_consumed_ram_profile *consumed_ram_profile; /* Borrowed trusted caller attestation, or NULL. */
     cli_events_t *perf;
     struct json_object *metadata_json;            /* Top level metadata JSON object for the whole scan. */
     struct json_object *this_layer_metadata_json; /* Pointer to current metadata JSON object in recursion_stack, varies with recursion depth. For convenience. */
@@ -224,7 +227,10 @@ typedef struct cli_ctx_tag {
     uint64_t skipped_operations;        /* Number of required parser/matcher paths that were skipped. */
     const char *scan_incomplete_reason; /* First reason a required path was skipped. */
     cl_error_t limit_exceeded_result;   /* First configured-limit result, retained if an AlertExceedsMax callback filters its indicator. */
+    bool largefile_pcre_subject_released; /* Full-subject PCRE release observed for this root scan. */
     cl_scan_report_t *report;           /* Optional structured report owned by the public *_ex2 caller. */
+    uint64_t monotonic_time_limit_ns;   /* Monotonic deadline for configured scan-time limits. */
+    bool monotonic_time_limit_set;      /* True when the monotonic deadline is authoritative. */
 } cli_ctx;
 
 #define STATS_ANON_UUID "5b585e8f-3be5-11e3-bf0b-18037319526c"
@@ -300,6 +306,7 @@ struct cli_dbinfo {
     char *hash;
     size_t size;
     struct cl_cvd *cvd;
+    bool loaded;
     struct cli_dbinfo *next;
 };
 
@@ -561,12 +568,18 @@ extern cl_unrar_error_t (*cli_unrar_open)(const char *filename, void **hArchive,
 extern cl_unrar_error_t (*cli_unrar_peek_file_header)(void *hArchive, unrar_metadata_t *file_metadata);
 extern cl_unrar_error_t (*cli_unrar_extract_file)(void *hArchive, const char *destPath, char *outputBuffer);
 extern cl_unrar_error_t (*cli_unrar_skip_file)(void *hArchive);
+extern cl_unrar_error_t (*cli_unrar_extract_file_ex)(void *hArchive, const char *destPath, char *outputBuffer,
+                                                     cl_unrar_progress_callback_t progress, void *progress_context,
+                                                     uint64_t output_limit);
+extern cl_unrar_error_t (*cli_unrar_skip_file_ex)(void *hArchive, cl_unrar_progress_callback_t progress,
+                                                  void *progress_context);
+extern cl_unrar_error_t (*cli_unrar_close_ex)(void *hArchive);
 extern void (*cli_unrar_close)(void *hArchive);
 
 extern LIBCLAMAV_EXPORT int have_rar;
 
 #define SCAN_ALLMATCHES (ctx->options->general & CL_SCAN_GENERAL_ALLMATCHES)
-#define SCAN_COLLECT_METADATA (ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA)
+#define SCAN_COLLECT_METADATA (ctx->options != NULL && (ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA))
 #define SCAN_HEURISTICS (ctx->options->general & CL_SCAN_GENERAL_HEURISTICS)
 #define SCAN_HEURISTIC_PRECEDENCE (ctx->options->general & CL_SCAN_GENERAL_HEURISTIC_PRECEDENCE)
 #define SCAN_UNPRIVILEGED (ctx->options->general & CL_SCAN_GENERAL_UNPRIVILEGED)
@@ -735,6 +748,14 @@ static inline void cli_writeint32(void *offset, uint32_t value)
 cl_error_t cli_append_virus(cli_ctx *ctx, const char *virname);
 
 /**
+ * @brief Provide the native-width coordinate for the next matcher alert.
+ *
+ * The coordinate is consumed when the alert is recorded. It is retained in
+ * structured reports only for root-object matcher detections.
+ */
+void cli_set_match_offset(cli_ctx *ctx, uint64_t offset);
+
+/**
  * @brief Append a PUA (low severity) alert.
  *
  * This function will return CLEAN unless in all-match or Heuristic-precedence
@@ -794,6 +815,9 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
  * @param attributes    Layer attributes for the thing to be scanned.
  * @return cl_error_t   CL_SUCCESS if successful, else CL_EMAXREC if exceeding the max recursion depth.
  */
+/* PRIVATE: repeats the actual push policy without committing a stack frame.
+ * No reservation/certificate; push independently checks it again. */
+cl_error_t cli_recursion_stack_preflight(cli_ctx *ctx, uint64_t bytes, uint32_t attributes);
 cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t type, bool is_new_buffer, uint32_t attributes);
 
 /**
@@ -930,9 +954,9 @@ void cli_logg_unsetup(void);
 #endif
 
 #ifdef __GNUC__
-inline void cli_dbgmsg(const char *str, ...) __attribute__((format(printf, 1, 2)));
+void cli_dbgmsg(const char *str, ...) __attribute__((format(printf, 1, 2)));
 #else
-inline void cli_dbgmsg(const char *str, ...);
+void cli_dbgmsg(const char *str, ...);
 #endif
 
 #ifdef __GNUC__
@@ -963,7 +987,11 @@ static inline int cli_getpagesize(void)
 #if HAVE_SYSCONF_SC_PAGESIZE
 static inline int cli_getpagesize(void)
 {
-    return sysconf(_SC_PAGESIZE);
+    long page_size = sysconf(_SC_PAGESIZE);
+
+    if (page_size <= 0 || page_size > INT_MAX)
+        return 4096;
+    return (int)page_size;
 }
 #define HAVE_CLI_GETPAGESIZE 1
 #else
@@ -1217,7 +1245,11 @@ cl_error_t cli_scan_account_matcher_work(cli_ctx *ctx, uint64_t bytes);
 cl_error_t cli_scan_reserve_contiguous(cli_ctx *ctx, uint64_t bytes);
 void cli_scan_release_contiguous(cli_ctx *ctx, uint64_t bytes);
 cl_error_t cli_scan_reserve_temporary(cli_ctx *ctx, uint64_t bytes);
+/* Process-wide native proof quarantine; stop work and preserve temporary debt. */
+cl_error_t cli_scan_residency_guard(cli_ctx *ctx);
 void cli_scan_release_temporary(cli_ctx *ctx, uint64_t bytes);
+cl_error_t cli_scan_set_monotonic_deadline(cli_ctx *ctx, uint64_t milliseconds);
+cl_error_t cli_scan_time_remaining_ms(cli_ctx *ctx, uint32_t *remaining_ms);
 
 int cli_matchregex(const char *str, const char *regex);
 void cli_qsort(void *a, size_t n, size_t es, int (*cmp)(const void *, const void *));
@@ -1228,7 +1260,11 @@ cl_error_t cli_checktimelimit(cli_ctx *ctx);
  * Mark the current scan incomplete because a required inspection path could
  * not safely process the input. The final public result must not be clean.
  */
+#ifndef CLI_MARK_SCAN_INCOMPLETE_DECLARED
+#define CLI_MARK_SCAN_INCOMPLETE_DECLARED
 void cli_mark_scan_incomplete(cli_ctx *ctx, const char *reason);
+#endif
+void cli_mark_scan_incomplete_specific(cli_ctx *ctx, const char *reason);
 
 /* symlink behaviour */
 #define CLI_FTW_FOLLOW_FILE_SYMLINK 0x01
@@ -1309,6 +1345,16 @@ typedef int (*cli_ftw_pathchk)(const char *path, struct cli_ftw_cbdata *data);
  * @return cl_error_t CL_E* if error encountered during traversal and we had to break out
  */
 cl_error_t cli_ftw(char *base, int flags, int maxdepth, cli_ftw_cb callback, struct cli_ftw_cbdata *data, cli_ftw_pathchk pathchk);
+
+/**
+ * @brief Validate and calculate the directory-entry table size used by cli_ftw().
+ *
+ * @param count         The requested number of directory entries.
+ * @param[out] bytes    The checked allocation size in bytes.
+ * @return cl_error_t   CL_SUCCESS if the size is representable and within
+ *                      the individual allocation limit, else an error code.
+ */
+cl_error_t cli_ftw_entry_table_size(size_t count, size_t *bytes);
 
 const char *cli_strerror(int errnum, char *buf, size_t len);
 

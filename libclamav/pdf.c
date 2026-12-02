@@ -77,16 +77,174 @@
 #endif
 
 #define MAX_PDF_OBJECTS (64 * 1024)
+#define PDF_SEARCH_WINDOW (64U * 1024U)
 
 struct pdf_struct;
 
-static const char *pdf_nextlinestart(const char *ptr, size_t len);
-static const char *pdf_nextobject(const char *ptr, size_t len);
+static const char *pdf_nextlinestart(struct pdf_struct *pdf, const char *ptr, size_t len);
+static const char *pdf_nextobject(struct pdf_struct *pdf, const char *ptr, size_t len);
+
+static const char *pdf_memstr_deadline(struct pdf_struct *pdf, const char *start, size_t len,
+                                       const char *needle, size_t needle_len, cl_error_t *status)
+{
+    const char *match = NULL;
+    size_t searched  = 0;
+    size_t overlap;
+    size_t window;
+
+    if (status != NULL)
+        *status = CL_SUCCESS;
+    if (pdf == NULL || start == NULL || needle == NULL || needle_len == 0 || needle_len > len)
+        return NULL;
+
+    overlap = needle_len - 1;
+    while (searched < len) {
+        if (cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+            if (status != NULL)
+                *status = CL_ETIMEOUT;
+            return NULL;
+        }
+
+        if (len - searched > (size_t)PDF_SEARCH_WINDOW) {
+            if (overlap > (size_t)-1 - (size_t)PDF_SEARCH_WINDOW) {
+                if (status != NULL)
+                    *status = CL_EPARSE;
+                return NULL;
+            }
+            window = (size_t)PDF_SEARCH_WINDOW + overlap;
+        } else {
+            window = len - searched;
+        }
+
+        if (window < needle_len)
+            break;
+
+        match = cli_memstr(start + searched, window, needle, needle_len);
+        if (match != NULL)
+            return match;
+        if (window <= overlap)
+            break;
+        searched += window - overlap;
+    }
+
+    if (cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+        if (status != NULL)
+            *status = CL_ETIMEOUT;
+    }
+    return NULL;
+}
+
+static cl_error_t pdf_stream_dictionary_start(struct pdf_struct *pdf,
+                                              const char *start, size_t len,
+                                              const char **dict_start)
+{
+    size_t offset = 0;
+    cl_error_t status;
+
+    if (pdf == NULL || pdf->ctx == NULL || start == NULL || dict_start == NULL)
+        return CL_ENULLARG;
+
+    *dict_start = NULL;
+    while (offset < len) {
+        if (offset % PDF_SEARCH_WINDOW == 0) {
+            status = cli_checktimelimit(pdf->ctx);
+            if (status != CL_SUCCESS)
+                return status;
+        }
+
+        if (isspace((unsigned char)start[offset])) {
+            offset++;
+            continue;
+        }
+
+        if (start[offset] != '%')
+            break;
+
+        do {
+            offset++;
+            if (offset < len && offset % PDF_SEARCH_WINDOW == 0) {
+                status = cli_checktimelimit(pdf->ctx);
+                if (status != CL_SUCCESS)
+                    return status;
+            }
+        } while (offset < len && start[offset] != '\r' &&
+                 start[offset] != '\n');
+    }
+
+    if (len - offset < 2 || start[offset] != '<' || start[offset + 1] != '<')
+        return CL_EPARSE;
+
+    *dict_start = start + offset;
+    return CL_SUCCESS;
+}
+
+static void pdf_record_object_id_metadata(struct pdf_struct *pdf,
+                                          const char *array_name,
+                                          uint32_t object_id)
+{
+    cli_ctx *ctx;
+    json_object *pdfobj;
+    json_object *objects;
+    cl_error_t status;
+
+    if (!pdf || !(ctx = pdf->ctx) || !ctx->options ||
+        !(ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA) ||
+        !ctx->this_layer_metadata_json)
+        return;
+
+    pdfobj = cli_jsonobj(ctx->this_layer_metadata_json, "PDFStats");
+    if (!pdfobj) {
+        cli_mark_scan_incomplete(ctx, "PDF derived-object metadata could not be recorded");
+        pdf->metadata_status = cli_merge_scan_status(pdf->metadata_status, CL_EMEM);
+        return;
+    }
+
+    objects = cli_jsonarray(pdfobj, array_name);
+    if (!objects) {
+        cli_mark_scan_incomplete(ctx, "PDF derived-object metadata could not be recorded");
+        pdf->metadata_status = cli_merge_scan_status(pdf->metadata_status, CL_EMEM);
+        return;
+    }
+
+    status = cli_jsonint_array(objects, (int32_t)object_id);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF derived-object metadata could not be recorded");
+        pdf->metadata_status = cli_merge_scan_status(pdf->metadata_status, status);
+    }
+}
+
+static void pdf_record_preclassification_metadata_failure(struct pdf_struct *pdf,
+                                                           cl_error_t status)
+{
+    if (!pdf || !pdf->ctx || status == CL_SUCCESS)
+        return;
+
+    cli_mark_scan_incomplete(pdf->ctx, "PDF preclassification metadata could not be recorded");
+    pdf->metadata_status = cli_merge_scan_status(pdf->metadata_status, status);
+}
+
+static void pdf_record_preclassification_bool(struct pdf_struct *pdf,
+                                               json_object *pdfobj,
+                                               const char *key,
+                                               int value)
+{
+    if (pdfobj && cli_jsonbool(pdfobj, key, value) != CL_SUCCESS)
+        pdf_record_preclassification_metadata_failure(pdf, CL_EMEM);
+}
+
+static void pdf_record_preclassification_string(struct pdf_struct *pdf,
+                                                json_object *pdfobj,
+                                                const char *key,
+                                                const char *value)
+{
+    if (pdfobj && cli_jsonstr(pdfobj, key, value) != CL_SUCCESS)
+        pdf_record_preclassification_metadata_failure(pdf, CL_EMEM);
+}
 
 /* PDF statistics callbacks and related */
 struct pdfname_action;
 
-static void pdf_export_json(struct pdf_struct *);
+static cl_error_t pdf_export_json(struct pdf_struct *);
 
 static void ASCIIHexDecode_cb(struct pdf_struct *, struct pdf_obj *, struct pdfname_action *);
 static void ASCII85Decode_cb(struct pdf_struct *, struct pdf_obj *, struct pdfname_action *);
@@ -123,10 +281,11 @@ static void URI_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_a
 
 /* End PDF statistics callbacks and related */
 
-static int pdf_readint(const char *q0, int len, const char *key);
-static const char *pdf_getdict(const char *q0, int *len, const char *key);
-static char *pdf_readval(const char *q, int len, const char *key);
-static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape);
+static int pdf_readint(struct pdf_struct *pdf, const char *q0, int len, const char *key);
+static const char *pdf_getdict(struct pdf_struct *pdf, const char *q0, int *len, const char *key);
+static char *pdf_readval(struct pdf_struct *pdf, const char *q, int len, const char *key);
+static char *pdf_readstring(struct pdf_struct *pdf, const char *q0, int len, const char *key, unsigned *slen,
+                            const char **qend, bool noescape);
 
 static cl_error_t pdf_cleanup_temp_output(cli_ctx *ctx, int *fd, const char *filename, cl_error_t status,
                                           bool remove_file, uint64_t temporary_reserved,
@@ -135,21 +294,205 @@ static cl_error_t pdf_cleanup_temp_output(cli_ctx *ctx, int *fd, const char *fil
     if (fd != NULL && *fd >= 0) {
         if (close(*fd) != 0) {
             cli_mark_scan_incomplete(ctx, close_reason);
-            if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-                status = CL_EWRITE;
+            status = cli_merge_cleanup_status(status, CL_EWRITE);
         }
         *fd = -1;
     }
 
     if (remove_file && filename != NULL && cli_unlink(filename) != 0) {
         cli_mark_scan_incomplete(ctx, remove_reason);
-        if (status == CL_SUCCESS || status == CL_VERIFIED || status == CL_BREAK)
-            status = CL_EUNLINK;
+        status = cli_merge_cleanup_status(status, CL_EUNLINK);
     }
 
     if (temporary_reserved)
         cli_scan_release_temporary(ctx, temporary_reserved);
 
+    return status;
+}
+
+void pdf_objstm_release_range(struct objstm_struct *objstm, size_t offset,
+                              size_t length)
+{
+#if PDF_HAVE_FILE_BACKED_OBJECT_STREAMS && defined(MADV_DONTNEED)
+    size_t end;
+    size_t page_size;
+    size_t release_start;
+    size_t release_end;
+    long system_page_size;
+
+    if (objstm == NULL || !objstm->streambuf_is_mapped ||
+        objstm->streambuf == NULL || length == 0 ||
+        offset >= objstm->streambuf_len)
+        return;
+
+    length = MIN(length, objstm->streambuf_len - offset);
+    end    = offset + length;
+    system_page_size = sysconf(_SC_PAGESIZE);
+    if (system_page_size <= 0)
+        return;
+    page_size     = (size_t)system_page_size;
+    release_start = (offset / page_size) * page_size;
+    if (end > SIZE_MAX - (page_size - 1U)) {
+        release_end = objstm->streambuf_len;
+    } else {
+        release_end = ((end + page_size - 1U) / page_size) * page_size;
+        release_end = MIN(release_end, objstm->streambuf_len);
+    }
+    if (release_end > release_start)
+        (void)madvise(objstm->streambuf + release_start,
+                      release_end - release_start, MADV_DONTNEED);
+#else
+    UNUSEDPARAM(objstm);
+    UNUSEDPARAM(offset);
+    UNUSEDPARAM(length);
+#endif
+}
+
+cl_error_t pdf_objstm_attach_file(struct pdf_struct *pdf,
+                                  struct objstm_struct *objstm, int fd,
+                                  size_t length)
+{
+#if PDF_HAVE_FILE_BACKED_OBJECT_STREAMS
+    STATBUF output_stat;
+    void *mapping;
+
+    if (pdf == NULL || pdf->ctx == NULL || objstm == NULL || fd < 0 ||
+        length == 0 || objstm->streambuf != NULL)
+        return CL_EARG;
+    if (pdf->temporary_reserved == NULL) {
+        cli_mark_scan_incomplete(
+            pdf->ctx,
+            "PDF object-stream backing was not temporary-quota accounted");
+        return CL_ERESOURCE;
+    }
+    if (FSTAT(fd, &output_stat) != 0 || output_stat.st_size < 0 ||
+        !S_ISREG(output_stat.st_mode) ||
+        (uint64_t)output_stat.st_size != (uint64_t)length) {
+        cli_mark_scan_incomplete(
+            pdf->ctx,
+            "PDF object-stream backing size could not be verified");
+        return CL_EWRITE;
+    }
+    if (*pdf->temporary_reserved < (uint64_t)length) {
+        cli_mark_scan_incomplete(
+            pdf->ctx,
+            "PDF object-stream temporary accounting was inconsistent");
+        return CL_ERESOURCE;
+    }
+
+    mapping = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapping == MAP_FAILED) {
+        cli_mark_scan_incomplete(
+            pdf->ctx,
+            "PDF object-stream backing could not be mapped");
+        return CL_EMEM;
+    }
+#ifdef MADV_SEQUENTIAL
+    (void)madvise(mapping, length, MADV_SEQUENTIAL);
+#endif
+
+    objstm->streambuf           = (char *)mapping;
+    objstm->streambuf_len       = length;
+    objstm->streambuf_is_mapped = true;
+    objstm->temporary_reserved = (uint64_t)length;
+    *pdf->temporary_reserved -= (uint64_t)length;
+    cli_dbgmsg("pdf_objstm_attach_file: retained %zu-byte quota-accounted file-backed object stream\n",
+               length);
+
+    objstm->parse_status = pdf_find_and_parse_objs_in_objstm(pdf, objstm);
+    if (objstm->parse_status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(pdf->ctx,
+                                 (objstm->parse_status == CL_EFORMAT || objstm->parse_status == CL_EPARSE)
+                                     ? "PDF object-stream malformed: parsing did not complete"
+                                     : "PDF object-stream parsing did not complete");
+    }
+    pdf_objstm_release_range(objstm, 0, objstm->streambuf_len);
+    return CL_SUCCESS;
+#else
+    UNUSEDPARAM(objstm);
+    UNUSEDPARAM(fd);
+    UNUSEDPARAM(length);
+    if (pdf != NULL && pdf->ctx != NULL) {
+        cli_mark_scan_incomplete(
+            pdf->ctx,
+            "PDF object streams require file-backed mapping support");
+    }
+    return CL_ERESOURCE;
+#endif
+}
+
+cl_error_t pdf_objstm_cleanup(struct pdf_struct *pdf,
+                              struct objstm_struct *objstm,
+                              cl_error_t status)
+{
+    if (objstm == NULL)
+        return status;
+
+    if (objstm->streambuf != NULL) {
+        if (objstm->streambuf_is_mapped) {
+#if PDF_HAVE_FILE_BACKED_OBJECT_STREAMS
+            cli_dbgmsg("pdf_objstm_cleanup: releasing %zu-byte file-backed object stream\n",
+                       objstm->streambuf_len);
+            if (munmap(objstm->streambuf, objstm->streambuf_len) != 0) {
+                if (pdf != NULL && pdf->ctx != NULL) {
+                    cli_mark_scan_incomplete(
+                        pdf->ctx,
+                        "PDF object-stream backing could not be unmapped");
+                }
+                status = cli_merge_cleanup_status(status, CL_ERESOURCE);
+            }
+#else
+            if (pdf != NULL && pdf->ctx != NULL) {
+                cli_mark_scan_incomplete(
+                    pdf->ctx,
+                    "PDF object-stream mapping state was not supported");
+            }
+            status = cli_merge_cleanup_status(status, CL_ERESOURCE);
+#endif
+        } else {
+            free(objstm->streambuf);
+        }
+        objstm->streambuf = NULL;
+    }
+
+    if (objstm->temporary_reserved != 0) {
+        if (pdf == NULL || pdf->ctx == NULL) {
+            status = cli_merge_cleanup_status(status, CL_ERESOURCE);
+        } else {
+            cli_scan_release_temporary(pdf->ctx,
+                                       objstm->temporary_reserved);
+        }
+        objstm->temporary_reserved = 0;
+    }
+    objstm->streambuf_len       = 0;
+    objstm->streambuf_is_mapped = false;
+    return status;
+}
+
+static cl_error_t pdf_objstm_discard_last(struct pdf_struct *pdf,
+                                          struct objstm_struct *objstm,
+                                          cl_error_t status)
+{
+    if (pdf == NULL || objstm == NULL || pdf->objstms == NULL ||
+        pdf->nobjstms == 0 ||
+        pdf->objstms[pdf->nobjstms - 1U] != objstm) {
+        if (pdf != NULL && pdf->ctx != NULL) {
+            cli_mark_scan_incomplete(
+                pdf->ctx,
+                "PDF object-stream ownership was inconsistent");
+        }
+        status = cli_merge_cleanup_status(status, CL_EPARSE);
+        return status;
+    }
+
+    status = pdf_objstm_cleanup(pdf, objstm, status);
+    free(objstm);
+    pdf->nobjstms--;
+    pdf->objstms[pdf->nobjstms] = NULL;
+    if (pdf->nobjstms == 0) {
+        free(pdf->objstms);
+        pdf->objstms = NULL;
+    }
     return status;
 }
 
@@ -209,6 +552,28 @@ cl_error_t cli_pdf_header_check(fmap_t *map, off_t offset)
     return CL_SUCCESS;
 }
 
+cl_error_t cli_pdf_embedded_header_check(cli_ctx *ctx, off_t offset)
+{
+    cl_error_t status;
+
+    if (ctx == NULL)
+        return CL_ENULLARG;
+    if (ctx->fmap == NULL) {
+        cli_mark_scan_incomplete(ctx, "embedded PDF header input map is unavailable");
+        return CL_EPARSE;
+    }
+
+    status = cli_pdf_header_check(ctx->fmap, offset);
+    if (status == CL_EREAD) {
+        cli_mark_scan_incomplete(ctx, "embedded PDF header could not be read completely");
+        return status;
+    }
+    if ((status == CL_SUCCESS || status == CL_CLEAN) && ctx->scan_incomplete)
+        return CL_EPARSE;
+
+    return status;
+}
+
 /**
  * @brief   Searching BACKwards, find the next character that is not a whitespace.
  *
@@ -249,6 +614,7 @@ static const char *findNextNonWS(const char *q, const char *end)
  *
  * @param start             start address of search space.
  * @param size              size of search space
+ * @param pdf               PDF context used for deadline-aware searches.
  * @param[out] stream       output param, address of start of stream data
  * @param[out] stream_size  output param, size of stream data
  * @param newline_hack      hack to support newlines that are \r\n, and not just \n or just \r.
@@ -259,6 +625,7 @@ static const char *findNextNonWS(const char *q, const char *end)
  * @return cl_error_t       CL_EARG if invalid args were provided.
  */
 static cl_error_t find_stream_bounds(
+    struct pdf_struct *pdf,
     const char *start,
     size_t size,
     const char **stream,
@@ -270,6 +637,7 @@ static cl_error_t find_stream_bounds(
     const char *idx;
     const char *stream_begin;
     const char *endstream_begin;
+    cl_error_t search_status;
     size_t bytesleft = size;
 
     if ((NULL == start) || (0 == bytesleft) || (NULL == stream) || (NULL == stream_size)) {
@@ -281,7 +649,11 @@ static cl_error_t find_stream_bounds(
     *stream_size = 0;
 
     /* Begin by finding the "stream" string that prefixes stream data. */
-    if ((stream_begin = cli_memstr(start, bytesleft, "stream", strlen("stream")))) {
+    stream_begin = pdf_memstr_deadline(pdf, start, bytesleft, "stream", strlen("stream"), &search_status);
+    if (CL_ETIMEOUT == search_status)
+        return CL_ETIMEOUT;
+
+    if (stream_begin) {
         idx = stream_begin + strlen("stream");
         if ((size_t)(idx - start) >= bytesleft)
             goto done;
@@ -304,7 +676,9 @@ static cl_error_t find_stream_bounds(
         *stream = idx;
 
         /* Now find the "endstream" string that suffixes stream data. */
-        endstream_begin = cli_memstr(idx, bytesleft, "endstream", strlen("endstream"));
+        endstream_begin = pdf_memstr_deadline(pdf, idx, bytesleft, "endstream", strlen("endstream"), &search_status);
+        if (CL_ETIMEOUT == search_status)
+            return CL_ETIMEOUT;
         if (!endstream_begin) {
             /* Couldn't find "endstream", but that's ok --
              * -- we'll just count the rest of the provided buffer. */
@@ -362,15 +736,23 @@ int pdf_findobj_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm, 
 {
     cl_error_t status   = CL_EPARSE;
     struct pdf_obj *obj = NULL;
+    struct pdf_obj **new_objs;
+    size_t old_nobjs_found = 0;
+    size_t new_count;
     unsigned long objid = 0, objoff = 0;
     long temp_long         = 0;
     const char *index      = NULL;
     size_t bytes_remaining = 0;
 
-    if (NULL == pdf || NULL == objstm) {
+    if (NULL == pdf || NULL == objstm || NULL == obj_found ||
+        NULL == objstm->streambuf ||
+        objstm->first >= objstm->streambuf_len ||
+        objstm->current_pair >= objstm->first) {
         cli_warnmsg("pdf_findobj_in_objstm: invalid arguments\n");
         return CL_EARG;
     }
+
+    old_nobjs_found = objstm->nobjs_found;
 
     if (pdf->nobjs >= MAX_PDF_OBJECTS) {
         pdf->flags |= 1 << BAD_PDF_TOOMANYOBJS;
@@ -388,6 +770,8 @@ int pdf_findobj_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm, 
     obj = calloc(sizeof(struct pdf_obj), 1);
     if (!obj) {
         cli_warnmsg("pdf_findobj_in_objstm: out of memory finding objects in stream\n");
+        if (pdf->ctx != NULL)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object-stream object could not be allocated");
         status = CL_EMEM;
         goto done;
     }
@@ -438,7 +822,15 @@ int pdf_findobj_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm, 
 
     objstm->current = objstm->first + objoff;
 
-    obj->id    = (objid << 8) | (0 & 0xff);
+    if (objid > PDF_PACKED_OBJECT_NUMBER_MAX) {
+        if (pdf->ctx)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+        cli_dbgmsg("pdf_findobj_in_objstm: object number exceeds packed ID width\n");
+        status = CL_EPARSE;
+        goto done;
+    }
+
+    obj->id    = (uint32_t)(objid << 8);
     obj->start = objstm->current;
     obj->flags = 0;
 
@@ -527,12 +919,27 @@ int pdf_findobj_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm, 
         obj->size = objstm->streambuf_len - obj->start;
     }
 
-    /* Success! Add the object to the list of all objects found. */
-    pdf->nobjs++;
-    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * pdf->nobjs,
-                                 cli_warnmsg("pdf_findobj_in_objstm: out of memory finding objects in stream\n"),
-                                 status = CL_EMEM);
-    pdf->objs[pdf->nobjs - 1] = obj;
+    /* Success! Add the object to the list of all objects found. Publish the
+     * count only after the table has been grown; a failed reallocation must
+     * not leave cleanup indexing an uninitialized slot. */
+    new_count = pdf->nobjs + 1U;
+    if (new_count < pdf->nobjs || new_count > SIZE_MAX / sizeof(*pdf->objs)) {
+        cli_warnmsg("pdf_findobj_in_objstm: out of memory finding objects in stream\n");
+        if (pdf->ctx != NULL)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object table could not be grown");
+        status = CL_EMEM;
+        goto done;
+    }
+    new_objs = cli_max_realloc(pdf->objs, sizeof(*pdf->objs) * new_count);
+    if (new_objs == NULL) {
+        cli_warnmsg("pdf_findobj_in_objstm: out of memory finding objects in stream\n");
+        if (pdf->ctx != NULL)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object table could not be grown");
+        status = CL_EMEM;
+        goto done;
+    }
+    pdf->objs = new_objs;
+    pdf->objs[pdf->nobjs++] = obj;
 
     *obj_found = obj;
 
@@ -540,6 +947,7 @@ int pdf_findobj_in_objstm(struct pdf_struct *pdf, struct objstm_struct *objstm, 
 
 done:
     if (CL_SUCCESS != status) {
+        objstm->nobjs_found = old_nobjs_found;
         if (NULL != obj) {
             free(obj);
         }
@@ -582,7 +990,11 @@ cl_error_t pdf_findobj(struct pdf_struct *pdf)
     const char *endobj_begin = NULL, *endobj_end = NULL;
 
     struct pdf_obj *obj = NULL;
+    struct pdf_obj **new_objs;
     size_t bytesleft;
+    size_t new_count;
+    bool obj_in_table = false;
+    cl_error_t search_status;
     unsigned long genid, objid;
     long temp_long;
 
@@ -593,15 +1005,26 @@ cl_error_t pdf_findobj(struct pdf_struct *pdf)
         status = CL_BREAK;
         goto done;
     }
-    pdf->nobjs++;
-    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * pdf->nobjs, status = CL_EMEM);
-
     obj = malloc(sizeof(struct pdf_obj));
     if (!obj) {
+        if (pdf->ctx != NULL)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object could not be allocated");
         status = CL_EMEM;
         goto done;
     }
-    pdf->objs[pdf->nobjs - 1] = obj;
+
+    new_count = pdf->nobjs + 1U;
+    if (new_count < pdf->nobjs || new_count > SIZE_MAX / sizeof(*pdf->objs) ||
+        (new_objs = cli_max_realloc(pdf->objs, sizeof(*pdf->objs) * new_count)) == NULL) {
+        if (pdf->ctx != NULL)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object table could not be grown");
+        status = CL_EMEM;
+        goto done;
+    }
+    pdf->objs             = new_objs;
+    pdf->objs[pdf->nobjs] = obj;
+    pdf->nobjs            = new_count;
+    obj_in_table          = true;
 
     memset(obj, 0, sizeof(*obj));
 
@@ -614,7 +1037,13 @@ cl_error_t pdf_findobj(struct pdf_struct *pdf)
     idx = start + 1;
     while (bytesleft > 1 + strlen("obj")) {
         /* `- 1` accounts for size of white space before obj */
-        idx = cli_memstr(idx, bytesleft - 1, "obj", strlen("obj"));
+        idx = pdf_memstr_deadline(pdf, idx, bytesleft - 1, "obj", strlen("obj"), &search_status);
+        if (search_status != CL_SUCCESS) {
+            if (search_status == CL_ETIMEOUT)
+                cli_mark_scan_incomplete(pdf->ctx, "PDF object-header search reached the configured time limit");
+            status = search_status;
+            goto done;
+        }
         if (NULL == idx) {
             status = CL_BREAK;
             goto done; /* No more objs. */
@@ -726,7 +1155,15 @@ cl_error_t pdf_findobj(struct pdf_struct *pdf)
     }
     objid = (unsigned long)temp_long;
 
-    obj->id    = (objid << 8) | (genid & 0xff);
+    if (objid > PDF_PACKED_OBJECT_NUMBER_MAX || genid > PDF_PACKED_GENERATION_NUMBER_MAX) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+        cli_dbgmsg("pdf_findobj: object number or generation exceeds packed ID width\n");
+        pdf->offset = obj_end - pdf->map;
+        status = CL_EPARSE;
+        goto done;
+    }
+
+    obj->id    = (uint32_t)(objid << 8) | (uint32_t)genid;
     obj->start = obj_end - pdf->map; /* obj start begins just after the "obj" string */
     obj->flags = 0;
 
@@ -735,7 +1172,14 @@ cl_error_t pdf_findobj(struct pdf_struct *pdf)
      * Find the object end ("endobj").
      */
     /* `- 1` accounts for size of white space before obj */
-    endobj_begin = cli_memstr(obj_end, pdf->map + pdf->size - obj_end, "endobj", strlen("endobj"));
+    endobj_begin = pdf_memstr_deadline(pdf, obj_end, pdf->map + pdf->size - obj_end,
+                                       "endobj", strlen("endobj"), &search_status);
+    if (search_status != CL_SUCCESS) {
+        if (search_status == CL_ETIMEOUT)
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object-end search reached the configured time limit");
+        status = search_status;
+        goto done;
+    }
     if (NULL == endobj_begin) {
         /* No end to object.
          * PDF appears to be malformed or truncated.
@@ -769,8 +1213,10 @@ done:
     } else {
         /* Remove the unused obj reference from our list of objects found */
         /* No need to realloc pdf->objs back down.  It won't leak. */
-        pdf->objs[pdf->nobjs - 1] = NULL;
-        pdf->nobjs--;
+        if (obj_in_table) {
+            pdf->objs[pdf->nobjs - 1] = NULL;
+            pdf->nobjs--;
+        }
 
         /* Free up the obj struct. */
         if (NULL != obj)
@@ -788,10 +1234,58 @@ done:
     return status;
 }
 
+static cl_error_t pdf_write_reserved_output(struct pdf_struct *pdf, int fout, const void *buf, size_t len,
+                                            uint64_t *temporary_reserved, const char *quota_reason,
+                                            const char *admission_reason,
+                                            const char *write_reason, const char *failure_reason)
+{
+    cl_error_t status;
+
+    if (pdf == NULL || pdf->ctx == NULL || temporary_reserved == NULL || (len != 0 && buf == NULL))
+        return CL_ENULLARG;
+
+    status = cli_checktimelimit(pdf->ctx);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(pdf->ctx, admission_reason);
+        return status;
+    }
+
+    status = cli_scan_reserve_temporary(pdf->ctx, (uint64_t)len);
+    if (status != CL_SUCCESS) {
+        cli_mark_scan_incomplete(pdf->ctx, quota_reason);
+        return status;
+    }
+
+    if (*temporary_reserved > UINT64_MAX - (uint64_t)len) {
+        cli_scan_release_temporary(pdf->ctx, (uint64_t)len);
+        cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object temporary size overflowed");
+        return CL_EPARSE;
+    }
+    *temporary_reserved += (uint64_t)len;
+
+    status = cli_checktimelimit(pdf->ctx);
+    if (status != CL_SUCCESS) {
+        cli_scan_release_temporary(pdf->ctx, (uint64_t)len);
+        *temporary_reserved -= (uint64_t)len;
+        cli_mark_scan_incomplete(pdf->ctx, write_reason);
+        return status;
+    }
+
+    if (cli_writen(fout, buf, len) != len) {
+        cli_scan_release_temporary(pdf->ctx, (uint64_t)len);
+        *temporary_reserved -= (uint64_t)len;
+        cli_mark_scan_incomplete(pdf->ctx, failure_reason);
+        return CL_EWRITE;
+    }
+
+    return CL_SUCCESS;
+}
+
 static cl_error_t filter_writen(struct pdf_struct *pdf, struct pdf_obj *obj, int fout, const char *buf, size_t len,
                                 size_t *sum, uint64_t *temporary_reserved)
 {
     uint64_t needed;
+    cl_error_t status;
 
     UNUSEDPARAM(obj);
 
@@ -800,27 +1294,19 @@ static cl_error_t filter_writen(struct pdf_struct *pdf, struct pdf_obj *obj, int
     else
         needed = (uint64_t)*sum + (uint64_t)len;
 
-    cl_error_t limit_status = cli_checklimits("pdf", pdf->ctx, needed, 0, 0);
-    if (limit_status != CL_SUCCESS) {
+    status = cli_checklimits("pdf", pdf->ctx, needed, 0, 0);
+    if (status != CL_SUCCESS) {
         cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object exceeded configured scan limits");
-        return limit_status;
+        return status;
     }
 
-    if (cli_scan_reserve_temporary(pdf->ctx, (uint64_t)len) != CL_SUCCESS) {
-        cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object exceeds temporary storage limits");
-        return CL_ERESOURCE;
-    }
-    if (*temporary_reserved > UINT64_MAX - (uint64_t)len) {
-        cli_scan_release_temporary(pdf->ctx, (uint64_t)len);
-        cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object temporary size overflowed");
-        return CL_EPARSE;
-    }
-    *temporary_reserved += (uint64_t)len;
-
-    if (cli_writen(fout, buf, len) != len) {
-        cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object could not be written completely");
-        return CL_EWRITE;
-    }
+    status = pdf_write_reserved_output(pdf, fout, buf, len, temporary_reserved,
+                                       "PDF extracted object exceeds temporary storage limits",
+                                       "PDF extracted object output admission reached the configured time limit",
+                                       "PDF extracted object output write reached the configured time limit",
+                                       "PDF extracted object could not be written completely");
+    if (status != CL_SUCCESS)
+        return status;
 
     if (len > SIZE_MAX - *sum) {
         cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object size overflowed");
@@ -988,6 +1474,7 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     size_t bytes_remaining = dict_len;
     long temp_long         = 0;
     const char *index;
+    cl_error_t search_status;
 
     if (bytes_remaining < 8) {
         return 0;
@@ -996,7 +1483,11 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     /*
      * Find the "/Length" dictionary key
      */
-    index = cli_memstr(obj_start, bytes_remaining, "/Length", 7);
+    index = pdf_memstr_deadline(pdf, obj_start, bytes_remaining, "/Length", 7, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF stream-length dictionary search reached the configured time limit");
+        return 0;
+    }
     if (!index)
         return 0;
 
@@ -1012,7 +1503,7 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
 
     /* Find the start of the next direct or indirect object.
      * pdf_nextobject() assumes we started searching from within a previous object */
-    obj_start = pdf_nextobject(index, bytes_remaining);
+    obj_start = pdf_nextobject(pdf, index, bytes_remaining);
     if (!obj_start)
         return 0;
 
@@ -1046,8 +1537,23 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     if ((bytes_remaining > 0) && (*index == ' ')) {
         unsigned long genid;
 
-        index++;
-        bytes_remaining--;
+        do {
+            index++;
+            bytes_remaining--;
+        } while (bytes_remaining > 0 &&
+                 (*index == ' ' || *index == '\t' || *index == '\r' ||
+                  *index == '\n' || *index == '\f' || *index == '\0'));
+
+        /* A direct /Length can be followed by another key or the end of the
+         * dictionary. Do not interpret that separator as an indirect genid. */
+        if (bytes_remaining == 0 || *index == '/' || *index == '>' ||
+            *index == ']')
+            goto limit_length;
+
+        if (!isdigit((unsigned char)*index)) {
+            cli_dbgmsg("find_length: invalid token after object length or objid\n");
+            return 0;
+        }
 
         if (CL_SUCCESS != cli_strntol_wrap(index, bytes_remaining, 0, 10, &temp_long)) {
             cli_dbgmsg("find_length: failed to parse object genid\n");
@@ -1078,7 +1584,14 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
 
             cli_dbgmsg("find_length: length is in indirect object %lu %lu\n", objid, genid);
 
-            obj = find_obj(pdf, obj, (length << 8) | (genid & 0xff));
+            if (length > PDF_PACKED_OBJECT_NUMBER_MAX || genid > PDF_PACKED_GENERATION_NUMBER_MAX) {
+                if (pdf->ctx)
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+                cli_dbgmsg("find_length: object number or generation exceeds packed ID width\n");
+                return 0;
+            }
+
+            obj = find_obj(pdf, obj, (uint32_t)(length << 8) | (uint32_t)genid);
             if (!obj) {
                 cli_dbgmsg("find_length: indirect object not found\n");
                 return 0;
@@ -1106,7 +1619,7 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
             }
 
             /* Ok so we found the indirect object, lets read the value. */
-            index = pdf_nextobject(indirect_obj_start, bytes_remaining);
+            index = pdf_nextobject(pdf, indirect_obj_start, bytes_remaining);
             if (!index) {
                 cli_dbgmsg("find_length: next object not found\n");
                 return 0;
@@ -1129,6 +1642,7 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
         }
     }
 
+limit_length:
     /* limit length */
     if ((size_t)(obj_start - pdf->map) + length + 5 > pdf->size)
         length = pdf->size - (obj_start - pdf->map) - 5;
@@ -1153,6 +1667,7 @@ static int run_pdf_hooks(struct pdf_struct *pdf, enum pdf_phase phase, int fd, c
     bc_ctx = cli_bytecode_context_alloc();
     if (!bc_ctx) {
         cli_errmsg("run_pdf_hooks: can't allocate memory for bc_ctx\n");
+        cli_mark_scan_incomplete(ctx, "PDF bytecode hook context could not be allocated");
         return CL_EMEM;
     }
 
@@ -1318,30 +1833,38 @@ static void aes_128cbc_encrypt(const unsigned char *in, size_t in_length, unsign
     cli_dbgmsg("cli_pdf: aes_128cbc_encrypt: length is %zu\n", *out_length);
 }
 
-char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *length, enum enc_method enc_method)
+cl_error_t pdf_derive_object_key(struct pdf_struct *pdf, uint32_t id,
+                                 enum enc_method enc_method,
+                                 unsigned char result[16], size_t *key_length)
 {
-    unsigned char *key, *q, result[16];
-    unsigned n;
-    struct arc4_state arc4;
+    unsigned char *key;
+    unsigned char *q;
+    size_t key_bytes;
+    size_t hash_input_length;
 
-    if (!length || !*length || !in) {
-        noisy_warnmsg("decrypt_any: decrypt failed for obj %u %u:  Invalid arguments.\n", id >> 8, id & 0xff);
-        return NULL;
-    }
+    if (pdf == NULL || result == NULL || key_length == NULL ||
+        (enc_method != ENC_V2 && enc_method != ENC_AESV2))
+        return CL_EARG;
+    *key_length = 0;
 
     if (NULL == pdf->key || 0 == pdf->keylen) {
         noisy_warnmsg("decrypt_any: decrypt failed for obj %u %u:  PDF key never identified.\n", id >> 8, id & 0xff);
-        return NULL;
+        return CL_EPARSE;
+    }
+    key_bytes = (size_t)pdf->keylen;
+    if (key_bytes > SIZE_MAX - 9U) {
+        noisy_warnmsg("decrypt_any: object-key input length overflowed\n");
+        return CL_ERESOURCE;
     }
 
-    n = pdf->keylen + 5;
+    hash_input_length = key_bytes + 5U;
     if (enc_method == ENC_AESV2)
-        n += 4;
+        hash_input_length += 4U;
 
-    key = cli_max_malloc(n);
+    key = cli_max_malloc(hash_input_length);
     if (!key) {
         noisy_warnmsg("decrypt_any: malloc failed\n");
-        return NULL;
+        return CL_EMEM;
     }
 
     memcpy(key, pdf->key, pdf->keylen);
@@ -1354,12 +1877,39 @@ char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *l
     if (enc_method == ENC_AESV2)
         memcpy(q, "sAlT", 4);
 
-    cl_hash_data("md5", key, n, result, NULL);
+    if (cl_hash_data("md5", key, hash_input_length, result, NULL) == NULL) {
+        free(key);
+        noisy_warnmsg("decrypt_any: object-key hash failed\n");
+        return CL_EPARSE;
+    }
     free(key);
 
-    n = pdf->keylen + 5;
-    if (n > 16)
-        n = 16;
+    *key_length = MIN((size_t)pdf->keylen + 5U, (size_t)16U);
+    return CL_SUCCESS;
+}
+
+char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *length, enum enc_method enc_method)
+{
+    unsigned char *q;
+    unsigned char result[16];
+    size_t key_length = 0;
+    struct arc4_state arc4;
+
+    if (!length || !*length || !in) {
+        noisy_warnmsg("decrypt_any: decrypt failed for obj %u %u:  Invalid arguments.\n", id >> 8, id & 0xff);
+        return NULL;
+    }
+
+    if (enc_method != ENC_IDENTITY &&
+        (NULL == pdf->key || 0 == pdf->keylen)) {
+        noisy_warnmsg("decrypt_any: decrypt failed for obj %u %u:  PDF key never identified.\n", id >> 8, id & 0xff);
+        return NULL;
+    }
+
+    if ((enc_method == ENC_V2 || enc_method == ENC_AESV2) &&
+        pdf_derive_object_key(pdf, id, enc_method, result,
+                              &key_length) != CL_SUCCESS)
+        return NULL;
 
     q = cli_max_calloc(*length, sizeof(char));
     if (!q) {
@@ -1371,19 +1921,20 @@ char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *l
         case ENC_V2:
             cli_dbgmsg("cli_pdf: enc is v2\n");
             memcpy(q, in, *length);
-            if (false == arc4_init(&arc4, result, n)) {
+            if (false == arc4_init(&arc4, result, (unsigned)key_length)) {
                 noisy_warnmsg("decrypt_any: failed to init arc4\n");
                 free(q);
                 return NULL;
             }
-            arc4_apply(&arc4, q, (unsigned)*length); /* TODO: may truncate for very large lengths */
+            arc4_apply(&arc4, q, *length);
 
             noisy_msg(pdf, "decrypt_any: decrypted ARC4 data\n");
 
             break;
         case ENC_AESV2:
             cli_dbgmsg("cli_pdf: enc is aesv2\n");
-            aes_256cbc_decrypt((const unsigned char *)in, length, q, (char *)result, n, 1);
+            aes_256cbc_decrypt((const unsigned char *)in, length, q,
+                               (char *)result, (unsigned)key_length, 1);
 
             noisy_msg(pdf, "decrypt_any: decrypted AES(v2) data\n");
 
@@ -1443,6 +1994,8 @@ enum cstate {
 static cl_error_t process(struct pdf_struct *pdf, struct text_norm_state *s, enum cstate *st, const char *buf,
                           size_t length, int fout, uint64_t *temporary_reserved)
 {
+    cl_error_t status;
+
     do {
         switch (*st) {
             case CSTATE_NONE:
@@ -1472,15 +2025,13 @@ static cl_error_t process(struct pdf_struct *pdf, struct text_norm_state *s, enu
                     *st = CSTATE_TJ;
                 } else {
                     if (text_normalize_buffer(s, (const unsigned char *)buf, 1) != 1) {
-                        if (cli_scan_reserve_temporary(pdf->ctx, (uint64_t)s->out_pos) != CL_SUCCESS) {
-                            cli_mark_scan_incomplete(pdf->ctx, "PDF normalized contents exceed temporary storage limits");
-                            return CL_ERESOURCE;
-                        }
-                        *temporary_reserved += (uint64_t)s->out_pos;
-                        if (cli_writen(fout, s->out, s->out_pos) != s->out_pos) {
-                            cli_mark_scan_incomplete(pdf->ctx, "PDF normalized contents could not be written completely");
-                            return CL_EWRITE;
-                        }
+                        status = pdf_write_reserved_output(pdf, fout, s->out, s->out_pos, temporary_reserved,
+                                                           "PDF normalized contents exceed temporary storage limits",
+                                                           "PDF normalized contents output admission reached the configured time limit",
+                                                           "PDF normalized contents output write reached the configured time limit",
+                                                           "PDF normalized contents could not be written completely");
+                        if (status != CL_SUCCESS)
+                            return status;
                         text_normalize_reset(s);
                     }
                 }
@@ -1533,17 +2084,13 @@ static int pdf_scan_contents(int fd, struct pdf_struct *pdf, struct pdf_obj *obj
             goto done;
     }
 
-    if (cli_scan_reserve_temporary(pdf->ctx, (uint64_t)s.out_pos) != CL_SUCCESS) {
-        cli_mark_scan_incomplete(pdf->ctx, "PDF normalized contents exceed temporary storage limits");
-        rc = CL_ERESOURCE;
+    rc = pdf_write_reserved_output(pdf, fout, s.out, s.out_pos, &temporary_reserved,
+                                   "PDF normalized contents exceed temporary storage limits",
+                                   "PDF normalized contents output admission reached the configured time limit",
+                                   "PDF normalized contents output write reached the configured time limit",
+                                   "PDF normalized contents could not be written completely");
+    if (rc != CL_SUCCESS)
         goto done;
-    }
-    temporary_reserved += (uint64_t)s.out_pos;
-    if (cli_writen(fout, s.out, s.out_pos) != s.out_pos) {
-        cli_mark_scan_incomplete(pdf->ctx, "PDF normalized contents could not be written completely");
-        rc = CL_EWRITE;
-        goto done;
-    }
 
     if (lseek(fout, 0, SEEK_SET) == (off_t)-1) {
         cli_mark_scan_incomplete(pdf->ctx, "PDF normalized contents could not be rewound");
@@ -1573,7 +2120,12 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
     size_t sum               = 0;
     uint64_t temporary_reserved = 0;
     bool dump                = true;
-    struct pdf_dict *dparams = NULL;
+    struct pdf_dict *dparams        = NULL;
+    struct pdf_array *dparams_array = NULL;
+    struct pdf_dict *stream_dict    = NULL;
+    cl_error_t search_status;
+
+    pdf->temporary_reserved = &temporary_reserved;
 
     cli_dbgmsg("pdf_extract_obj: obj %u %u\n", obj->id >> 8, obj->id & 0xff);
 
@@ -1663,11 +2215,24 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
 
         size_t length;
         size_t orig_length;
-        int dict_len = obj->stream - start; /* Dictionary should end where the stream begins */
+        size_t dict_size;
+        int dict_len; /* Legacy dictionary helpers use an int length. */
 
-        const char *pstr;
         struct objstm_struct *objstm = NULL;
         int xref                     = 0;
+        bool is_objstm              = false;
+
+        if (obj->stream == NULL || obj->stream < start) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF stream dictionary bounds are invalid");
+            status = CL_EFORMAT;
+            goto done;
+        }
+        dict_size = (size_t)(obj->stream - start);
+        if (cli_pdf_legacy_dict_length(dict_size, &dict_len) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF stream dictionary exceeds the legacy parser width");
+            status = CL_ERESOURCE;
+            goto done;
+        }
 
         /* Find and interpret the length dictionary value */
         length = find_length(pdf, obj, start, dict_len);
@@ -1723,45 +2288,113 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
             if (0 == length) {
                 cli_dbgmsg("pdf_extract_obj: Alleged or calculated stream length and stream buffer size both 0\n");
 
-                /* Empty stream, nothing to scan */
+                /* An empty stream is still a logical extracted child. Leave
+                 * the output empty and route it through the shared descriptor
+                 * admission path below so MaxFiles accounting and cache
+                 * invalidation match non-empty streams. */
                 status = CL_SUCCESS;
-                goto done;
+                goto scan_extracted_objects;
             }
         }
 
         /* Check if XRef is enabled */
-        if (cli_memstr(start, dict_len, "/XRef", strlen("/XRef"))) {
+        if (pdf_memstr_deadline(pdf, start, dict_len, "/XRef", strlen("/XRef"), &search_status)) {
             xref = 1;
+        }
+        if (CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF stream dictionary search reached the configured time limit");
+            status = CL_ETIMEOUT;
+            goto done;
         }
 
         /*
          * Identify the DecodeParms, if available.
          */
-        if (NULL != (pstr = pdf_getdict(start, &dict_len, "/DecodeParms"))) {
-            cli_dbgmsg("pdf_extract_obj: Found /DecodeParms\n");
-        } else if (NULL != (pstr = pdf_getdict(start, &dict_len, "/DP"))) {
-            cli_dbgmsg("pdf_extract_obj: Found /DP\n");
-        }
+        {
+            const char *dict_start;
+            struct pdf_dict_node *decodeparms_node = NULL;
+            struct pdf_dict_node *node;
 
-        if (pstr) {
-            /* shift pstr left to "<<" for pdf_parse_dict */
-            while ((*pstr == '<') && (pstr > start)) {
-                pstr--;
-                dict_len++;
+            status = pdf_stream_dictionary_start(
+                pdf, start, (size_t)dict_len, &dict_start);
+            if (status == CL_ETIMEOUT) {
+                cli_mark_scan_incomplete(
+                    pdf->ctx,
+                    "PDF stream dictionary start search reached the configured time limit");
+                goto done;
+            }
+            if (status != CL_SUCCESS) {
+                cli_mark_scan_incomplete(
+                    pdf->ctx, "PDF stream dictionary start was not found");
+                goto done;
             }
 
-            /* shift pstr right to "<<" for pdf_parse_dict */
-            while ((*pstr != '<') && (dict_len > 0)) {
-                pstr++;
-                dict_len--;
+            pdf->parse_recursion_depth++;
+            stream_dict = pdf_parse_dict(
+                pdf, obj, obj->size, (char *)dict_start, NULL);
+            pdf->parse_recursion_depth--;
+            if (stream_dict == NULL) {
+                status = cli_checktimelimit(pdf->ctx);
+                if (status == CL_SUCCESS) {
+                    cli_mark_scan_incomplete(
+                        pdf->ctx,
+                        "PDF stream dictionary could not be parsed exactly");
+                    status = CL_EPARSE;
+                }
+                goto done;
             }
 
-            if (dict_len > 4) {
-                pdf->parse_recursion_depth++;
-                dparams = pdf_parse_dict(pdf, obj, obj->size, (char *)pstr, NULL);
-                pdf->parse_recursion_depth--;
+            for (node = stream_dict->nodes; node != NULL; node = node->next) {
+                if (node->key != NULL &&
+                    pdf_name_equals(node->key, "Type") &&
+                    node->type == PDF_DICT_STRING &&
+                    pdf_name_equals((const char *)node->value, "ObjStm")) {
+                    is_objstm = true;
+                }
+                if (node->key != NULL &&
+                    strcmp(node->key, "/DecodeParms") == 0) {
+                    if (decodeparms_node != NULL) {
+                        cli_mark_scan_incomplete(
+                            pdf->ctx,
+                            "PDF stream dictionary contains duplicate DecodeParms keys");
+                        status = CL_EPARSE;
+                        goto done;
+                    }
+                    decodeparms_node = node;
+                }
+            }
+            if (decodeparms_node == NULL) {
+                for (node = stream_dict->nodes; node != NULL;
+                     node = node->next) {
+                    if (node->key != NULL && strcmp(node->key, "/DP") == 0) {
+                        if (decodeparms_node != NULL) {
+                            cli_mark_scan_incomplete(
+                                pdf->ctx,
+                                "PDF stream dictionary contains duplicate DP keys");
+                            status = CL_EPARSE;
+                            goto done;
+                        }
+                        decodeparms_node = node;
+                    }
+                }
+            }
+
+            if (decodeparms_node != NULL) {
+                if (decodeparms_node->type == PDF_DICT_DICT) {
+                    dparams = (struct pdf_dict *)decodeparms_node->value;
+                } else if (decodeparms_node->type == PDF_DICT_ARRAY) {
+                    dparams_array =
+                        (struct pdf_array *)decodeparms_node->value;
+                } else {
+                    cli_mark_scan_incomplete(
+                        pdf->ctx,
+                        "PDF DecodeParms value is neither a dictionary nor an array");
+                    status = CL_EPARSE;
+                    goto done;
+                }
             } else {
-                cli_dbgmsg("pdf_extract_obj: failed to locate DecodeParms dictionary start\n");
+                pdf_free_dict(stream_dict);
+                stream_dict = NULL;
             }
         }
 
@@ -1769,37 +2402,44 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
          * Go back to the start of the dictionary and check to see if the stream
          * is an object stream. If so, collect the relevant info.
          */
-        dict_len = obj->stream - start;
-        if (NULL != (pstr = pdf_getdict(start, &dict_len, "/Type/ObjStm"))) {
+        /* The parsed dictionary recognizes both `/Type /ObjStm` and the
+         * whitespace-free `/Type/ObjStm` form as separate name tokens. */
+        if (is_objstm) {
             int objstm_first  = -1;
             int objstm_length = -1;
             int objstm_n      = -1;
 
             cli_dbgmsg("pdf_extract_obj: Found /Type/ObjStm\n");
 
-            dict_len = obj->stream - start;
-            if (-1 == (objstm_first = pdf_readint(start, dict_len, "/First"))) {
+            if (-1 == (objstm_first = pdf_readint(pdf, start, dict_len, "/First"))) {
                 cli_warnmsg("pdf_extract_obj: Failed to find offset of first object in object stream\n");
-            } else if (-1 == (objstm_length = pdf_readint(start, dict_len, "/Length"))) {
+            } else if (-1 == (objstm_length = pdf_readint(pdf, start, dict_len, "/Length"))) {
                 cli_warnmsg("pdf_extract_obj: Failed to find length of object stream\n");
-            } else if (-1 == (objstm_n = pdf_readint(start, dict_len, "/N"))) {
+            } else if (-1 == (objstm_n = pdf_readint(pdf, start, dict_len, "/N"))) {
                 cli_warnmsg("pdf_extract_obj: Failed to find num objects in object stream\n");
             } else {
-                /* Add objstm to pdf struct, so it can be freed eventually */
-                pdf->nobjstms++;
-                pdf->objstms = cli_max_realloc_or_free(pdf->objstms, sizeof(struct objstm_struct *) * pdf->nobjstms);
-                if (!pdf->objstms) {
-                    cli_warnmsg("pdf_extract_obj: out of memory parsing object stream (%u)\n", pdf->nobjstms);
-                    status = CL_EMEM;
-                    goto done;
-                }
+                struct objstm_struct **new_objstms;
+                size_t new_count = (size_t)pdf->nobjstms + 1U;
 
                 CLI_CALLOC_OR_GOTO_DONE(
                     objstm, 1, sizeof(struct objstm_struct),
-                    cli_warnmsg("pdf_extract_obj: out of memory parsing object stream (%u)\n", pdf->nobjstms),
+                    cli_warnmsg("pdf_extract_obj: out of memory parsing object stream (%zu)\n", new_count),
                     status = CL_EMEM);
 
-                pdf->objstms[pdf->nobjstms - 1] = objstm;
+                if (new_count > SIZE_MAX / sizeof(*pdf->objstms) ||
+                    (new_objstms = cli_max_realloc(
+                         pdf->objstms,
+                         sizeof(*pdf->objstms) * new_count)) == NULL) {
+                    cli_warnmsg("pdf_extract_obj: out of memory recording object stream (%zu)\n",
+                                new_count);
+                    free(objstm);
+                    objstm = NULL;
+                    status = CL_EMEM;
+                    goto done;
+                }
+                pdf->objstms                  = new_objstms;
+                pdf->objstms[pdf->nobjstms] = objstm;
+                pdf->nobjstms++;
 
                 objstm->first        = (size_t)objstm_first;
                 objstm->current      = (size_t)objstm_first;
@@ -1813,7 +2453,9 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
             }
         }
 
-        sum = pdf_decodestream(pdf, obj, dparams, obj->stream, length, xref, fout, &status, objstm);
+        sum = pdf_decodestream_with_params_array(
+            pdf, obj, dparams, dparams_array, obj->stream, length, xref,
+            fout, &status, objstm);
         if ((CL_SUCCESS != status) && (CL_VIRUS != status)) {
             cli_dbgmsg("Error decoding stream! Error code: %d\n", status);
 
@@ -1822,51 +2464,26 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
              * but CL_EPARSE still means the required filtered representation
              * was not completely inspected. Independent PDF objects are
              * handled by the caller's bad-object accounting below. */
-            if (CL_EMEM == status) {
+            if (NULL != objstm && objstm->streambuf == NULL) {
+                status = pdf_objstm_discard_last(pdf, objstm, status);
+                objstm = NULL;
+            }
+
+            if (CL_EMEM == status)
                 goto done;
-            }
-
-            if (NULL != objstm) {
-                /*
-                 * If we were expecting an objstm and there was a failure...
-                 *   discard the memory for last object stream.
-                 */
-                if (NULL != pdf->objstms) {
-                    if (NULL != pdf->objstms[pdf->nobjstms - 1]) {
-                        if (NULL != pdf->objstms[pdf->nobjstms - 1]->streambuf) {
-                            free(pdf->objstms[pdf->nobjstms - 1]->streambuf);
-                            pdf->objstms[pdf->nobjstms - 1]->streambuf = NULL;
-                        }
-                        free(pdf->objstms[pdf->nobjstms - 1]);
-                        pdf->objstms[pdf->nobjstms - 1] = NULL;
-                    }
-
-                    /* Pop the objstm off the end of the pdf->objstms array. */
-                    if (pdf->nobjstms > 0) {
-                        pdf->nobjstms--;
-                        if (0 == pdf->nobjstms) {
-                            free(pdf->objstms);
-                            pdf->objstms = NULL;
-                        } else {
-                            pdf->objstms = cli_max_realloc_or_free(pdf->objstms, sizeof(struct objstm_struct *) * pdf->nobjstms);
-
-                            if (!pdf->objstms) {
-                                cli_warnmsg("pdf_extract_obj: out of memory when shrinking down objstm array\n");
-                                status = CL_EMEM;
-                                goto done;
-                            }
-                        }
-                    } else {
-                        /* hm.. this shouldn't happen */
-                        cli_warnmsg("pdf_extract_obj: Failure counting objstms.\n");
-                    }
-                }
-            }
         }
 
-        if (dparams) {
-            pdf_free_dict(dparams);
-            dparams = NULL;
+        if (stream_dict) {
+            pdf_free_dict(stream_dict);
+            stream_dict   = NULL;
+            dparams       = NULL;
+            dparams_array = NULL;
+        }
+
+        if (status == CL_SUCCESS && objstm != NULL &&
+            objstm->streambuf != NULL &&
+            objstm->parse_status != CL_SUCCESS) {
+            status = objstm->parse_status;
         }
 
         if (status == CL_VIRUS) {
@@ -1891,14 +2508,22 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
             size_t js_len = 0;
             const char *q3;
 
-            q2 = cli_memstr(q, bytesleft, "/JavaScript", 11);
+            q2 = pdf_memstr_deadline(pdf, q, bytesleft, "/JavaScript", 11, &search_status);
+            if (CL_ETIMEOUT == search_status) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF JavaScript search reached the configured time limit");
+                status = CL_ETIMEOUT;
+                break;
+            }
             if (!q2)
                 break;
 
             bytesleft -= q2 - q + 11;
             q = q2 + 11;
 
-            js = pdf_readstring(q, bytesleft, "/JS", NULL, &q2, !(pdf->flags & (1 << DECRYPTABLE_PDF)));
+            /* Object-stream strings are plaintext after the stream is
+             * decrypted, so use the ordinary unencrypted-string path. */
+            js = pdf_readstring(pdf, q, bytesleft, "/JS", NULL, &q2,
+                                obj->objstm != NULL || !(pdf->flags & (1 << DECRYPTABLE_PDF)));
             bytesleft -= q2 - q;
             q = q2;
 
@@ -1906,7 +2531,10 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
                 char *decrypted = NULL;
                 const char *out = js;
                 js_len          = strlen(js);
-                if (pdf->flags & (1 << DECRYPTABLE_PDF)) {
+                /* Strings inside an object stream are already decrypted with
+                 * that stream. Decrypting them again corrupts embedded script
+                 * bytes (PDF 1.7, object-stream encryption rule). */
+                if ((pdf->flags & (1 << DECRYPTABLE_PDF)) && obj->objstm == NULL) {
                     cli_dbgmsg("pdf_extract_obj: encrypted string\n");
                     decrypted = decrypt_any(pdf, obj->id, js, &js_len, pdf->enc_method_string);
 
@@ -1917,15 +2545,7 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
                 }
 
                 if ((pdf->ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA) && pdf->ctx->this_layer_metadata_json != NULL) {
-                    struct json_object *pdfobj, *jbig2arr;
-
-                    if (NULL == (pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats"))) {
-                        cli_errmsg("pdf_extract_obj: failed to get PDFStats JSON object\n");
-                    } else if (NULL == (jbig2arr = cli_jsonarray(pdfobj, "JavascriptObjects"))) {
-                        cli_errmsg("pdf_extract_obj: failed to get JavascriptObjects JSON object\n");
-                    } else {
-                        cli_jsonint_array(jbig2arr, obj->id >> 8);
-                    }
+                    pdf_record_object_id_metadata(pdf, "JavascriptObjects", obj->id >> 8);
                 }
 
                 pdf->stats.njs++;
@@ -1941,12 +2561,17 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
                 cli_dbgmsg("pdf_extract_obj: bytesleft: %d\n", (int)bytesleft);
 
                 if (bytesleft > 0) {
-                    q2 = pdf_nextobject(q, bytesleft);
+                    q2 = pdf_nextobject(pdf, q, bytesleft);
                     if (!q2)
                         q2 = q + bytesleft - 1;
 
                     /* non-conforming PDFs that don't escape ) properly */
-                    q3 = memchr(q, ')', bytesleft);
+                    q3 = pdf_memstr_deadline(pdf, q, bytesleft, ")", 1, &search_status);
+                    if (CL_ETIMEOUT == search_status) {
+                        cli_mark_scan_incomplete(pdf->ctx, "PDF JavaScript delimiter search reached the configured time limit");
+                        status = CL_ETIMEOUT;
+                        break;
+                    }
                     if (q3 && q3 < q2)
                         q2 = q3;
 
@@ -1984,21 +2609,32 @@ scan_extracted_objects:
     cli_dbgmsg("pdf_extract_obj: extracted %td bytes %u %u obj\n", sum, obj->id >> 8, obj->id & 0xff);
     cli_dbgmsg("pdf_extract_obj:         ... to %s\n", fullname);
 
-    if ((flags & PDF_EXTRACT_OBJ_SCAN) && (sum > 0)) {
+    if (flags & PDF_EXTRACT_OBJ_SCAN) {
         /*
          * Scan the extracted objects for potential threats.
-         * PDF_EXTRACT_OBJ_SCAN is used when the extracted object should be scanned and then deleted.
+         * PDF_EXTRACT_OBJ_SCAN is used when the extracted object should be
+         * scanned and then deleted. An object that decodes to zero bytes is
+         * still a logical child: descriptor admission must account for it
+         * against MaxFiles and preserve the empty-file scan semantics.
          */
 
         /* TODO: invoke bytecode on this pdf obj with metainformation associated */
-        lseek(fout, 0, SEEK_SET);
+        if (lseek(fout, 0, SEEK_SET) == (off_t)-1) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object could not be rewound before nested scanning");
+            status = CL_ESEEK;
+            goto done;
+        }
         ret = cli_magic_scan_desc_type_reserved(fout, fullname, pdf->ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
         if (ret != CL_SUCCESS) {
             status = ret;
             goto done;
         }
 
-        if ((status == CL_CLEAN) || (status == CL_VIRUS)) {
+        /* Bytecode hooks require a readable fmap and cannot be created for a
+         * zero-length descriptor. The empty child has already been admitted
+         * and scanned above; preserve the historical no-hook behavior for
+         * that case while retaining normal hooks for materialized output. */
+        if (sum > 0 && ((status == CL_CLEAN) || (status == CL_VIRUS))) {
             ret = run_pdf_hooks(pdf, PDF_PHASE_POSTDUMP, fout, fullname);
             if (ret != CL_SUCCESS && ret != CL_BREAK) {
                 status = ret;
@@ -2006,8 +2642,12 @@ scan_extracted_objects:
             }
         }
 
-        if (((status == CL_CLEAN) || (status == CL_VIRUS)) && (obj->flags & (1 << OBJ_CONTENTS))) {
-            lseek(fout, 0, SEEK_SET);
+        if (sum > 0 && ((status == CL_CLEAN) || (status == CL_VIRUS)) && (obj->flags & (1 << OBJ_CONTENTS))) {
+            if (lseek(fout, 0, SEEK_SET) == (off_t)-1) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF extracted object could not be rewound before content scanning");
+                status = CL_ESEEK;
+                goto done;
+            }
             cli_dbgmsg("pdf_extract_obj: dumping contents from obj %u %u\n", obj->id >> 8, obj->id & 0xff);
 
             ret = pdf_scan_contents(fout, pdf, obj);
@@ -2020,9 +2660,11 @@ scan_extracted_objects:
 
 done:
 
-    if (NULL != dparams) {
-        pdf_free_dict(dparams);
-    }
+    if (NULL != stream_dict)
+        pdf_free_dict(stream_dict);
+
+    if (obj != NULL && obj->objstm != NULL)
+        pdf_objstm_release_range(obj->objstm, obj->start, obj->size);
 
     status = pdf_cleanup_temp_output(pdf->ctx, &fout, fullname, status,
                                      extracted_an_object && (flags & PDF_EXTRACT_OBJ_SCAN) &&
@@ -2031,6 +2673,8 @@ done:
                                      "PDF extracted object could not be closed",
                                      "PDF extracted object could not be removed");
     temporary_reserved = 0;
+    pdf->temporary_reserved = NULL;
+    status = cli_merge_scan_status(status, pdf->metadata_status);
 
     return status;
 }
@@ -2186,12 +2830,17 @@ static void handle_pdfname(struct pdf_struct *pdf, struct pdf_obj *obj, const ch
 static void pdf_parse_encrypt(struct pdf_struct *pdf, const char *enc, int len)
 {
     const char *q, *q2;
+    cl_error_t search_status;
     unsigned long objid;
     unsigned long genid;
     long temp_long;
 
     if (len >= 16 && !strncmp(enc, "/EncryptMetadata", 16)) {
-        q = cli_memstr(enc + 16, len - 16, "/Encrypt", 8);
+        q = pdf_memstr_deadline(pdf, enc + 16, len - 16, "/Encrypt", 8, &search_status);
+        if (CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF encryption dictionary search reached the configured time limit");
+            return;
+        }
         if (!q)
             return;
 
@@ -2201,7 +2850,7 @@ static void pdf_parse_encrypt(struct pdf_struct *pdf, const char *enc, int len)
 
     q = enc + 8;
     len -= 8;
-    q2 = pdf_nextobject(q, len);
+    q2 = pdf_nextobject(pdf, q, len);
     if (!q2 || !isdigit(*q2))
         return;
     len -= q2 - q;
@@ -2216,8 +2865,14 @@ static void pdf_parse_encrypt(struct pdf_struct *pdf, const char *enc, int len)
     }
     objid = (unsigned long)temp_long;
 
+    if (objid > PDF_PACKED_OBJECT_NUMBER_MAX) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+        cli_dbgmsg("pdf_parse_encrypt: object number exceeds packed ID width\n");
+        return;
+    }
+
     objid = objid << 8;
-    q2    = pdf_nextobject(q, len);
+    q2    = pdf_nextobject(pdf, q, len);
     if (!q2 || !isdigit(*q2))
         return;
     len -= q2 - q;
@@ -2232,28 +2887,39 @@ static void pdf_parse_encrypt(struct pdf_struct *pdf, const char *enc, int len)
     }
     genid = (unsigned long)temp_long;
 
-    objid |= genid & 0xff;
-    q2 = pdf_nextobject(q, len);
+    if (genid > PDF_PACKED_GENERATION_NUMBER_MAX) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+        cli_dbgmsg("pdf_parse_encrypt: generation number exceeds packed ID width\n");
+        return;
+    }
+
+    objid |= genid;
+    q2 = pdf_nextobject(pdf, q, len);
     if (!q2 || *q2 != 'R')
         return;
 
     cli_dbgmsg("pdf_parse_encrypt: Encrypt dictionary in obj %lu %lu\n", objid >> 8, objid & 0xff);
 
-    pdf->enc_objid = objid;
+    pdf->enc_objid = (uint32_t)objid;
 }
 
 static void pdf_parse_trailer(struct pdf_struct *pdf, const char *s, long length)
 {
     const char *enc;
+    cl_error_t search_status;
 
-    enc = cli_memstr(s, length, "/Encrypt", 8);
+    enc = pdf_memstr_deadline(pdf, s, length, "/Encrypt", 8, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF trailer encryption search reached the configured time limit");
+        return;
+    }
     if (enc) {
         char *newID;
         unsigned int newIDlen = 0;
 
         pdf->flags |= 1 << ENCRYPTED_PDF;
         pdf_parse_encrypt(pdf, enc, s + length - enc);
-        newID = pdf_readstring(s, length, "/ID", &newIDlen, NULL, false);
+        newID = pdf_readstring(pdf, s, length, "/ID", &newIDlen, NULL, false);
 
         if (newID) {
             free(pdf->fileID);
@@ -2275,8 +2941,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
     size_t i         = 0;
     unsigned filters = 0, blockopens = 0;
     enum objstate objstate = STATE_NONE;
-
-    json_object *pdfobj = NULL, *jsonobj = NULL;
+    cl_error_t search_status;
 
     if (NULL == pdf || NULL == obj) {
         cli_warnmsg("pdf_parseobj: invalid arguments\n");
@@ -2320,11 +2985,17 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
         size_t stream_size = 0;
 
         has_stream = find_stream_bounds(
+            pdf,
             start,
             obj->size,
             &stream,
             &stream_size,
             (pdf->enc_method_stream <= ENC_IDENTITY) && (pdf->enc_method_embeddedfile <= ENC_IDENTITY));
+
+        if (CL_ETIMEOUT == has_stream) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF stream-boundary search reached the configured time limit");
+            return;
+        }
 
         if ((CL_SUCCESS == has_stream) ||
             (CL_EFORMAT == has_stream)) {
@@ -2338,24 +3009,16 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
 
     /* find start of dictionary */
     do {
-        nextobj = pdf_nextobject(q, bytesleft);
-        bytesleft -= nextobj - q;
+        nextobj = pdf_nextobject(pdf, q, bytesleft);
+        if (!nextobj)
+            bytesleft = -1;
+        else
+            bytesleft -= nextobj - q;
 
         if (!nextobj || bytesleft < 0) {
             cli_dbgmsg("pdf_parseobj: %u %u obj: no dictionary\n", obj->id >> 8, obj->id & 0xff);
 
-            if (!(pdfobj) && pdf->ctx->this_layer_metadata_json != NULL) {
-                pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
-                if (!(pdfobj))
-                    return;
-            }
-
-            if (pdfobj) {
-                if (!(jsonobj))
-                    jsonobj = cli_jsonarray(pdfobj, "ObjectsWithoutDictionaries");
-                if (jsonobj)
-                    cli_jsonint_array(jsonobj, obj->id >> 8);
-            }
+            pdf_record_object_id_metadata(pdf, "ObjectsWithoutDictionaries", obj->id >> 8);
 
             return;
         }
@@ -2391,18 +3054,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
     if (bytesleft < 0) {
         cli_dbgmsg("pdf_parseobj: %u %u obj: broken dictionary\n", obj->id >> 8, obj->id & 0xff);
 
-        if (!(pdfobj) && pdf->ctx->this_layer_metadata_json != NULL) {
-            pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
-            if (!(pdfobj))
-                return;
-        }
-
-        if (pdfobj) {
-            if (!(jsonobj))
-                jsonobj = cli_jsonarray(pdfobj, "ObjectsWithBrokenDictionaries");
-            if (jsonobj)
-                cli_jsonint_array(jsonobj, obj->id >> 8);
-        }
+        pdf_record_object_id_metadata(pdf, "ObjectsWithBrokenDictionaries", obj->id >> 8);
 
         return;
     }
@@ -2440,18 +3092,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
         /* probably truncated */
         cli_dbgmsg("pdf_parseobj: %u %u obj broken dictionary\n", obj->id >> 8, obj->id & 0xff);
 
-        if (!(pdfobj) && pdf->ctx->this_layer_metadata_json != NULL) {
-            pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
-            if (!(pdfobj))
-                return;
-        }
-
-        if (pdfobj) {
-            if (!(jsonobj))
-                jsonobj = cli_jsonarray(pdfobj, "ObjectsWithBrokenDictionaries");
-            if (jsonobj)
-                cli_jsonint_array(jsonobj, obj->id >> 8);
-        }
+        pdf_record_object_id_metadata(pdf, "ObjectsWithBrokenDictionaries", obj->id >> 8);
 
         return;
     }
@@ -2482,7 +3123,11 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
     /*  process pdf names */
     for (q = dict; dict_length > 0;) {
         int escapes = 0, breakout = 0;
-        q2 = memchr(q, '/', dict_length);
+        q2 = pdf_memstr_deadline(pdf, q, dict_length, "/", 1, &search_status);
+        if (CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary-name search reached the configured time limit");
+            return;
+        }
         if (!q2)
             break;
 
@@ -2531,7 +3176,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
 
             pdfobj_flag(pdf, obj, LINEARIZED_PDF);
             objstate    = STATE_NONE;
-            trailer_end = pdf_readint(dict, full_dict_length, "/H");
+            trailer_end = pdf_readint(pdf, dict, full_dict_length, "/H");
             if ((trailer_end > 0) && ((size_t)trailer_end < pdf->size)) {
                 trailer = trailer_end - 1024;
                 if (trailer < 0)
@@ -2556,7 +3201,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
             if (objstate == STATE_OPENACTION)
                 pdfobj_flag(pdf, obj, HAS_OPENACTION);
 
-            q2 = pdf_nextobject(q, dict_remaining);
+            q2 = pdf_nextobject(pdf, q, dict_remaining);
             if (q2 && isdigit(*q2)) {
                 const char *q2_old = NULL;
                 unsigned long objid;
@@ -2574,6 +3219,12 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
                 }
                 objid = (unsigned long)temp_long;
 
+                if (objid > PDF_PACKED_OBJECT_NUMBER_MAX) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+                    cli_dbgmsg("pdf_parseobj: object number exceeds packed ID width\n");
+                    return;
+                }
+
                 objid = objid << 8;
 
                 while ((dict_remaining > 0) && isdigit(*q2)) {
@@ -2582,7 +3233,7 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
                 }
 
                 q2_old = q2;
-                q2     = pdf_nextobject(q2, dict_remaining);
+                q2     = pdf_nextobject(pdf, q2, dict_remaining);
                 if (q2 && isdigit(*q2)) {
                     dict_remaining -= (off_t)(q2 - q2_old);
                     if (CL_SUCCESS != cli_strntol_wrap(q2, (size_t)dict_remaining, 0, 10, &temp_long)) {
@@ -2594,9 +3245,15 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
                     }
                     genid = (unsigned long)temp_long;
 
-                    objid |= genid & 0xff;
+                    if (genid > PDF_PACKED_GENERATION_NUMBER_MAX) {
+                        cli_mark_scan_incomplete(pdf->ctx, "PDF indirect object reference exceeds the packed object-ID width");
+                        cli_dbgmsg("pdf_parseobj: generation number exceeds packed ID width\n");
+                        return;
+                    }
 
-                    q2 = pdf_nextobject(q2, dict_remaining);
+                    objid |= genid;
+
+                    q2 = pdf_nextobject(pdf, q2, dict_remaining);
                     if (q2 && *q2 == 'R') {
                         struct pdf_obj *obj2;
 
@@ -2672,9 +3329,14 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
  * @param key           Null terminated 'key' to search for.
  * @return const char*  Address of the dictionary key's 'value'.
  */
-static const char *pdf_getdict(const char *q0, int *len, const char *key)
+static const char *pdf_getdict(struct pdf_struct *pdf, const char *q0, int *len, const char *key)
 {
     const char *q;
+    const char *search_start;
+    const char *end;
+    size_t search_len;
+    size_t key_len;
+    cl_error_t search_status;
 
     if (*len <= 0) {
         cli_dbgmsg("pdf_getdict: bad length %d\n", *len);
@@ -2684,8 +3346,28 @@ static const char *pdf_getdict(const char *q0, int *len, const char *key)
     if (!q0)
         return NULL;
 
-    /* find the key */
-    q = cli_memstr(q0, *len, key, strlen(key));
+    /* A shorter name must not match a longer one (for example /P in /Perms). */
+    end          = q0 + *len;
+    search_start = q0;
+    search_len   = (size_t)*len;
+    key_len      = strlen(key);
+    for (;;) {
+        if (pdf != NULL)
+            q = pdf_memstr_deadline(pdf, search_start, search_len, key, key_len, &search_status);
+        else
+            q = cli_memstr(search_start, search_len, key, key_len);
+        if (pdf != NULL && CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary key search reached the configured time limit");
+            return NULL;
+        }
+        if (q == NULL)
+            break;
+        search_start = q + key_len;
+        if (search_start == end || isspace((unsigned char)*search_start) ||
+            strchr("/<>[]()%", (unsigned char)*search_start) != NULL)
+            break;
+        search_len = (size_t)(end - search_start);
+    }
     if (!q) {
         cli_dbgmsg("pdf_getdict: %s not found in dict\n", key);
         return NULL;
@@ -2695,15 +3377,26 @@ static const char *pdf_getdict(const char *q0, int *len, const char *key)
     q0 = q;
 
     /* find the start of the value object */
-    q = pdf_nextobject(q0 + 1, *len - 1);
+    q = pdf_nextobject(pdf, q0 + 1, *len - 1);
     if (!q) {
         cli_dbgmsg("pdf_getdict: %s is invalid in dict\n", key);
         return NULL;
     }
 
-    /* if the value is a dictionary object, include the < > brackets.*/
-    while (q > q0 && (q[-1] == '<' || q[-1] == '\n'))
-        q--;
+    /* pdf_nextobject() skips both opening '<' characters and the whitespace
+     * immediately after them. Restore the dictionary start for ordinary
+     * `/Key << ... >>` formatting without changing scalar value pointers. */
+    {
+        const char *dict_value = q;
+
+        while (dict_value > q0 && isspace((unsigned char)dict_value[-1]))
+            dict_value--;
+        if (dict_value >= q0 + 2 && dict_value[-1] == '<' && dict_value[-2] == '<')
+            q = dict_value - 2;
+        else
+            while (q > q0 && (q[-1] == '<' || q[-1] == '\n'))
+                q--;
+    }
 
     *len -= q - q0;
     return q;
@@ -2720,17 +3413,19 @@ static const char *pdf_getdict(const char *q0, int *len, const char *key)
  * @param noescape      Select 'true' to ignore escape characters, 'false' to process them.
  * @return char*
  */
-static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape)
+static char *pdf_readstring(struct pdf_struct *pdf, const char *q0, int len, const char *key, unsigned *slen,
+                            const char **qend, bool noescape)
 {
     char *s, *s0;
     const char *start, *q, *end;
+    cl_error_t search_status;
     if (slen)
         *slen = 0;
 
     if (qend)
         *qend = q0;
 
-    q = pdf_getdict(q0, &len, key);
+    q = pdf_getdict(pdf, q0, &len, key);
     if (!q || len <= 0)
         return NULL;
 
@@ -2739,6 +3434,10 @@ static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *
         start     = ++q;
         len--;
         for (; paren > 0 && len > 0; q++, len--) {
+            if (pdf != NULL && 0 == ((size_t)(q - start) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF literal string search reached the configured time limit");
+                return NULL;
+            }
             switch (*q) {
                 case '(':
                     paren++;
@@ -2848,10 +3547,21 @@ static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *
         len -= 1;
         // skip newlines after <
         while (len > 0 && *start == '\n') {
+            if (pdf != NULL && 0 == ((size_t)(start - q) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF hexadecimal string search reached the configured time limit");
+                return NULL;
+            }
             start = ++q;
             len -= 1;
         }
-        q = memchr(q + 1, '>', len - 1);
+        if (pdf != NULL)
+            q = pdf_memstr_deadline(pdf, q + 1, len - 1, ">", 1, &search_status);
+        else
+            q = memchr(q + 1, '>', len - 1);
+        if (pdf != NULL && CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF hexadecimal string search reached the configured time limit");
+            return NULL;
+        }
         if (!q)
             return NULL;
 
@@ -2881,13 +3591,13 @@ static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *
     return NULL;
 }
 
-static char *pdf_readval(const char *q, int len, const char *key)
+static char *pdf_readval(struct pdf_struct *pdf, const char *q, int len, const char *key)
 {
     const char *end;
     char *s;
     int origlen = len;
 
-    q = pdf_getdict(q, &len, key);
+    q = pdf_getdict(pdf, q, &len, key);
     if (!q || len <= 0)
         return NULL;
 
@@ -2904,6 +3614,10 @@ static char *pdf_readval(const char *q, int len, const char *key)
     end = q;
 
     while (len > 0 && *end && !(*end == '/' || (len > 1 && end[0] == '>' && end[1] == '>'))) {
+        if (pdf != NULL && 0 == ((size_t)(end - q) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary value search reached the configured time limit");
+            return NULL;
+        }
         end++;
         len--;
     }
@@ -2924,10 +3638,10 @@ static char *pdf_readval(const char *q, int len, const char *key)
     return s;
 }
 
-static int pdf_readint(const char *q0, int len, const char *key)
+static int pdf_readint(struct pdf_struct *pdf, const char *q0, int len, const char *key)
 {
     long value    = 0;
-    const char *q = pdf_getdict(q0, &len, key);
+    const char *q = pdf_getdict(pdf, q0, &len, key);
 
     if (q == NULL) {
         value = -1;
@@ -2937,9 +3651,9 @@ static int pdf_readint(const char *q0, int len, const char *key)
     return value;
 }
 
-static int pdf_readbool(const char *q0, int len, const char *key, int Default)
+static int pdf_readbool(struct pdf_struct *pdf, const char *q0, int len, const char *key, int Default)
 {
-    const char *q = pdf_getdict(q0, &len, key);
+    const char *q = pdf_getdict(pdf, q0, &len, key);
 
     if (!q || len < 5)
         return Default;
@@ -3177,11 +3891,20 @@ static void check_user_password(struct pdf_struct *pdf, int R, const char *O,
         case 3:
         case 4: {
             unsigned char *d;
-            size_t sz = 68 + pdf->fileIDlen + (R >= 4 && !EM ? 4 : 0);
-            d         = calloc(1, sz);
+            size_t sz;
+            size_t suffix_length = (R >= 4 && !EM) ? 4U : 0U;
 
-            if (!(d))
+            if (cli_pdf_encryption_buffer_size(pdf->fileIDlen, 68U,
+                                                suffix_length, &sz) != CL_SUCCESS) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF encryption password-check workspace exceeds the allocation boundary");
                 goto done;
+            }
+            d = cli_max_calloc(1, sz);
+
+            if (!(d)) {
+                cli_mark_scan_incomplete(pdf->ctx, "PDF encryption password-check workspace could not be allocated");
+                goto done;
+            }
 
             memcpy(d, key_padding, 32);
             memcpy(d + 32, O, 32);
@@ -3233,15 +3956,23 @@ static void check_user_password(struct pdf_struct *pdf, int R, const char *O,
                 // R is 3 or 4
                 unsigned len = pdf->keylen;
                 unsigned char *d;
+                size_t sz;
 
-                d = calloc(1, 32 + pdf->fileIDlen);
-                if (!(d))
+                if (cli_pdf_encryption_buffer_size(pdf->fileIDlen, 32U, 0,
+                                                    &sz) != CL_SUCCESS) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF encryption password-check workspace exceeds the allocation boundary");
                     goto done;
+                }
+                d = cli_max_calloc(1, sz);
+                if (!(d)) {
+                    cli_mark_scan_incomplete(pdf->ctx, "PDF encryption password-check workspace could not be allocated");
+                    goto done;
+                }
 
                 /* 7.6.3.3 Algorithm 5 */
                 memcpy(d, key_padding, 32);
                 memcpy(d + 32, pdf->fileID, pdf->fileIDlen);
-                cl_hash_data("md5", d, 32 + pdf->fileIDlen, result, NULL);
+                cl_hash_data("md5", d, sz, result, NULL);
                 memcpy(data, pdf->key, len);
 
                 if (false == arc4_init(&arc4, (const uint8_t *)data, len)) {
@@ -3386,44 +4117,151 @@ done:
     return;
 }
 
-enum enc_method parse_enc_method(const char *dict, unsigned len, const char *key, enum enc_method def)
+bool pdf_name_equals(const char *left, const char *right)
 {
-    const char *q;
-    char *CFM           = NULL;
+    size_t left_len;
+    size_t right_len;
+
+    if (left == NULL || right == NULL)
+        return false;
+
+    left_len  = strlen(left);
+    right_len = strlen(right);
+    while (left_len > 0 && isspace((unsigned char)left[left_len - 1U]))
+        left_len--;
+    while (right_len > 0 && isspace((unsigned char)right[right_len - 1U]))
+        right_len--;
+    if (left_len > 0 && left[0] == '/') {
+        left++;
+        left_len--;
+    }
+    if (right_len > 0 && right[0] == '/') {
+        right++;
+        right_len--;
+    }
+
+    while (left_len > 0 && right_len > 0) {
+        unsigned char left_value;
+        unsigned char right_value;
+
+        if (left[0] == '#') {
+            if (left_len < 3U)
+                return false;
+            if (cli_hex2str_to(left + 1, (char *)&left_value, 2U) != 0)
+                return false;
+            left += 3;
+            left_len -= 3U;
+        } else {
+            left_value = (unsigned char)*left++;
+            left_len--;
+        }
+
+        if (right[0] == '#') {
+            if (right_len < 3U)
+                return false;
+            if (cli_hex2str_to(right + 1, (char *)&right_value, 2U) != 0)
+                return false;
+            right += 3;
+            right_len -= 3U;
+        } else {
+            right_value = (unsigned char)*right++;
+            right_len--;
+        }
+
+        if (left_value != right_value)
+            return false;
+    }
+
+    return left_len == 0 && right_len == 0;
+}
+
+static enum enc_method parse_enc_method_ctx(struct pdf_struct *pdf, const char *dict, unsigned len, const char *key,
+                                            enum enc_method def)
+{
+    struct pdf_struct parser_pdf;
+    struct pdf_obj parser_obj;
+    struct pdf_dict *crypt_filters    = NULL;
+    struct pdf_dict_node *filter_node = NULL;
+    struct pdf_dict_node *cfm_node    = NULL;
+    struct pdf_dict_node *node;
     enum enc_method ret = ENC_UNKNOWN;
 
     if (!key)
         return def;
 
-    if (!strcmp(key, "Identity"))
+    if (pdf_name_equals(key, "Identity"))
         return ENC_IDENTITY;
 
-    q = pdf_getdict(dict, (int *)(&len), key);
-    if (!q)
-        return def;
+    if (dict == NULL || len < 4U)
+        return ENC_UNKNOWN;
 
-    CFM = pdf_readval(q, len, "/CFM");
-    if (CFM) {
-        cli_dbgmsg("parse_enc_method: %s CFM: %s\n", key, CFM);
-        if (!strncmp(CFM, "V2", 2))
-            ret = ENC_V2;
-        else if (!strncmp(CFM, "AESV2", 5))
-            ret = ENC_AESV2;
-        else if (!strncmp(CFM, "AESV3", 5))
-            ret = ENC_AESV3;
-        else if (!strncmp(CFM, "None", 4))
-            ret = ENC_NONE;
+    memset(&parser_pdf, 0, sizeof(parser_pdf));
+    memset(&parser_obj, 0, sizeof(parser_obj));
+    parser_pdf.map  = dict;
+    parser_pdf.size = len;
+    parser_pdf.ctx  = pdf == NULL ? NULL : pdf->ctx;
+    if (pdf != NULL)
+        parser_pdf.parse_recursion_depth = pdf->parse_recursion_depth;
+    parser_obj.size = len;
 
-        free(CFM);
+    crypt_filters = pdf_parse_dict(&parser_pdf, &parser_obj, len,
+                                   (char *)dict, NULL);
+    if (crypt_filters == NULL)
+        return ENC_UNKNOWN;
+
+    for (node = crypt_filters->nodes; node != NULL; node = node->next) {
+        if (node->key == NULL || !pdf_name_equals(node->key, key))
+            continue;
+        if (filter_node != NULL) {
+            filter_node = NULL;
+            goto done;
+        }
+        filter_node = node;
     }
+    if (filter_node == NULL || filter_node->type != PDF_DICT_DICT)
+        goto done;
 
+    for (node = ((struct pdf_dict *)filter_node->value)->nodes;
+         node != NULL; node = node->next) {
+        if (node->key == NULL || !pdf_name_equals(node->key, "CFM"))
+            continue;
+        if (cfm_node != NULL) {
+            cfm_node = NULL;
+            goto done;
+        }
+        cfm_node = node;
+    }
+    if (cfm_node == NULL || cfm_node->type != PDF_DICT_STRING ||
+        cfm_node->value == NULL)
+        goto done;
+
+    cli_dbgmsg("parse_enc_method: %s CFM: %s\n", key,
+               (const char *)cfm_node->value);
+    if (pdf_name_equals((const char *)cfm_node->value, "V2"))
+        ret = ENC_V2;
+    else if (pdf_name_equals((const char *)cfm_node->value, "AESV2"))
+        ret = ENC_AESV2;
+    else if (pdf_name_equals((const char *)cfm_node->value, "AESV3"))
+        ret = ENC_AESV3;
+    else if (pdf_name_equals((const char *)cfm_node->value, "None"))
+        ret = ENC_NONE;
+
+done:
+    pdf_free_dict(crypt_filters);
     return ret;
+}
+
+enum enc_method parse_enc_method(const char *dict, unsigned len, const char *key, enum enc_method def)
+{
+    return parse_enc_method_ctx(NULL, dict, len, key, def);
 }
 
 void pdf_handle_enc(struct pdf_struct *pdf)
 {
-    struct pdf_obj *obj;
+    struct pdf_obj *obj = NULL;
+    cl_error_t search_status;
     uint32_t len, n, R, P, length, EM = 1, i, oulen;
+    int cf_len;
 
     char *O       = NULL;
     char *OE      = NULL;
@@ -3454,7 +4292,11 @@ void pdf_handle_enc(struct pdf_struct *pdf)
         return;
     }
 
-    len = obj->size;
+    if (obj->size > UINT32_MAX || obj->size > (size_t)INT_MAX) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF encryption dictionary exceeds the legacy parser width");
+        goto done;
+    }
+    len = (uint32_t)obj->size;
 
     if (NULL == obj->objstm) {
         q = (const char *)(obj->start + pdf->map);
@@ -3480,7 +4322,11 @@ void pdf_handle_enc(struct pdf_struct *pdf)
     pdf->enc_method_stream       = ENC_UNKNOWN;
     pdf->enc_method_embeddedfile = ENC_UNKNOWN;
 
-    q2 = cli_memstr(q, len, "/Standard", 9);
+    q2 = pdf_memstr_deadline(pdf, q, len, "/Standard", 9, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF encryption standard search reached the configured time limit");
+        goto done;
+    }
     if (!q2) {
         cli_dbgmsg("pdf_handle_enc: /Standard not found\n");
         noisy_warnmsg("pdf_handle_enc: /Standard not found\n");
@@ -3491,16 +4337,16 @@ void pdf_handle_enc(struct pdf_struct *pdf)
      * /AESV2/Length /Standard/Length
      * /Length /Standard
      * make sure we don't mistake AES's length for Standard's */
-    length = pdf_readint(q2, len - (q2 - q), "/Length");
+    length = pdf_readint(pdf, q2, len - (q2 - q), "/Length");
     if (length == ~0u)
-        length = pdf_readint(q, len, "/Length");
+        length = pdf_readint(pdf, q, len, "/Length");
 
     if (length < 40) {
         cli_dbgmsg("pdf_handle_enc: invalid length: %d\n", length);
         length = 40;
     }
 
-    R = pdf_readint(q, len, "/R");
+    R = pdf_readint(pdf, q, len, "/R");
     if (R == ~0u) {
         cli_dbgmsg("pdf_handle_enc: invalid R\n");
         noisy_warnmsg("pdf_handle_enc: invalid R\n");
@@ -3513,7 +4359,7 @@ void pdf_handle_enc(struct pdf_struct *pdf)
         goto done;
     }
 
-    P = pdf_readint(q, len, "/P");
+    P = pdf_readint(pdf, q, len, "/P");
     if (R < 6) { // P field doesn't seem to be required for R6.
         if (P == ~0u) {
             cli_dbgmsg("pdf_handle_enc: invalid P\n");
@@ -3533,13 +4379,16 @@ void pdf_handle_enc(struct pdf_struct *pdf)
         pdf->enc_method_string       = ENC_V2;
         pdf->enc_method_embeddedfile = ENC_V2;
     } else if (R == 4 || R == 5 || R == 6) {
-        EM        = pdf_readbool(q, len, "/EncryptMetadata", 1);
-        StmF      = pdf_readval(q, len, "/StmF");
-        StrF      = pdf_readval(q, len, "/StrF");
-        EFF       = pdf_readval(q, len, "/EFF");
-        n         = len;
-        pdf->CF   = pdf_getdict(q, (int *)(&n), "/CF");
-        pdf->CF_n = n;
+        EM        = pdf_readbool(pdf, q, len, "/EncryptMetadata", 1);
+        StmF      = pdf_readval(pdf, q, len, "/StmF");
+        StrF      = pdf_readval(pdf, q, len, "/StrF");
+        EFF       = pdf_readval(pdf, q, len, "/EFF");
+        if (cli_pdf_legacy_dict_length((size_t)len, &cf_len) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF encryption dictionary exceeds the legacy parser width");
+            goto done;
+        }
+        pdf->CF   = pdf_getdict(pdf, q, &cf_len, "/CF");
+        pdf->CF_n = cf_len;
 
         if (StmF) {
             cli_dbgmsg("pdf_handle_enc: StmF: %s\n", StmF);
@@ -3551,9 +4400,9 @@ void pdf_handle_enc(struct pdf_struct *pdf)
             cli_dbgmsg("pdf_handle_enc: EFF: %s\n", EFF);
         }
 
-        pdf->enc_method_stream       = parse_enc_method(pdf->CF, n, StmF, ENC_IDENTITY);
-        pdf->enc_method_string       = parse_enc_method(pdf->CF, n, StrF, ENC_IDENTITY);
-        pdf->enc_method_embeddedfile = parse_enc_method(pdf->CF, n, EFF, pdf->enc_method_stream);
+        pdf->enc_method_stream       = parse_enc_method_ctx(pdf, pdf->CF, (unsigned)cf_len, StmF, ENC_IDENTITY);
+        pdf->enc_method_string       = parse_enc_method_ctx(pdf, pdf->CF, (unsigned)cf_len, StrF, ENC_IDENTITY);
+        pdf->enc_method_embeddedfile = parse_enc_method_ctx(pdf, pdf->CF, (unsigned)cf_len, EFF, pdf->enc_method_stream);
 
         cli_dbgmsg("pdf_handle_enc: EncryptMetadata: %s\n", EM ? "true" : "false");
 
@@ -3566,14 +4415,14 @@ void pdf_handle_enc(struct pdf_struct *pdf)
              * Read the UE value (for checking user-password)
              */
             n      = 0;
-            UE     = pdf_readstring(q, len, "/UE", &n, NULL, false);
+            UE     = pdf_readstring(pdf, q, len, "/UE", &n, NULL, false);
             UE_len = n;
 
             /*
              * Read the OE value (for checking owner-password)
              */
             n      = 0;
-            OE     = pdf_readstring(q, len, "/OE", &n, NULL, false);
+            OE     = pdf_readstring(pdf, q, len, "/OE", &n, NULL, false);
             OE_len = n;
         }
     }
@@ -3585,7 +4434,7 @@ void pdf_handle_enc(struct pdf_struct *pdf)
      * Read the O value
      */
     n = 0;
-    O = pdf_readstring(q, len, "/O", &n, NULL, false);
+    O = pdf_readstring(pdf, q, len, "/O", &n, NULL, false);
     if (!O || n < oulen) {
         cli_dbgmsg("pdf_handle_enc: invalid O: %d\n", n);
         noisy_warnmsg("pdf_handle_enc: invalid O: %d\n", n);
@@ -3609,7 +4458,7 @@ void pdf_handle_enc(struct pdf_struct *pdf)
      * Read the U value
      */
     n = 0;
-    U = pdf_readstring(q, len, "/U", &n, NULL, false);
+    U = pdf_readstring(pdf, q, len, "/U", &n, NULL, false);
     if (!U || n < oulen) {
         cli_dbgmsg("pdf_handle_enc: invalid U: %u\n", n);
         noisy_warnmsg("pdf_handle_enc: invalid U: %u\n", n);
@@ -3645,6 +4494,9 @@ void pdf_handle_enc(struct pdf_struct *pdf)
     }
 
 done:
+    if (obj != NULL && obj->objstm != NULL)
+        pdf_objstm_release_range(obj->objstm, obj->start, obj->size);
+
     free(O);
     free(OE);
 
@@ -3675,7 +4527,7 @@ cl_error_t pdf_find_and_parse_objs_in_objstm(struct pdf_struct *pdf, struct objs
 
     struct pdf_obj *obj = NULL;
 
-    if ((NULL == objstm) || (NULL == objstm->streambuf)) {
+    if ((NULL == pdf) || (NULL == objstm) || (NULL == objstm->streambuf)) {
         status = CL_EARG;
         goto done;
     }
@@ -3689,6 +4541,11 @@ cl_error_t pdf_find_and_parse_objs_in_objstm(struct pdf_struct *pdf, struct objs
 
     if (objstm->first >= objstm->streambuf_len) {
         cli_dbgmsg("pdf_find_and_parse_objs_in_objstm: Invalid objstm values. Offset of first obj greater than stream length.\n");
+        goto done;
+    }
+
+    if (objstm->current_pair >= objstm->first) {
+        cli_dbgmsg("pdf_find_and_parse_objs_in_objstm: Invalid objstm values. Object pair is not within the pair table.\n");
         goto done;
     }
 
@@ -3724,6 +4581,7 @@ cl_error_t pdf_find_and_parse_objs_in_objstm(struct pdf_struct *pdf, struct objs
 
         /* Parse object */
         pdf_parseobj(pdf, obj);
+        pdf_objstm_release_range(objstm, obj->start, obj->size);
     }
 
     if (badobjects) {
@@ -3855,6 +4713,7 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
 {
     cl_error_t rc                  = CL_SUCCESS;
     const char *parse_error_reason = NULL;
+    const char *read_error_reason  = NULL;
     struct pdf_struct pdf;
     fmap_t *map = ctx ? ctx->fmap : NULL;
     size_t size;
@@ -3879,7 +4738,15 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
     json_object *pdfobj = NULL;
     char *begin, *end, *p1;
 
-    if (!ctx || !map)
+    if (!ctx)
+        return CL_ENULLARG;
+    if (!map) {
+        cli_mark_scan_incomplete(ctx, "PDF input map is unavailable");
+        return CL_EPARSE;
+    }
+    if (!ctx->engine)
+        return CL_ENULLARG;
+    if (!ctx->options || !ctx->dconf)
         return CL_ENULLARG;
     if (offset < 0 || (uint64_t)offset > map->len)
         return CL_EFORMAT;
@@ -3905,9 +4772,6 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
         goto done;
     }
 
-    if (ctx->this_layer_metadata_json)
-        pdfobj = cli_jsonobj(ctx->this_layer_metadata_json, "PDFStats");
-
     /* offset is 0 when coming from filetype2 */
     tmp = cli_memstr(pdfver, versize, "%PDF-", 5);
     if (!tmp) {
@@ -3926,14 +4790,19 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
         goto done;
     }
 
+    if (ctx->this_layer_metadata_json) {
+        pdfobj = cli_jsonobj(ctx->this_layer_metadata_json, "PDFStats");
+        if (!pdfobj)
+            pdf_record_preclassification_metadata_failure(&pdf, CL_EMEM);
+    }
+
     /* Check for PDF-1.[0-9]. Although 1.7 is highest now, allow for future versions */
     if (pdfver[5] != '1' || pdfver[6] != '.' ||
         pdfver[7] < '1' || pdfver[7] > '9') {
         pdf.flags |= 1 << BAD_PDF_VERSION;
         cli_dbgmsg("cli_pdf: bad pdf version: %.8s\n", pdfver);
 
-        if (pdfobj)
-            cli_jsonbool(pdfobj, "BadVersion", 1);
+        pdf_record_preclassification_bool(&pdf, pdfobj, "BadVersion", 1);
     } else {
         if (pdfobj) {
             begin = (char *)(pdfver + 5);
@@ -3943,9 +4812,10 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
             if (p1) {
                 strncpy(p1, begin, end - begin);
                 p1[end - begin] = '\0';
-                cli_jsonstr(pdfobj, "PDFVersion", p1);
+                pdf_record_preclassification_string(&pdf, pdfobj, "PDFVersion", p1);
                 free(p1);
-            }
+            } else
+                pdf_record_preclassification_metadata_failure(&pdf, CL_EMEM);
         }
     }
 
@@ -3953,8 +4823,7 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
         pdf.flags |= 1 << BAD_PDF_HEADERPOS;
         cli_dbgmsg("cli_pdf: PDF header is not at position 0: %lld\n", (long long)(pdfver - start + offset));
 
-        if (pdfobj)
-            cli_jsonbool(pdfobj, "BadVersionLocation", 1);
+        pdf_record_preclassification_bool(&pdf, pdfobj, "BadVersionLocation", 1);
     }
 
     offset += pdfver - start;
@@ -3986,8 +4855,7 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
         parse_error_reason = "PDF trailer is missing the %%EOF marker";
         cli_dbgmsg("cli_pdf: %%%%EOF not found\n");
 
-        if (pdfobj)
-            cli_jsonbool(pdfobj, "NoEOF", 1);
+        pdf_record_preclassification_bool(&pdf, pdfobj, "NoEOF", 1);
     } else {
         const char *t;
 
@@ -4003,8 +4871,7 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
             parse_error_reason = "PDF trailer is missing startxref";
             cli_dbgmsg("cli_pdf: startxref not found\n");
 
-            if (pdfobj)
-                cli_jsonbool(pdfobj, "NoXREF", 1);
+            pdf_record_preclassification_bool(&pdf, pdfobj, "NoXREF", 1);
         } else {
             for (t = q; t > eofmap; t--) {
                 if (memcmp(t, "trailer", 7) == 0)
@@ -4037,11 +4904,21 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
                     if (bytesleft > 4096)
                         bytesleft = 4096;
 
-                    q = fmap_need_off_once(map, (size_t)offset + xref, bytesleft);
-                    if (!q || xrefCheck(q, q + bytesleft) == -1) {
+                    if (bytesleft == 0) {
                         cli_dbgmsg("cli_pdf: did not find valid xref\n");
                         pdf.flags |= 1 << BAD_PDF_TRAILER;
                         parse_error_reason = "PDF trailer xref is invalid";
+                    } else {
+                        q = fmap_need_off_once(map, (size_t)offset + xref, bytesleft);
+                        if (!q) {
+                            cli_dbgmsg("cli_pdf: PDF trailer xref could not be read completely\n");
+                            pdf.flags |= 1 << BAD_PDF_TRAILER;
+                            read_error_reason = "PDF trailer xref could not be read completely";
+                        } else if (xrefCheck(q, q + bytesleft) == -1) {
+                            cli_dbgmsg("cli_pdf: did not find valid xref\n");
+                            pdf.flags |= 1 << BAD_PDF_TRAILER;
+                            parse_error_reason = "PDF trailer xref is invalid";
+                        }
                     }
                 }
             }
@@ -4059,6 +4936,12 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
     }
     pdf_input_reserved = (uint64_t)size;
 
+    rc = cli_checktimelimit(ctx);
+    if (rc != CL_SUCCESS) {
+        cli_mark_scan_incomplete(ctx, "PDF parser staging admission reached the configured time limit");
+        goto done;
+    }
+
     rc = cli_gentempfd(ctx->this_layer_tmpdir, &pdf_tempfile, &pdf_tempfd);
     if (rc != CL_SUCCESS) {
         cli_mark_scan_incomplete(ctx, "PDF parser staging tempfile could not be created");
@@ -4070,12 +4953,22 @@ cl_error_t cli_pdf(const char *dir, cli_ctx *ctx, off_t offset)
 
         copied = 0;
         while (copied < size) {
+            rc = cli_checktimelimit(ctx);
+            if (rc != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "PDF parser staging read reached the configured time limit");
+                goto done;
+            }
             wanted = MIN((size_t)PDF_INPUT_WINDOW_SIZE, size - copied);
             nread  = fmap_readn(map, buffer, (size_t)offset + copied, wanted);
             if (nread != wanted) {
                 cli_errmsg("cli_pdf: bounded input read failed at offset %zu\n", copied);
                 cli_mark_scan_incomplete(ctx, "PDF parser input could not be read completely");
                 rc = CL_EREAD;
+                goto done;
+            }
+            rc = cli_checktimelimit(ctx);
+            if (rc != CL_SUCCESS) {
+                cli_mark_scan_incomplete(ctx, "PDF parser staging write reached the configured time limit");
                 goto done;
             }
             if (cli_writen(pdf_tempfd, buffer, nread) != nread) {
@@ -4179,6 +5072,12 @@ done:
             rc = CL_EFORMAT;
     }
 
+    if (read_error_reason != NULL) {
+        cli_mark_scan_incomplete(ctx, read_error_reason);
+        if (CL_SUCCESS == rc)
+            rc = CL_EREAD;
+    }
+
     if (parse_error_reason != NULL) {
         cli_mark_scan_incomplete(ctx, parse_error_reason);
         if (CL_SUCCESS == rc)
@@ -4187,15 +5086,13 @@ done:
 
 err:
 
-    pdf_export_json(&pdf);
+    rc = cli_merge_scan_status(rc, pdf_export_json(&pdf));
+    rc = cli_merge_scan_status(rc, pdf.metadata_status);
 
     if (pdf.objstms) {
         for (i = 0; i < pdf.nobjstms; i++) {
             if (pdf.objstms[i]) {
-                if (pdf.objstms[i]->streambuf) {
-                    free(pdf.objstms[i]->streambuf);
-                    pdf.objstms[i]->streambuf = NULL;
-                }
+                rc = pdf_objstm_cleanup(&pdf, pdf.objstms[i], rc);
                 free(pdf.objstms[i]);
                 pdf.objstms[i] = NULL;
             }
@@ -4246,6 +5143,12 @@ err:
     /* PDF hooks may abort, don't return CL_BREAK to caller! */
     rc = (rc == CL_BREAK) ? CL_CLEAN : rc;
 
+    /* A valid PDF can finish after a required nested inspection was skipped
+     * or failed. Do not normalize that sticky state to a clean result for
+     * direct PDF callers. */
+    if ((rc == CL_SUCCESS || rc == CL_CLEAN) && ctx->scan_incomplete)
+        rc = CL_EPARSE;
+
     cli_dbgmsg("cli_pdf: returning %d\n", rc);
     return rc;
 }
@@ -4253,20 +5156,27 @@ err:
 /**
  * @brief   Skip the rest of the current line, and find the start of the next line.
  *
+ * @param pdf  PDF context used for deadline checkpoints, or NULL for compatibility callers.
  * @param ptr   Current offset into buffer.
  * @param len   Remaining bytes in buffer.
  *
  * @return const char*  Address of next line, or NULL if no next line in buffer.
  */
 static const char *
-pdf_nextlinestart(const char *ptr, size_t len)
+pdf_nextlinestart(struct pdf_struct *pdf, const char *ptr, size_t len)
 {
+    const char *start = ptr;
+
     if (!ptr || (0 == len)) {
         /* Invalid args */
         return NULL;
     }
 
     while (strchr("\r\n", *ptr) == NULL) {
+        if (pdf && 0 == ((size_t)(ptr - start) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object-token search reached the configured time limit");
+            return NULL;
+        }
         if (--len == 0L)
             return NULL;
 
@@ -4274,6 +5184,10 @@ pdf_nextlinestart(const char *ptr, size_t len)
     }
 
     while (strchr("\r\n", *ptr) != NULL) {
+        if (pdf && 0 == ((size_t)(ptr - start) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object-token search reached the configured time limit");
+            return NULL;
+        }
         if (--len == 0L)
             return NULL;
 
@@ -4288,23 +5202,29 @@ pdf_nextlinestart(const char *ptr, size_t len)
  *
  * This assumes that we're not in a stream.
  *
+ * @param pdf  PDF context used for deadline checkpoints, or NULL for compatibility callers.
  * @param ptr   Current offset into buffer.
  * @param len   Remaining bytes in buffer.
  *
  * @return const char*  Address of next object in the buffer, or NULL if there is none in the buffer.
  */
 static const char *
-pdf_nextobject(const char *ptr, size_t len)
+pdf_nextobject(struct pdf_struct *pdf, const char *ptr, size_t len)
 {
     const char *p;
+    const char *start = ptr;
     int inobject = 1;
 
     while (len) {
+        if (pdf && 0 == ((size_t)(ptr - start) % PDF_SEARCH_WINDOW) && cli_checktimelimit(pdf->ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF object-token search reached the configured time limit");
+            return NULL;
+        }
         switch (*ptr) {
             case '\n':
             case '\r':
             case '%': /* comment */
-                p = pdf_nextlinestart(ptr, len);
+                p = pdf_nextlinestart(pdf, ptr, len);
                 if (p == NULL)
                     return NULL;
 
@@ -4433,32 +5353,17 @@ static void CCITTFaxDecode_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struc
 
 static void JBIG2Decode_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_action *act)
 {
-    cli_ctx *ctx = NULL;
-    struct json_object *pdfobj, *jbig2arr;
+    cli_ctx *ctx;
 
-    UNUSEDPARAM(obj);
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (NULL == pdf || NULL == (ctx = pdf->ctx) || NULL == ctx->options || NULL == obj)
         return;
 
-    ctx = pdf->ctx;
-
-    if (!(SCAN_COLLECT_METADATA))
+    if (!(ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA))
         return;
 
-    if (!(pdf->ctx->this_layer_metadata_json))
-        return;
-
-    pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
-    if (!(pdfobj))
-        return;
-
-    jbig2arr = cli_jsonarray(pdfobj, "JBIG2Objects");
-    if (!(jbig2arr))
-        return;
-
-    cli_jsonint_array(jbig2arr, obj->id >> 8);
+    pdf_record_object_id_metadata(pdf, "JBIG2Objects", obj->id >> 8);
 
     pdf->stats.njbig2decode++;
 }
@@ -4571,10 +5476,9 @@ static void Author_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfnam
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4599,10 +5503,9 @@ static void Creator_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfna
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4627,10 +5530,9 @@ static void ModificationDate_cb(struct pdf_struct *pdf, struct pdf_obj *obj, str
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4655,10 +5557,9 @@ static void CreationDate_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct 
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4683,10 +5584,9 @@ static void Producer_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfn
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4711,10 +5611,9 @@ static void Title_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4739,10 +5638,9 @@ static void Keywords_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfn
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4767,10 +5665,9 @@ static void Subject_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfna
 
     UNUSEDPARAM(act);
 
-    if (NULL == pdf)
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) ||
+        !(ctx->this_layer_metadata_json))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
@@ -4822,34 +5719,46 @@ static void XFA_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_a
     pdf->stats.nxfa++;
 }
 
+static void pdf_record_incorrect_pages_count(cli_ctx *ctx, json_object *pdfobj)
+{
+    if (cli_jsonbool(pdfobj, "IncorrectPagesCount", 1) != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "PDF page-count metadata could not be recorded");
+}
+
 static void Pages_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_action *act)
 {
     cli_ctx *ctx = NULL;
     struct pdf_array *array;
-    const char *objstart = (obj->objstm) ? (const char *)(obj->start + obj->objstm->streambuf)
-                                         : (const char *)(obj->start + pdf->map);
+    const char *objstart;
     const char *begin;
     unsigned long npages = 0, count;
     long temp_long;
     struct pdf_array_node *node;
     json_object *pdfobj;
     size_t countsize = 0;
+    cl_error_t search_status;
 
     UNUSEDPARAM(act);
 
-    if (!(pdf) || !(pdf->ctx->this_layer_metadata_json))
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) ||
+        !(ctx->this_layer_metadata_json) || !(obj))
         return;
-
-    ctx = pdf->ctx;
 
     if (!(SCAN_COLLECT_METADATA))
         return;
+
+    objstart = (obj->objstm) ? (const char *)(obj->start + obj->objstm->streambuf)
+                             : (const char *)(obj->start + pdf->map);
 
     pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
     if (!(pdfobj))
         return;
 
-    begin = cli_memstr(objstart, obj->size, "/Kids", 5);
+    begin = pdf_memstr_deadline(pdf, objstart, obj->size, "/Kids", 5, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF page-tree /Kids search reached the configured time limit");
+        return;
+    }
     if (!(begin))
         return;
 
@@ -4860,7 +5769,7 @@ static void Pages_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname
     pdf->parse_recursion_depth--;
 
     if (!(array)) {
-        cli_jsonbool(pdfobj, "IncorrectPagesCount", 1);
+        pdf_record_incorrect_pages_count(ctx, pdfobj);
         return;
     }
 
@@ -4869,9 +5778,13 @@ static void Pages_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname
             if (strchr((char *)(node->data), 'R'))
                 npages++;
 
-    begin = cli_memstr(objstart, obj->size, "/Count", 6);
+    begin = pdf_memstr_deadline(pdf, objstart, obj->size, "/Count", 6, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(pdf->ctx, "PDF page-tree /Count search reached the configured time limit");
+        goto cleanup;
+    }
     if (!(begin)) {
-        cli_jsonbool(pdfobj, "IncorrectPagesCount", 1);
+        pdf_record_incorrect_pages_count(ctx, pdfobj);
         goto cleanup;
     }
 
@@ -4887,13 +5800,13 @@ static void Pages_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname
                               : (size_t)(obj->start + pdf->map + obj->size - begin);
 
     if (CL_SUCCESS != cli_strntol_wrap(begin, countsize, 0, 10, &temp_long)) {
-        cli_jsonbool(pdfobj, "IncorrectPagesCount", 1);
+        pdf_record_incorrect_pages_count(ctx, pdfobj);
     } else if (temp_long < 0) {
-        cli_jsonbool(pdfobj, "IncorrectPagesCount", 1);
+        pdf_record_incorrect_pages_count(ctx, pdfobj);
     } else {
         count = (unsigned long)temp_long;
         if (count != npages) {
-            cli_jsonbool(pdfobj, "IncorrectPagesCount", 1);
+            pdf_record_incorrect_pages_count(ctx, pdfobj);
         }
     }
 
@@ -4903,25 +5816,29 @@ cleanup:
 
 static void Colors_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_action *act)
 {
-    cli_ctx *ctx = NULL;
-    json_object *colorsobj, *pdfobj;
+    cli_ctx *ctx;
     unsigned long ncolors;
     long temp_long;
     char *p1;
-    const char *objstart = (obj->objstm) ? (const char *)(obj->start + obj->objstm->streambuf)
-                                         : (const char *)(obj->start + pdf->map);
+    const char *objstart;
+    cl_error_t search_status;
 
     UNUSEDPARAM(act);
 
-    if (!(pdf) || !(pdf->ctx) || !(pdf->ctx->this_layer_metadata_json))
+    if (!(pdf) || !(ctx = pdf->ctx) || !(ctx->options) || !(obj) || !(ctx->this_layer_metadata_json))
         return;
 
-    ctx = pdf->ctx;
-
-    if (!(SCAN_COLLECT_METADATA))
+    if (!(ctx->options->general & CL_SCAN_GENERAL_COLLECT_METADATA))
         return;
 
-    p1 = (char *)cli_memstr(objstart, obj->size, "/Colors", 7);
+    objstart = (obj->objstm) ? (const char *)(obj->start + obj->objstm->streambuf)
+                             : (const char *)(obj->start + pdf->map);
+
+    p1 = (char *)pdf_memstr_deadline(pdf, objstart, obj->size, "/Colors", 7, &search_status);
+    if (CL_ETIMEOUT == search_status) {
+        cli_mark_scan_incomplete(ctx, "PDF /Colors search reached the configured time limit");
+        return;
+    }
     if (!(p1))
         return;
 
@@ -4937,7 +5854,7 @@ static void Colors_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfnam
     if ((size_t)(p1 - objstart) == obj->size)
         return;
 
-    if (CL_SUCCESS != cli_strntol_wrap(p1, (size_t)((p1 - objstart) - obj->size), 0, 10, &temp_long)) {
+    if (CL_SUCCESS != cli_strntol_wrap(p1, obj->size - (size_t)(p1 - objstart), 0, 10, &temp_long)) {
         return;
     } else if (temp_long < 0) {
         return;
@@ -4948,15 +5865,7 @@ static void Colors_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfnam
     if (ncolors < 1 << 24)
         return;
 
-    pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
-    if (!(pdfobj))
-        return;
-
-    colorsobj = cli_jsonarray(pdfobj, "BigColors");
-    if (!(colorsobj))
-        return;
-
-    cli_jsonint_array(colorsobj, obj->id >> 8);
+    pdf_record_object_id_metadata(pdf, "BigColors", obj->id >> 8);
 }
 
 static void URI_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_action *act)
@@ -4995,6 +5904,10 @@ static void URI_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_a
     // Advance forward to the first '(' character
     size_t start = 0;
     while (bytesleft > 0 && objstart[start] != '(') {
+        if (0 == (start % PDF_SEARCH_WINDOW) && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PDF URI search reached the configured time limit");
+            return;
+        }
         start++;
         bytesleft--;
     }
@@ -5008,25 +5921,35 @@ static void URI_cb(struct pdf_struct *pdf, struct pdf_obj *obj, struct pdfname_a
     // Advance forward to the first ')' character
     size_t end = 0;
     while (bytesleft > 0 && uri_start[end] != ')') {
+        if (0 == (end % PDF_SEARCH_WINDOW) && cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_mark_scan_incomplete(ctx, "PDF URI search reached the configured time limit");
+            return;
+        }
         end++;
         bytesleft--;
     }
-    if (uri_start[end] != ')') {
+    if (bytesleft == 0) {
+        cli_mark_scan_incomplete(ctx, "PDF URI literal was not terminated");
         return;
     }
+    if (uri_start[end] != ')')
+        return;
 
     // Create a new string containing only the URI
     CLI_MAX_MALLOC_OR_GOTO_DONE(uri_heap, end + 1,
-                                cli_errmsg("cli_pdf: malloc() failed (URI)\n"));
+                                cli_errmsg("cli_pdf: malloc() failed (URI)\n");
+                                cli_mark_scan_incomplete(ctx, "PDF URI metadata could not be allocated"));
     strncpy(uri_heap, uri_start, end);
     uri_heap[end] = '\0';
 
     uriarr = cli_jsonarray(pdf->ctx->this_layer_metadata_json, "URIs");
     if (!uriarr) {
         cli_errmsg("cli_pdf: malloc() failed (URI array)\n");
+        cli_mark_scan_incomplete(ctx, "PDF URI metadata array could not be allocated");
         goto done;
     }
-    cli_jsonstr(uriarr, NULL, uri_heap);
+    if (cli_jsonstr(uriarr, NULL, uri_heap) != CL_SUCCESS)
+        cli_mark_scan_incomplete(ctx, "PDF URI metadata could not be recorded");
 done:
     free(uri_heap);
 }
@@ -5095,14 +6018,25 @@ static void pdf_free_stats(struct pdf_struct *pdf)
     }
 }
 
-static void pdf_export_json(struct pdf_struct *pdf)
+static cl_error_t pdf_export_json(struct pdf_struct *pdf)
 {
     cli_ctx *ctx = NULL;
     json_object *pdfobj;
     unsigned long i;
+    cl_error_t status = CL_SUCCESS;
+
+#define PDF_RECORD_JSON(call)                                  \
+    do {                                                        \
+        cl_error_t json_status = (call);                       \
+        if (json_status != CL_SUCCESS) {                       \
+            cli_mark_scan_incomplete(ctx,                     \
+                                     "PDF metadata JSON could not be recorded"); \
+            status = cli_merge_scan_status(status, json_status); \
+        }                                                       \
+    } while (0)
 
     if (NULL == pdf)
-        return;
+        return CL_SUCCESS;
 
     if (!(pdf->ctx)) {
         goto cleanup;
@@ -5116,6 +6050,8 @@ static void pdf_export_json(struct pdf_struct *pdf)
 
     pdfobj = cli_jsonobj(pdf->ctx->this_layer_metadata_json, "PDFStats");
     if (!(pdfobj)) {
+        cli_mark_scan_incomplete(ctx, "PDF metadata JSON object could not be created");
+        status = CL_EMEM;
         goto cleanup;
     }
 
@@ -5131,14 +6067,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.author->meta.success && cli_isutf8(pdf->stats.author->data, pdf->stats.author->meta.length)) {
-            cli_jsonstr(pdfobj, "Author", pdf->stats.author->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Author", pdf->stats.author->data));
         } else if (pdf->stats.author->data && pdf->stats.author->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.author->data, pdf->stats.author->meta.length);
-            cli_jsonstr(pdfobj, "Author", b64);
-            cli_jsonbool(pdfobj, "Author_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Author", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Author_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Author", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Author", ""));
         }
     }
     if (pdf->stats.creator) {
@@ -5153,14 +6089,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.creator->meta.success && cli_isutf8(pdf->stats.creator->data, pdf->stats.creator->meta.length)) {
-            cli_jsonstr(pdfobj, "Creator", pdf->stats.creator->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Creator", pdf->stats.creator->data));
         } else if (pdf->stats.creator->data && pdf->stats.creator->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.creator->data, pdf->stats.creator->meta.length);
-            cli_jsonstr(pdfobj, "Creator", b64);
-            cli_jsonbool(pdfobj, "Creator_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Creator", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Creator_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Creator", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Creator", ""));
         }
     }
     if (pdf->stats.producer) {
@@ -5175,14 +6111,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.producer->meta.success && cli_isutf8(pdf->stats.producer->data, pdf->stats.producer->meta.length)) {
-            cli_jsonstr(pdfobj, "Producer", pdf->stats.producer->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Producer", pdf->stats.producer->data));
         } else if (pdf->stats.producer->data && pdf->stats.producer->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.producer->data, pdf->stats.producer->meta.length);
-            cli_jsonstr(pdfobj, "Producer", b64);
-            cli_jsonbool(pdfobj, "Producer_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Producer", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Producer_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Producer", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Producer", ""));
         }
     }
     if (pdf->stats.modificationdate) {
@@ -5197,14 +6133,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.modificationdate->meta.success && cli_isutf8(pdf->stats.modificationdate->data, pdf->stats.modificationdate->meta.length)) {
-            cli_jsonstr(pdfobj, "ModificationDate", pdf->stats.modificationdate->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "ModificationDate", pdf->stats.modificationdate->data));
         } else if (pdf->stats.modificationdate->data && pdf->stats.modificationdate->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.modificationdate->data, pdf->stats.modificationdate->meta.length);
-            cli_jsonstr(pdfobj, "ModificationDate", b64);
-            cli_jsonbool(pdfobj, "ModificationDate_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "ModificationDate", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "ModificationDate_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "ModificationDate", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "ModificationDate", ""));
         }
     }
     if (pdf->stats.creationdate) {
@@ -5219,14 +6155,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.creationdate->meta.success && cli_isutf8(pdf->stats.creationdate->data, pdf->stats.creationdate->meta.length)) {
-            cli_jsonstr(pdfobj, "CreationDate", pdf->stats.creationdate->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "CreationDate", pdf->stats.creationdate->data));
         } else if (pdf->stats.creationdate->data && pdf->stats.creationdate->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.creationdate->data, pdf->stats.creationdate->meta.length);
-            cli_jsonstr(pdfobj, "CreationDate", b64);
-            cli_jsonbool(pdfobj, "CreationDate_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "CreationDate", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "CreationDate_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "CreationDate", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "CreationDate", ""));
         }
     }
     if (pdf->stats.title) {
@@ -5241,14 +6177,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.title->meta.success && cli_isutf8(pdf->stats.title->data, pdf->stats.title->meta.length)) {
-            cli_jsonstr(pdfobj, "Title", pdf->stats.title->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Title", pdf->stats.title->data));
         } else if (pdf->stats.title->data && pdf->stats.title->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.title->data, pdf->stats.title->meta.length);
-            cli_jsonstr(pdfobj, "Title", b64);
-            cli_jsonbool(pdfobj, "Title_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Title", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Title_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Title", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Title", ""));
         }
     }
     if (pdf->stats.subject) {
@@ -5263,14 +6199,14 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.subject->meta.success && cli_isutf8(pdf->stats.subject->data, pdf->stats.subject->meta.length)) {
-            cli_jsonstr(pdfobj, "Subject", pdf->stats.subject->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Subject", pdf->stats.subject->data));
         } else if (pdf->stats.subject->data && pdf->stats.subject->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.subject->data, pdf->stats.subject->meta.length);
-            cli_jsonstr(pdfobj, "Subject", b64);
-            cli_jsonbool(pdfobj, "Subject_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Subject", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Subject_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Subject", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Subject", ""));
         }
     }
     if (pdf->stats.keywords) {
@@ -5285,80 +6221,80 @@ static void pdf_export_json(struct pdf_struct *pdf)
         }
 
         if (pdf->stats.keywords->meta.success && cli_isutf8(pdf->stats.keywords->data, pdf->stats.keywords->meta.length)) {
-            cli_jsonstr(pdfobj, "Keywords", pdf->stats.keywords->data);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Keywords", pdf->stats.keywords->data));
         } else if (pdf->stats.keywords->data && pdf->stats.keywords->meta.length) {
             char *b64 = cl_base64_encode(pdf->stats.keywords->data, pdf->stats.keywords->meta.length);
-            cli_jsonstr(pdfobj, "Keywords", b64);
-            cli_jsonbool(pdfobj, "Keywords_base64", 1);
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Keywords", b64));
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Keywords_base64", 1));
             free(b64);
         } else {
-            cli_jsonstr(pdfobj, "Keywords", "");
+            PDF_RECORD_JSON(cli_jsonstr(pdfobj, "Keywords", ""));
         }
     }
     if (pdf->stats.ninvalidobjs)
-        cli_jsonint(pdfobj, "InvalidObjectCount", pdf->stats.ninvalidobjs);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "InvalidObjectCount", pdf->stats.ninvalidobjs));
     if (pdf->stats.njs)
-        cli_jsonint(pdfobj, "JavaScriptObjectCount", pdf->stats.njs);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "JavaScriptObjectCount", pdf->stats.njs));
     if (pdf->stats.nflate)
-        cli_jsonint(pdfobj, "DeflateObjectCount", pdf->stats.nflate);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "DeflateObjectCount", pdf->stats.nflate));
     if (pdf->stats.nactivex)
-        cli_jsonint(pdfobj, "ActiveXObjectCount", pdf->stats.nactivex);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "ActiveXObjectCount", pdf->stats.nactivex));
     if (pdf->stats.nflash)
-        cli_jsonint(pdfobj, "FlashObjectCount", pdf->stats.nflash);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "FlashObjectCount", pdf->stats.nflash));
     if (pdf->stats.ncolors)
-        cli_jsonint(pdfobj, "ColorCount", pdf->stats.ncolors);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "ColorCount", pdf->stats.ncolors));
     if (pdf->stats.nasciihexdecode)
-        cli_jsonint(pdfobj, "AsciiHexDecodeObjectCount", pdf->stats.nasciihexdecode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "AsciiHexDecodeObjectCount", pdf->stats.nasciihexdecode));
     if (pdf->stats.nascii85decode)
-        cli_jsonint(pdfobj, "Ascii85DecodeObjectCount", pdf->stats.nascii85decode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "Ascii85DecodeObjectCount", pdf->stats.nascii85decode));
     if (pdf->stats.nembeddedfile)
-        cli_jsonint(pdfobj, "EmbeddedFileCount", pdf->stats.nembeddedfile);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "EmbeddedFileCount", pdf->stats.nembeddedfile));
     if (pdf->stats.nimage)
-        cli_jsonint(pdfobj, "ImageCount", pdf->stats.nimage);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "ImageCount", pdf->stats.nimage));
     if (pdf->stats.nlzw)
-        cli_jsonint(pdfobj, "LZWCount", pdf->stats.nlzw);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "LZWCount", pdf->stats.nlzw));
     if (pdf->stats.nrunlengthdecode)
-        cli_jsonint(pdfobj, "RunLengthDecodeCount", pdf->stats.nrunlengthdecode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "RunLengthDecodeCount", pdf->stats.nrunlengthdecode));
     if (pdf->stats.nfaxdecode)
-        cli_jsonint(pdfobj, "FaxDecodeCount", pdf->stats.nfaxdecode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "FaxDecodeCount", pdf->stats.nfaxdecode));
     if (pdf->stats.njbig2decode)
-        cli_jsonint(pdfobj, "JBIG2DecodeCount", pdf->stats.njbig2decode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "JBIG2DecodeCount", pdf->stats.njbig2decode));
     if (pdf->stats.ndctdecode)
-        cli_jsonint(pdfobj, "DCTDecodeCount", pdf->stats.ndctdecode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "DCTDecodeCount", pdf->stats.ndctdecode));
     if (pdf->stats.njpxdecode)
-        cli_jsonint(pdfobj, "JPXDecodeCount", pdf->stats.njpxdecode);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "JPXDecodeCount", pdf->stats.njpxdecode));
     if (pdf->stats.ncrypt)
-        cli_jsonint(pdfobj, "CryptCount", pdf->stats.ncrypt);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "CryptCount", pdf->stats.ncrypt));
     if (pdf->stats.nstandard)
-        cli_jsonint(pdfobj, "StandardCount", pdf->stats.nstandard);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "StandardCount", pdf->stats.nstandard));
     if (pdf->stats.nsigned)
-        cli_jsonint(pdfobj, "SignedCount", pdf->stats.nsigned);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "SignedCount", pdf->stats.nsigned));
     if (pdf->stats.nopenaction)
-        cli_jsonint(pdfobj, "OpenActionCount", pdf->stats.nopenaction);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "OpenActionCount", pdf->stats.nopenaction));
     if (pdf->stats.nlaunch)
-        cli_jsonint(pdfobj, "LaunchCount", pdf->stats.nlaunch);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "LaunchCount", pdf->stats.nlaunch));
     if (pdf->stats.npage)
-        cli_jsonint(pdfobj, "PageCount", pdf->stats.npage);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "PageCount", pdf->stats.npage));
     if (pdf->stats.nrichmedia)
-        cli_jsonint(pdfobj, "RichMediaCount", pdf->stats.nrichmedia);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "RichMediaCount", pdf->stats.nrichmedia));
     if (pdf->stats.nacroform)
-        cli_jsonint(pdfobj, "AcroFormCount", pdf->stats.nacroform);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "AcroFormCount", pdf->stats.nacroform));
     if (pdf->stats.nxfa)
-        cli_jsonint(pdfobj, "XFACount", pdf->stats.nxfa);
+        PDF_RECORD_JSON(cli_jsonint(pdfobj, "XFACount", pdf->stats.nxfa));
     if (pdf->flags & (1 << BAD_PDF_VERSION))
-        cli_jsonbool(pdfobj, "BadVersion", 1);
+        PDF_RECORD_JSON(cli_jsonbool(pdfobj, "BadVersion", 1));
     if (pdf->flags & (1 << BAD_PDF_HEADERPOS))
-        cli_jsonbool(pdfobj, "BadHeaderPosition", 1);
+        PDF_RECORD_JSON(cli_jsonbool(pdfobj, "BadHeaderPosition", 1));
     if (pdf->flags & (1 << BAD_PDF_TRAILER))
-        cli_jsonbool(pdfobj, "BadTrailer", 1);
+        PDF_RECORD_JSON(cli_jsonbool(pdfobj, "BadTrailer", 1));
     if (pdf->flags & (1 << BAD_PDF_TOOMANYOBJS))
-        cli_jsonbool(pdfobj, "TooManyObjects", 1);
+        PDF_RECORD_JSON(cli_jsonbool(pdfobj, "TooManyObjects", 1));
     if (pdf->flags & (1 << ENCRYPTED_PDF)) {
-        cli_jsonbool(pdfobj, "Encrypted", 1);
+        PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Encrypted", 1));
         if (pdf->flags & (1 << DECRYPTABLE_PDF))
-            cli_jsonbool(pdfobj, "Decryptable", 1);
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Decryptable", 1));
         else
-            cli_jsonbool(pdfobj, "Decryptable", 0);
+            PDF_RECORD_JSON(cli_jsonbool(pdfobj, "Decryptable", 0));
     }
 
     for (i = 0; i < pdf->nobjs; i++) {
@@ -5366,13 +6302,18 @@ static void pdf_export_json(struct pdf_struct *pdf)
             json_object *truncobj;
 
             truncobj = cli_jsonarray(pdfobj, "TruncatedObjects");
-            if (!(truncobj))
+            if (!(truncobj)) {
+                cli_mark_scan_incomplete(ctx, "PDF metadata JSON array could not be created");
+                status = cli_merge_scan_status(status, CL_EMEM);
                 continue;
+            }
 
-            cli_jsonint_array(truncobj, pdf->objs[i]->id >> 8);
+            PDF_RECORD_JSON(cli_jsonint_array(truncobj, pdf->objs[i]->id >> 8));
         }
     }
 
 cleanup:
     pdf_free_stats(pdf);
+#undef PDF_RECORD_JSON
+    return status;
 }

@@ -91,8 +91,11 @@ static int isremote(const struct optstruct *opts)
     if ((opt = optget(clamdopts, "LocalSocket"))->enabled) {
         memset((void *)&nixsock, 0, sizeof(nixsock));
         nixsock.sun_family = AF_UNIX;
-        strncpy(nixsock.sun_path, opt->strarg, sizeof(nixsock.sun_path));
-        nixsock.sun_path[sizeof(nixsock.sun_path) - 1] = '\0';
+        if (opt->strarg == NULL || strlen(opt->strarg) >= sizeof(nixsock.sun_path)) {
+            logg(LOGG_ERROR, "LocalSocket path is missing or too long\n");
+            return -1;
+        }
+        memcpy(nixsock.sun_path, opt->strarg, strlen(opt->strarg) + 1);
         return 0;
     }
 #endif
@@ -229,11 +232,21 @@ int16_t ping_clamd(const struct optstruct *opts)
                 closesocket(sockd);
                 sockd = -1;
             } else {
-                if (!optget(opts, "wait")->enabled) {
-                    logg(LOGG_INFO, "PONG\n");
+                char *response = NULL;
+                int response_length = recvln(&rcv, &response, NULL);
+
+                if (response_length < 0 || response == NULL || response_length != (int)sizeof("PONG") ||
+                    memcmp(response, "PONG\0", sizeof("PONG")) != 0) {
+                    logg(LOGG_DEBUG, "PING failed: unexpected response from clamd\n");
+                    closesocket(sockd);
+                    sockd = -1;
+                } else {
+                    if (!optget(opts, "wait")->enabled) {
+                        logg(LOGG_INFO, "PONG\n");
+                    }
+                    ret = 0;
+                    goto done;
                 }
-                ret = 0;
-                goto done;
             }
         }
 
@@ -336,6 +349,7 @@ int get_clamd_version(const struct optstruct *opts)
 {
     char *buff;
     int len, sockd;
+    int version_received = 0;
     struct RCVLN rcv;
     const char zVERSION[] = "zVERSION";
 
@@ -362,11 +376,19 @@ int get_clamd_version(const struct optstruct *opts)
             return 2;
         }
 
+        if (version_received || buff == NULL || len <= (int)sizeof("ClamAV ") ||
+            strncmp(buff, "ClamAV ", sizeof("ClamAV ") - 1) != 0) {
+            logg(LOGG_ERROR, "Clamd did not return a valid version frame.\n");
+            closesocket(sockd);
+            return 2;
+        }
+
         printf("%s\n", buff);
+        version_received = 1;
     }
 
     closesocket(sockd);
-    return 0;
+    return version_received ? 0 : 2;
 }
 
 int reload_clamd_database(const struct optstruct *opts)
@@ -385,7 +407,8 @@ int reload_clamd_database(const struct optstruct *opts)
         return 2;
     }
 
-    if (!(len = recvln(&rcv, &buff, NULL)) || len < 10 || memcmp(buff, "RELOADING", 9)) {
+    if (!(len = recvln(&rcv, &buff, NULL)) || buff == NULL || len != (int)sizeof("RELOADING") ||
+        memcmp(buff, "RELOADING\0", sizeof("RELOADING")) != 0) {
         logg(LOGG_ERROR, "Clamd did not reload the database\n");
         closesocket(sockd);
         return 2;
