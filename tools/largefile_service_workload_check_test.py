@@ -28,6 +28,42 @@ import largefile_service_workload_check as checker
 
 
 class InputPolicyTests(unittest.TestCase):
+    def test_fuzzy_report_is_nonpositional_without_reinterpreting_oracle_digest(self):
+        report = {field: 0 for field in checker.REPORT_FIELDS}
+        report.update({"version": 1, "completion": "DETECTION_TERMINATED", "file_type": "CL_TYPE_PNG",
+                       "status": 0, "verdict": 2, "root_size": 25476, "logical_bytes": 25476,
+                       "max_scan_size": checker.MAX_LOGICAL_BYTES, "last_alert": "logo.png.good.UNOFFICIAL"})
+        oracle = (25476, "a" * 64, 1, "DETECTION_TERMINATED", "logo.png.good", "-", "CL_TYPE_PNG")
+        label = "matcher:fuzzy-image:required-behavior"
+        checker.validate_report(report, label, oracle)
+        for offset in (0, False, 0.0, "0", [], {}):
+            with self.subTest(offset=offset), self.assertRaises(RuntimeError):
+                checker.validate_report(dict(report, last_alert_offset=offset), label, oracle)
+        for alert in ("Other", "logo.png.good.UNOFFICIAL.extra"):
+            with self.subTest(alert=alert), self.assertRaises(RuntimeError):
+                checker.validate_report(dict(report, last_alert=alert), label, oracle)
+        with self.assertRaises(RuntimeError):
+            checker.validate_report(dict(report, last_alert="logo.png.good.UNOFFICIAL.UNOFFICIAL"), label,
+                                    (*oracle[:4], "logo.png.good.UNOFFICIAL", *oracle[5:]))
+        for offset in ("0", "7"):
+            with self.subTest(offset=offset), self.assertRaises(RuntimeError):
+                checker.validate_report(dict(report, last_alert_offset=int(offset)), label,
+                                        (*oracle[:5], offset, oracle[6]))
+        with self.assertRaises(RuntimeError):
+            checker.validate_report(report, "parser:CL_TYPE_RAR:required-behavior", oracle)
+
+    def test_positional_report_offsets_remain_exact_integers(self):
+        report = {field: 0 for field in checker.REPORT_FIELDS}
+        report.update({"version": 1, "completion": "DETECTION_TERMINATED", "file_type": "CL_TYPE_PNG",
+                       "status": 1, "verdict": 2, "root_size": 2**33, "max_scan_size": checker.MAX_LOGICAL_BYTES,
+                       "last_alert": "Test.Offset"})
+        for offset in (0, 7, 2**32 + 7):
+            oracle = (2**33, "a" * 64, 1, "DETECTION_TERMINATED", "Test.Offset", str(offset), "CL_TYPE_PNG")
+            checker.validate_report(dict(report, last_alert_offset=offset), "positional", oracle)
+            for malformed in (None, False, True, float(offset), str(offset), -1):
+                with self.subTest(offset=offset, malformed=malformed), self.assertRaises(RuntimeError):
+                    checker.validate_report(dict(report, last_alert_offset=malformed), "positional", oracle)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="clamav-input-policy-")
         self.addCleanup(self.directory.cleanup)
@@ -129,6 +165,14 @@ class InputPolicyTests(unittest.TestCase):
         (logs / "link.log").symlink_to(target)
         with self.assertRaisesRegex(RuntimeError, "is symlinked"):
             checker.evidence_path(self.root, "logs/link.log", "service log")
+
+    def test_allmatch_report_workload_uses_canonical_label(self):
+        expected = checker.expected_workloads()
+        self.assertEqual(
+            expected["production_cvd_allmatchscanreport"],
+            ("report", "production", False),
+        )
+        self.assertNotIn("production_cvd_allmatchscan", expected)
 
     def test_legacy_edge_workloads_are_not_report_bindings(self):
         expected = checker.expected_workloads()

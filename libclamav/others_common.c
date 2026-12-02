@@ -488,6 +488,12 @@ size_t cli_writen(int fd, const void *buff, size_t count)
         return (size_t)-1;
     }
 
+    /* Empty PDF extraction paths can request a zero-byte write. Nothing is
+     * left to write, so do not enter the do-loop and misreport write(fd, 0)'s
+     * legitimate zero return as an I/O failure. */
+    if (count == 0)
+        return 0;
+
     todo    = count;
     current = (const unsigned char *)buff;
 

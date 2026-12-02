@@ -1,0 +1,33 @@
+{
+  "case_id": "matcher:pcre:full-subject-tail",
+  "source_manifest_sha256": "62f4dd75c1fbe535b4da5d6769d2f27b156462e4fe62348bee3d515d972e52d9",
+  "build_identity_sha256": "5b08ea0d45cc536f99659cd2ea4ff2f9d1707b42a13e1a33f26165064af2199d",
+  "scanner": "/work/release/clamscan/clamscan",
+  "scanner_sha256": "101b2f3a99f5c166d7b2d00dc632b11ef09a3c930efe8bfd8f04471ea9a5f8ea",
+  "database": "/detection.ldb",
+  "database_sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a",
+  "fixture": "/fixture.zip",
+  "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+  "args": [
+    "/work/release/clamscan/clamscan",
+    "--cvdcertsdir=/source/certs",
+    "--debug",
+    "--allmatch",
+    "--max-filesize=32G",
+    "--max-scansize=64G",
+    "--max-matcher-work=256G",
+    "--max-temporary-size=64G",
+    "--max-contiguous-size=32G",
+    "--pcre-max-filesize=32G",
+    "--max-scantime=14400000",
+    "--max-files=10000",
+    "--max-recursion=17",
+    "--log-hash",
+    "--hash-alg=sha2-256",
+    "--database=/detection.ldb",
+    "--scan-archive=no",
+    "--tempdir=/evidence/current-source-62f4dd75-pcre-exact-root-20261008/temporary/detection",
+    "--report-json=/evidence/current-source-62f4dd75-pcre-exact-root-20261008/artifacts/detection-scan-report.json",
+    "/fixture.zip"
+  ]
+}

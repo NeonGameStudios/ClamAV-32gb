@@ -229,6 +229,8 @@ static char *tmpdir = NULL;
 extern size_t __real_cli_writen(int fd, const void *buff, size_t count);
 extern int __real_close(int fd);
 extern int __real_fclose(FILE *stream);
+extern FILE *__real_fopen(const char *path, const char *mode);
+extern int __real_feof(FILE *stream);
 extern int __real_ferror(FILE *stream);
 extern char *__real_fgets(char *restrict s, int n, FILE *restrict stream);
 extern size_t __real_fread(void *restrict ptr, size_t size, size_t nmemb, FILE *restrict stream);
@@ -244,7 +246,17 @@ extern int __real_stat64(const char *path, STATBUF *buf);
 static int jsnorm_test_fail_write;
 static int jsnorm_test_fail_close;
 int clamav_test_fail_write;
+int clamav_test_corrupt_write;
+int clamav_test_corrupt_write_succeeded;
 int clamav_test_fail_close;
+int clamav_test_close_tag_fd = -1;
+int clamav_test_close_reuse_source_fd = -1;
+int clamav_test_close_tag_calls;
+int clamav_test_close_inode_enabled;
+dev_t clamav_test_close_device;
+ino_t clamav_test_close_inode;
+int clamav_test_close_inode_calls;
+int clamav_test_close_reuse_failed;
 int clamav_test_fail_fclose;
 int clamav_test_fail_ferror;
 int clamav_test_fail_fgets;
@@ -258,31 +270,179 @@ int clamav_test_fail_stat;
 int clamav_test_short_write;
 size_t clamav_test_short_write_count;
 
+/* Test-only passive observer. NULL unless the bounded ZIP extent fixture is
+ * actively inside unzip_single_internal. It never replaces/suppresses I/O.
+ * before/after bracket the real write, including the existing short-I/O seam. */
+void (*clamav_test_zip_write_observer)(int fd, size_t requested,
+                                      size_t written, int after) = NULL;
+
+static size_t zip_observed_real_writen(int fd, const void *buff, size_t count)
+{
+    size_t written;
+    int saved_errno = errno;
+
+    if (clamav_test_zip_write_observer != NULL)
+        clamav_test_zip_write_observer(fd, count, 0, 0);
+    errno = saved_errno;
+    written = __real_cli_writen(fd, buff, count);
+    saved_errno = errno;
+    if (clamav_test_zip_write_observer != NULL)
+        clamav_test_zip_write_observer(fd, count, written, 1);
+    errno = saved_errno;
+    return written;
+}
+
 size_t __wrap_cli_writen(int fd, const void *buff, size_t count)
 {
+    size_t written;
+
     if (jsnorm_test_fail_write || clamav_test_fail_write)
         return 0;
     if (clamav_test_short_write) {
         size_t short_count = clamav_test_short_write_count < count ? clamav_test_short_write_count : count;
-        size_t written = __real_cli_writen(fd, buff, short_count);
+        size_t written = zip_observed_real_writen(fd, buff, short_count);
         return written == short_count ? short_count : written;
     }
-    return __real_cli_writen(fd, buff, count);
+    written = zip_observed_real_writen(fd, buff, count);
+    if (clamav_test_corrupt_write && written == count && count != 0) {
+        const unsigned char replacement = 0x58;
+        if (pwrite(fd, &replacement, sizeof(replacement), 0) == (ssize_t)sizeof(replacement))
+            clamav_test_corrupt_write_succeeded = 1;
+    }
+    return written;
 }
 
 int __wrap_close(int fd)
 {
+    /* Match the private lease's independent read-only description before
+     * closing it. The caller and admission snapshot remain read/write. */
+    struct stat sb;
+    int inode_match = clamav_test_close_inode_enabled && fd >= 0 &&
+        fstat(fd, &sb) == 0 && sb.st_dev == clamav_test_close_device &&
+        sb.st_ino == clamav_test_close_inode &&
+        (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
     int ret = __real_close(fd);
 
+    if (inode_match) {
+        clamav_test_close_inode_calls++;
+        errno = EIO;
+        return -1;
+    }
+    if (fd == clamav_test_close_tag_fd && fd >= 0) {
+        clamav_test_close_tag_calls++;
+        if (clamav_test_close_reuse_source_fd >= 0 &&
+            dup2(clamav_test_close_reuse_source_fd, fd) != fd)
+            clamav_test_close_reuse_failed = 1;
+        errno = EIO;
+        return -1;
+    }
     if (jsnorm_test_fail_close || clamav_test_fail_close)
         return -1;
     return ret;
 }
 
+/* ZIP swap-metadata proof seam: exact fixed path + exact FILE only. Default
+ * off. A real temporary stream supplies synthetic metadata; no swap/residency
+ * hardware assertion follows. Fault state is private to this test executable. */
+enum zip_swap_read_fault {
+    ZIP_SWAP_READ_REAL = 0,
+    ZIP_SWAP_READ_ERROR = 1,
+    ZIP_SWAP_READ_AMBIGUOUS = 2,
+    ZIP_SWAP_READ_ERROR_EOF = 3,
+    ZIP_SWAP_READ_DATA_ERROR = 4
+};
+static struct {
+    int active, delivered, closed;
+    FILE *stream;
+    int fault_call, fault_kind, fault_fired, fail_close, fail_open;
+    int opens, reads, closes, real_closes, eof_queries, error_queries, bad_access;
+} zip_swap_scope;
+
+void clamav_test_zip_swap_begin(FILE *stream, int fault_call, int fault_kind,
+                               int fail_close, int fail_open)
+{
+    memset(&zip_swap_scope, 0, sizeof(zip_swap_scope));
+    zip_swap_scope.active = 1;
+    zip_swap_scope.stream = stream;
+    zip_swap_scope.fault_call = fault_call;
+    zip_swap_scope.fault_kind = fault_kind;
+    zip_swap_scope.fail_close = fail_close;
+    zip_swap_scope.fail_open = fail_open;
+}
+
+void clamav_test_zip_swap_end(int observations[8])
+{
+    observations[0] = zip_swap_scope.opens;
+    observations[1] = zip_swap_scope.reads;
+    observations[2] = zip_swap_scope.closes;
+    observations[3] = zip_swap_scope.real_closes;
+    observations[4] = zip_swap_scope.eof_queries;
+    observations[5] = zip_swap_scope.error_queries;
+    observations[6] = zip_swap_scope.bad_access;
+    observations[7] = zip_swap_scope.delivered;
+    memset(&zip_swap_scope, 0, sizeof(zip_swap_scope));
+}
+
+static int zip_swap_matches(FILE *stream)
+{
+    return zip_swap_scope.active && zip_swap_scope.delivered && stream == zip_swap_scope.stream;
+}
+
+FILE *__wrap_fopen(const char *path, const char *mode)
+{
+    if (zip_swap_scope.active && strcmp(path, "/proc/swaps") == 0) {
+        zip_swap_scope.opens++;
+        if (strcmp(mode, "re") != 0 || zip_swap_scope.delivered || zip_swap_scope.stream == NULL) {
+            zip_swap_scope.bad_access++;
+            errno = EINVAL;
+            return NULL;
+        }
+        if (zip_swap_scope.fail_open) {
+            errno = EACCES;
+            return NULL;
+        }
+        zip_swap_scope.delivered = 1;
+        return zip_swap_scope.stream;
+    }
+    return __real_fopen(path, mode);
+}
+
+int __wrap_feof(FILE *stream)
+{
+    if (zip_swap_matches(stream)) {
+        zip_swap_scope.eof_queries++;
+        if (zip_swap_scope.closed) {
+            zip_swap_scope.bad_access++;
+            return 0;
+        }
+        if (zip_swap_scope.fault_fired)
+            return zip_swap_scope.fault_kind == ZIP_SWAP_READ_ERROR_EOF;
+    }
+    return __real_feof(stream);
+}
+
 int __wrap_fclose(FILE *stream)
 {
-    int ret = __real_fclose(stream);
+    int ret;
+    int scoped = zip_swap_matches(stream);
 
+    if (scoped) {
+        zip_swap_scope.closes++;
+        if (zip_swap_scope.closed) {
+            /* Record a forbidden retry, but do not double-free a consumed FILE.
+             * The caller test requires exactly one close attempt/real close. */
+            zip_swap_scope.bad_access++;
+            errno = EIO;
+            return EOF;
+        }
+        zip_swap_scope.closed = 1;
+        zip_swap_scope.real_closes++;
+    }
+    ret = __real_fclose(stream);
+    if (scoped && zip_swap_scope.fail_close) {
+        errno = EIO;
+        return EOF; /* Actual stream already consumed exactly once. */
+    }
     if (clamav_test_fail_fclose)
         return EOF;
     return ret;
@@ -290,6 +450,15 @@ int __wrap_fclose(FILE *stream)
 
 int __wrap_ferror(FILE *stream)
 {
+    if (zip_swap_matches(stream)) {
+        zip_swap_scope.error_queries++;
+        if (zip_swap_scope.closed) {
+            zip_swap_scope.bad_access++;
+            return 1;
+        }
+        if (zip_swap_scope.fault_fired)
+            return zip_swap_scope.fault_kind != ZIP_SWAP_READ_AMBIGUOUS;
+    }
     if (clamav_test_fail_ferror || clamav_test_fail_fgets || clamav_test_fail_fread)
         return 1;
     return __real_ferror(stream);
@@ -297,6 +466,21 @@ int __wrap_ferror(FILE *stream)
 
 char *__wrap_fgets(char *restrict s, int n, FILE *restrict stream)
 {
+    if (zip_swap_matches(stream)) {
+        zip_swap_scope.reads++;
+        if (zip_swap_scope.closed) {
+            zip_swap_scope.bad_access++;
+            return NULL;
+        }
+        if (zip_swap_scope.reads == zip_swap_scope.fault_call) {
+            zip_swap_scope.fault_fired = 1;
+            if (zip_swap_scope.fault_kind == ZIP_SWAP_READ_DATA_ERROR)
+                return __real_fgets(s, n, stream);
+            if (zip_swap_scope.fault_kind != ZIP_SWAP_READ_AMBIGUOUS)
+                errno = EIO;
+            return NULL;
+        }
+    }
     if (clamav_test_fail_fgets)
         return NULL;
     return __real_fgets(s, n, stream);

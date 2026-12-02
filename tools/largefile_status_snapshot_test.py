@@ -211,6 +211,8 @@ class SnapshotTests(unittest.TestCase):
             repo / "tools" / "largefile_source_manifest.sh",
         )
         (repo / "runtime.c").write_text("int runtime = 1;\n", encoding="utf-8")
+        (repo / "transport.tar.gz").write_bytes(b"retained archive")
+        (repo / "libnull.a").write_bytes(b"generated archive")
         (repo / "32gb-current-snapshot.md").write_text("status one\n", encoding="utf-8")
         (repo / "docs" / "largefile-task-ledger.md").write_text("task one\n", encoding="utf-8")
         receipt_dir = repo / "docs" / "largefile-task-receipts"
@@ -231,6 +233,10 @@ class SnapshotTests(unittest.TestCase):
             cwd=repo,
             check=True,
         )
+        first_names = {line.rsplit("  ", 1)[1] for line in
+                       first.read_text(encoding="utf-8").splitlines()}
+        self.assertNotIn("transport.tar.gz", first_names)
+        self.assertNotIn("libnull.a", first_names)
         (repo / "32gb-current-snapshot.md").write_text("status two\n", encoding="utf-8")
         (repo / "docs" / "largefile-task-ledger.md").write_text("task two\n", encoding="utf-8")
         (receipt_dir / "task-one.md").write_text("receipt two\n", encoding="utf-8")
@@ -265,6 +271,51 @@ class SnapshotTests(unittest.TestCase):
             check=True,
         )
         self.assertNotEqual(third.read_text(encoding="utf-8"), fourth.read_text(encoding="utf-8"))
+
+    def test_source_manifest_hash_failure_preserves_existing_output(self):
+        """Hash failures must not publish a partial source identity."""
+        fake_bin = self.root / 'failing-hash-bin'
+        fake_bin.mkdir()
+        bad_hash = fake_bin / 'sha256sum'
+        false_binary = shutil.which('false')
+        self.assertIsNotNone(false_binary)
+        bad_hash.symlink_to(false_binary)
+        # The system binary remains executable when a test temporary directory
+        # is mounted noexec; a newly written shell script may be skipped by PATH.
+        self.assertNotEqual(subprocess.run([str(bad_hash)], check=False).returncode, 0)
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ['PATH'])
+        for git in (False, True):
+            with self.subTest(git=git):
+                repo = self.root / ('manifest-git' if git else 'manifest-gitless')
+                repo.mkdir()
+                (repo / 'runtime.c').write_text('int runtime;\n', encoding='utf-8')
+                if git:
+                    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+                    subprocess.run(['git', '-C', str(repo), 'add', 'runtime.c'], check=True)
+                output = self.root / ('git.out' if git else 'gitless.out')
+                output.write_text('existing identity\n', encoding='utf-8')
+                result = subprocess.run(
+                    ['sh', str(SOURCE_REPO / 'tools/largefile_source_manifest.sh'), str(repo), str(output)],
+                    env=env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output.read_text(encoding='utf-8'), 'existing identity\n')
+                self.assertEqual(list(self.root.glob(output.name + '.tmp.*')), [])
+
+    def test_manifest_output_inside_source_excludes_its_temporary_files(self):
+        for git in (False, True):
+            with self.subTest(git=git):
+                repo = self.root / ('inside-git' if git else 'inside-gitless')
+                repo.mkdir()
+                (repo / 'runtime.c').write_text('int runtime;\n', encoding='utf-8')
+                if git:
+                    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+                    subprocess.run(['git', '-C', str(repo), 'add', 'runtime.c'], check=True)
+                output = repo / 'manifest.sha256'
+                subprocess.run(['sh', str(SOURCE_REPO / 'tools/largefile_source_manifest.sh'),
+                                str(repo), str(output)], check=True)
+                entries = output.read_text(encoding='utf-8').splitlines()
+                self.assertEqual([row.split('  ', 1)[1] for row in entries], ['runtime.c'])
+                self.assertEqual(list(repo.glob('manifest.sha256.tmp.*')), [])
 
     def test_gitless_manifest_excludes_retained_development_payloads(self):
         """A Git-less delivery must not bind retained fixture payloads."""

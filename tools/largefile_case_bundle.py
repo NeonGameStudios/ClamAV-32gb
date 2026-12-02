@@ -85,6 +85,10 @@ def assemble(output: Path, source_roots: list[Path], mapping: list[dict[str, str
         inputs.append((source, row))
     if len({row["source_manifest_sha256"] for row in rows}) != 1:
         fail("case bundle mixes source manifests")
+    for source, _ in inputs:
+        record_path = source / "provenance/acceptance-cases.tsv"
+        cases.validate_records(record_path, mapping, evidence_root=source)
+        resources.validate(record_path, source)
 
     staging = Path(tempfile.mkdtemp(prefix=".largefile-case-bundle-", dir=output.parent))
     try:
@@ -94,6 +98,10 @@ def assemble(output: Path, source_roots: list[Path], mapping: list[dict[str, str
             relative_root = f"cases/{index:04d}"
             destination = staging / relative_root
             destination.mkdir(parents=True)
+            if row["kind"] == "library" and row["id"] in {"path", "fd", "fmap"}:
+                # The source validator has already proved this directory empty.
+                # Retain the cleanup shape without copying scan scratch data.
+                (destination / "tmp").mkdir()
             artifacts = row["artifacts"].split(",")
             if len(artifacts) != len(set(artifacts)) or any(not name for name in artifacts):
                 fail(f"case bundle has invalid artifact names: {row['case_id']}")

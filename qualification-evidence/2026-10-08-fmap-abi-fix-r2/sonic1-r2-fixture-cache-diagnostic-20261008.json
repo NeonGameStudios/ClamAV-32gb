@@ -1,0 +1,89 @@
+{
+  "record_type": "read-only Sonic1/R2 exact-size fixture page-cache diagnostic",
+  "observed_window_utc": {
+    "start": "2026-10-08 12:51:42 UTC",
+    "end": "2026-10-08 12:52:03 UTC"
+  },
+  "scope": {
+    "host": "sonic1",
+    "login_profile": "sonic1-camera-key",
+    "collection": "MCP-SSH read-only diagnostics",
+    "qualification_result": false,
+    "workload_started": false,
+    "host_or_container_state_changed": false,
+    "fixture_or_cache_modified": false,
+    "note": "This diagnoses current cgroup cache occupancy only. It is not qualification evidence or attribution of the historical R13 RSS peak."
+  },
+  "container": {
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "state": "running",
+    "mounts": {
+      "/qualification": "read-only bind mount",
+      "/evidence": "read-write bind mount; not written by this diagnostic"
+    }
+  },
+  "fixture": {
+    "path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+    "size_bytes": 34359738368,
+    "sha256_from_prior_preflight": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+    "hash_recomputed_during_this_diagnostic": false,
+    "fincore_output": {
+      "resident_pages": 8388608,
+      "resident_size": "32G",
+      "reported_size": "32G"
+    }
+  },
+  "cgroup_v2_memory": {
+    "current_bytes": 26075201536,
+    "maximum_bytes": 51539607552,
+    "headroom_bytes": 25464406016,
+    "headroom_kib": 24867584,
+    "memory_stat_bytes": {
+      "file": 26023219200,
+      "active_file": 25198747648,
+      "inactive_file": 354713600,
+      "shmem": 469757952,
+      "anon": 192512,
+      "file_dirty": 0,
+      "file_writeback": 0
+    },
+    "memory_events": {
+      "max": 2129988,
+      "oom": 0,
+      "oom_kill": 0,
+      "note": "Cumulative counter; no baseline was captured."
+    }
+  },
+  "process_inventory": [
+    {
+      "pid": 1,
+      "rss_kib": 836,
+      "command": "sleep infinity",
+      "state": "running"
+    },
+    {
+      "pid": 95255,
+      "rss_kib": 0,
+      "command": "[sleep]",
+      "state": "defunct"
+    },
+    {
+      "pid": 95291,
+      "rss_kib": 0,
+      "command": "[sleep]",
+      "state": "defunct"
+    },
+    {
+      "pid": 96089,
+      "rss_kib": 0,
+      "command": "[check_clamd]",
+      "state": "defunct"
+    }
+  ],
+  "interpretation": {
+    "supported": "The 32-GiB qualification fixture is reported fully resident by fincore while cgroup memory is predominantly file-backed; no live scanner process was present. This accounts for the current cgroup headroom shortfall as retained file-cache pressure, rather than live scanner RSS.",
+    "limits": "Fincore reports host page residency, not per-file cgroup charge attribution. The cgroup file bytes are not proven to be exclusively this fixture. This does not identify the object responsible for the historical 33,779,368-KiB R13 RSS maximum and does not resolve whether reclaiming cache or using a fresh container is the appropriate remedy.",
+    "action_needed": "No cache drop, memory.reclaim write, container resize/restart, or new workload was attempted. Any such action on the physical host needs a separate bounded plan and approval."
+  }
+}

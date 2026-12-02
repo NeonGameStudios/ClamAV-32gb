@@ -1,0 +1,24 @@
+Start testing: Oct 08 15:57 UTC
+----------------------------------------------------------
+9/34 Testing: largefile_pcre_pager_unit
+9/34 Test: largefile_pcre_pager_unit
+Command: "/work/release/unit_tests/check_clamav"
+Directory: /source/unit_tests
+"largefile_pcre_pager_unit" start time: Oct 08 15:57 UTC
+Output:
+----------------------------------------------------------
+Using default test timeout of 60 seconds for standard cases and 900 seconds for large-file qualification; alter by setting 'T' env var (in seconds)
+<end of output>
+Test time =   0.02 sec
+----------------------------------------------------------
+Test Failed.
+"largefile_pcre_pager_unit" end time: Oct 08 15:57 UTC
+"largefile_pcre_pager_unit" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Oct 08 15:57 UTC
+
+largefile =   0.02 sec*proc
+
+qualification =   0.02 sec*proc
+

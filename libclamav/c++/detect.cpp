@@ -31,6 +31,7 @@
 #include "llvm/Support/Endian.h"
 
 extern "C" {
+#include "regex/regex.h"
 #include "bytecode_detect.h"
 }
 

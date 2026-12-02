@@ -272,6 +272,53 @@ class AcceptanceCaseProducerTests(unittest.TestCase):
             evidence_root=self.out,
         )
 
+    def test_allmatch_report_transport_success_binds_embedded_detection_exit(self):
+        with self.manifest.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(acceptance_cases.MANIFEST_HEADER)
+            writer.writerow(["clamd", "ALLMATCHSCANREPORT", "bounded", "clamd/session.c", "work"])
+        acceptance_cases.write_map(self.manifest, self.mapping)
+        (self.out / "provenance/service-workload-results.tsv").write_text(
+            "label\tkind\trole\tinput\tlog\treport\tstatus\tcheck_offset\n"
+            f"production_cvd_allmatchscanreport\treport\tproduction\t{self.fixture}\t"
+            "logs/production.log\treports/production.jsonl\t0\tno\n",
+            encoding="utf-8",
+        )
+        # This synthetic scalar report checks routing and exit binding only;
+        # it does not establish full ALLMATCH alert-set parity.
+        (self.out / "logs/production.log").write_text("input: FOUND\n", encoding="utf-8")
+        self.assertEqual(producer.produce(self.out, self.manifest, self.mapping), 1)
+        with (self.out / "provenance/acceptance-cases.tsv").open(
+            newline="", encoding="utf-8",
+        ) as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["kind"], row["id"]), ("clamd", "ALLMATCHSCANREPORT"))
+        self.assertEqual(row["completion"], "DETECTION_TERMINATED")
+        self.assertEqual(row["exit_code"], "1")
+        self.assertEqual(row["case_id"], "clamd:ALLMATCHSCANREPORT:detection-edge")
+        self.assertEqual(row["alert_signature"], "Synthetic.Detection")
+        self.assertEqual(row["alert_offset"], "0")
+        self.assertEqual(
+            acceptance_cases.validate_records(
+                self.out / "provenance/acceptance-cases.tsv",
+                acceptance_cases.validate_map(self.manifest, self.mapping),
+                evidence_root=self.out,
+            ),
+            1,
+        )
+
+    def test_shortened_allmatch_report_label_is_rejected(self):
+        (self.out / "provenance/service-workload-results.tsv").write_text(
+            "label\tkind\trole\tinput\tlog\treport\tstatus\tcheck_offset\n"
+            f"production_cvd_allmatchscan\treport\tproduction\t{self.fixture}\t"
+            "logs/production.log\treports/production.jsonl\t0\tno\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "unknown workload label: production_cvd_allmatchscan$"):
+            producer.load_workloads(self.out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,5 @@
+{"version":1,"cases":[
+{"id":"ascii-clean","fixture":"clean.zip","archive_bytes":33396096,"archive_sha256":"3cab32b8ec55b8ff414929e9735e2f460561636ad37abf6109da0946c874c568","member_bytes":34359738368,"member_sha256":"a5f85717655efdd3c2e40a9996241c0ea1e666781d87b6a5d938b96b0d019d8b","tail_hex":"41414141414141414141414141414141","expected":"clean"},
+{"id":"ascii-normalized-positive","fixture":"positive.zip","archive_bytes":33396114,"archive_sha256":"aab1d01902910dd19c8c503f890d12deb8b5d19d182c117ecb69f69e2ce8884d","member_bytes":34359738368,"member_sha256":"753a3244b095e4ec1d96bda33c94ec9c7a773991d1d4b804dde6d1d5f3a5d61d","tail_hex":"454447452d4c4154452d4d41524b4552","expected":"detected"},
+{"id":"member-plus-one","fixture":"plus-one.zip","archive_bytes":33396095,"archive_sha256":"321d6070b475925157b9ee5e593d5e38ac6cc692177e4df8577f5ccdc6a3cc0c","member_bytes":34359738369,"member_sha256":"f631e197f98aceaefae8e587eb473e3173d81236fb99789e055908cb0d1b6ff8","tail_hex":"00000000000000000000000000000000","expected":"limit"}
+]}

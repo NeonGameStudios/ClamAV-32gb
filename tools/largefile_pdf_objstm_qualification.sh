@@ -266,6 +266,18 @@ run_fixture()
     expect_malformed=$2
     expect_encryption=$3
     expect_outcome=$4
+    expected_incomplete='PDF object-stream parsing did not complete'
+    case "$expect_outcome:$case_name" in
+        unsupported:*)
+            expected_incomplete='PDF encrypted stream uses unsupported encryption or has no usable key'
+            ;;
+        malformed:fault-truncated-ciphertext)
+            expected_incomplete='PDF AES stream has an invalid IV or ciphertext length'
+            ;;
+        malformed:fault-bad-padding)
+            expected_incomplete='PDF AES stream has invalid PKCS#7 padding'
+            ;;
+    esac
     path=$out/corpus/$case_name.pdf
     log=$out/logs/$case_name.log
     report=$out/reports/$case_name.jsonl
@@ -281,6 +293,7 @@ run_fixture()
         --max-temporary-size=64G \
         --max-contiguous-size=32G \
         --pcre-max-filesize=32G \
+        --max-scriptnormalize=32G \
         --max-scantime="$max_scan_time_ms" \
         --allmatch=yes \
         --debug \
@@ -336,15 +349,39 @@ run_fixture()
             ! grep -F 'pdf_objstm_cleanup: releasing ' "$log" >/dev/null 2>&1; then
             result=fail
         fi
+        if ! python3 - "$report" "$case_name" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        report = json.load(stream)
+except (OSError, ValueError):
+    sys.exit(1)
+if report.get("verdict") not in (2, 3) or report.get("completion") != "DETECTION_TERMINATED":
+    sys.exit(1)
+if sys.argv[2] == "malformed":
+    valid = (
+        report.get("status") == 26
+        and report.get("reason") == "PDF object-stream parsing did not complete"
+        and isinstance(report.get("skipped_operations"), int)
+        and report["skipped_operations"] > 0
+    )
+else:
+    valid = report.get("status") == 0 and report.get("skipped_operations") == 0
+sys.exit(0 if valid else 1)
+PY
+        then
+            result=fail
+        fi
     elif [ "$expect_outcome" = password ]; then
         if [ "$status" -ne 2 ] ||
             grep -E "$signature_name(\.UNOFFICIAL)? .*FOUND" "$log" >/dev/null 2>&1 ||
             grep -F ': OK' "$log" >/dev/null 2>&1 ||
             grep -F 'pdf_objstm_attach_file: retained ' "$log" >/dev/null 2>&1 ||
             grep -F 'pdf_find_and_parse_objs_in_objstm: Found object 5 0' "$log" >/dev/null 2>&1 ||
-            ! grep -F 'encrypted PDF found, user password is NOT empty, cannot decrypt!' "$log" >/dev/null 2>&1 ||
             ! grep -F 'pdf_find_and_extract_objs: encrypted pdf found, not decryptable' "$log" >/dev/null 2>&1 ||
-            ! grep -F 'PDF object-stream parsing did not complete' "$log" >/dev/null 2>&1; then
+            ! grep -F "$expected_incomplete" "$log" >/dev/null 2>&1; then
             result=fail
         fi
     elif [ "$expect_outcome" = unsupported ] || [ "$expect_outcome" = malformed ]; then
@@ -353,15 +390,15 @@ run_fixture()
             grep -F ': OK' "$log" >/dev/null 2>&1 ||
             grep -F 'pdf_objstm_attach_file: retained ' "$log" >/dev/null 2>&1 ||
             grep -F 'pdf_find_and_parse_objs_in_objstm: Found object 5 0' "$log" >/dev/null 2>&1 ||
-            ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
-            ! grep -F 'PDF object-stream parsing did not complete' "$log" >/dev/null 2>&1; then
+            ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
+            ! grep -F "$expected_incomplete" "$log" >/dev/null 2>&1; then
             result=fail
         fi
     else
         result=fail
     fi
     if [ "$expect_malformed" -eq 1 ] || [ "$expect_outcome" != detection ]; then
-        if ! grep -F 'PDF object-stream parsing did not complete' "$log" >/dev/null 2>&1; then
+        if ! grep -F "$expected_incomplete" "$log" >/dev/null 2>&1; then
             result=fail
         fi
     elif grep -F 'PDF object-stream parsing did not complete' "$log" >/dev/null 2>&1; then
@@ -372,12 +409,12 @@ run_fixture()
             if grep -F 'pdf_stream_decrypt_reader: decrypting RC4 stream in bounded windows' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
-                grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1; then
+                grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1; then
                 result=fail
             fi
             ;;
         rc4-r2)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 ! grep -F 'pdf_stream_decrypt_reader: decrypting RC4 stream in bounded windows' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
@@ -385,7 +422,7 @@ run_fixture()
             fi
             ;;
         aesv2-r4)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 ! grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting RC4 stream in bounded windows' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
@@ -393,7 +430,7 @@ run_fixture()
             fi
             ;;
         aesv3-r5)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 ! grep -F 'pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting RC4 stream in bounded windows' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
@@ -401,8 +438,8 @@ run_fixture()
             fi
             ;;
         rc4-r2-password|aesv2-r4-password|aesv3-r5-password)
-            if ! grep -F 'encrypted PDF found, user password is NOT empty, cannot decrypt!' "$log" >/dev/null 2>&1 ||
-                grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'pdf_find_and_extract_objs: encrypted pdf found, not decryptable' "$log" >/dev/null 2>&1 ||
+                grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting RC4 stream in bounded windows' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
@@ -410,21 +447,27 @@ run_fixture()
             fi
             ;;
         aesv2-unsupported)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
-                ! grep -F 'parse_enc_method: StdCF CFM: Bogus' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
+                ! grep -F 'parse_enc_method: StdCF CFM: /Bogus' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
                 result=fail
             fi
             ;;
         aesv2-unsupported-structural)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
-                grep -F 'parse_enc_method: StdCF CFM:' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
+                result=fail
+            fi
+            if [ "$case_name" = fault-scalar-cfm ]; then
+                if ! grep -F 'parse_enc_method: StdCF CFM: 42' "$log" >/dev/null 2>&1; then
+                    result=fail
+                fi
+            elif grep -F 'parse_enc_method: StdCF CFM:' "$log" >/dev/null 2>&1; then
                 result=fail
             fi
             ;;
         aesv2-malformed)
-            if ! grep -F 'encrypted PDF found, user password is empty, will attempt to decrypt' "$log" >/dev/null 2>&1 ||
+            if ! grep -F 'check_user_password: user password is empty' "$log" >/dev/null 2>&1 ||
                 ! grep -F 'pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks' "$log" >/dev/null 2>&1; then
                 result=fail
             fi

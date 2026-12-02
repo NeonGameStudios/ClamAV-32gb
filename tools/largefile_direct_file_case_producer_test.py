@@ -155,6 +155,69 @@ class DirectFileProducerTest(unittest.TestCase):
         self.assertEqual(len(records.read_text().splitlines()), 2)
         self.assertEqual(self.fixture.read_bytes(), b"independent direct fixture\n")
 
+    def prepare_limit_case(self, verdict: int = 0, status: int = 24) -> None:
+        # A small synthetic input exercises serialization only; release
+        # qualification still requires the actual materialized plus-one edge.
+        self.case_id = "clamscan:file:limit-edge"
+        oracle = json.loads(self.oracle_path.read_text())
+        oracle.update(
+            case_id=self.case_id, completion="LIMIT_INCOMPLETE", exit_code=2,
+            reason="Heuristics.Limits.Exceeded.MaxFileSize",
+        )
+        self.oracle_path.write_text(json.dumps(oracle) + "\n", encoding="utf-8")
+        result = self.limit_edge_command()
+        result.update(
+            exit_code=2,
+            oracle_sha256=hashlib.sha256(self.oracle_path.read_bytes()).hexdigest(),
+        )
+        self.command_path.write_text(json.dumps(result) + "\n", encoding="utf-8")
+        report_path = self.root / "scan-report.jsonl"
+        report = json.loads(report_path.read_text())
+        report.update(
+            status=status, verdict=verdict, completion="LIMIT_INCOMPLETE",
+            reason="Heuristics.Limits.Exceeded.MaxFileSize",
+            max_file_size=32 * 1024**3, logical_bytes=0, matcher_bytes=0,
+            files_scanned=0, parser_operations=0, detector_operations=0,
+            skipped_operations=1,
+        )
+        report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+        (self.root / "provenance/scan.log").write_text(
+            f"{self.fixture}: Exceeded max scan size ERROR\n"
+            "Scan incomplete: Heuristics.Limits.Exceeded.MaxFileSize\n",
+            encoding="utf-8",
+        )
+        resource_path = self.root / "provenance/acceptance-case-resources.tsv"
+        with resource_path.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        rows[0]["case_id"] = self.case_id
+        with resource_path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(
+                stream, fieldnames=resources.RESOURCE_HEADER,
+                delimiter="\t", lineterminator="\n",
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def test_limit_no_detection_verdict_is_serialized_as_incomplete(self):
+        self.prepare_limit_case()
+        records = self.produce()
+        with records.open(newline="", encoding="utf-8") as stream:
+            row = next(csv.DictReader(stream, delimiter="\t"))
+        self.assertEqual(row["exit_code"], "2")
+        self.assertEqual(row["verdict"], "INCOMPLETE")
+        self.assertEqual(row["completion"], "LIMIT_INCOMPLETE")
+        self.assertIn("rss<33554432", row["resource_phase"].split(";"))
+
+    def test_limit_detection_verdict_remains_contradictory(self):
+        self.prepare_limit_case(verdict=2)
+        with self.assertRaisesRegex(ValueError, "contradictory outcome"):
+            self.produce()
+
+    def test_limit_success_status_is_rejected(self):
+        self.prepare_limit_case(status=0)
+        with self.assertRaisesRegex(ValueError, "direct scan report contradicts its case"):
+            self.produce()
+
     def test_changed_oracle_rejected_before_record(self) -> None:
         oracle = json.loads(self.oracle_path.read_text())
         oracle["database_sha256"] = "0" * 64

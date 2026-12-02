@@ -46,6 +46,7 @@
 #include "dconf.h"
 #include "bytecode_priv.h"
 #include "hashtab.h"
+#include "matcher.h"
 #include "pdf.h"
 #include "pe.h"
 #include "clamav_rust.h"
@@ -94,10 +95,10 @@ void __wrap_cli_bytecode_context_destroy(struct cli_bc_ctx *ctx)
 }
 #endif
 
-static void runtest(const char *file, uint64_t expected, int fail, int nojit,
+static void runtest_mode(const char *file, uint64_t expected, int fail, int nojit,
                     const char *infile, struct cli_pe_hook_data *pedata,
                     struct cli_exe_section *sections, const char *expectedvirname,
-                    int testmode)
+                    int testmode, enum bytecode_mode requested_mode)
 {
     fmap_t *map = NULL;
     int rc;
@@ -155,13 +156,19 @@ static void runtest(const char *file, uint64_t expected, int fail, int nojit,
     ck_assert_msg(rc == CL_SUCCESS, "cli_bytecode_load failed");
     fclose(f);
 
+    engine->bytecode_mode = requested_mode;
     if (testmode && have_clamjit())
         engine->bytecode_mode = CL_BYTECODE_MODE_TEST;
 
     rc = cli_bytecode_prepare2(engine, &bcs, BYTECODE_ENGINE_MASK);
     ck_assert_msg(rc == CL_SUCCESS, "cli_bytecode_prepare failed");
 
-    if (have_clamjit() && !nojit && !testmode) {
+    if (testmode && have_clamjit())
+        ck_assert_int_eq(engine->bytecode_mode, CL_BYTECODE_MODE_TEST);
+    if (requested_mode == CL_BYTECODE_MODE_INTERPRETER) {
+        ck_assert_int_eq(engine->bytecode_mode, CL_BYTECODE_MODE_INTERPRETER);
+        ck_assert_msg(bc.state == bc_interp, "forced interpreter was not preserved");
+    } else if (have_clamjit() && !nojit && !testmode) {
         ck_assert_msg(bc.state == bc_jit, "preparing for JIT failed");
     }
 
@@ -212,6 +219,24 @@ static void runtest(const char *file, uint64_t expected, int fail, int nojit,
     if (fdin >= 0)
         close(fdin);
 }
+
+static void runtest(const char *file, uint64_t expected, int fail, int nojit,
+                    const char *infile, struct cli_pe_hook_data *pedata,
+                    struct cli_exe_section *sections, const char *expectedvirname,
+                    int testmode)
+{
+    runtest_mode(file, expected, fail, nojit, infile, pedata, sections,
+                 expectedvirname, testmode, CL_BYTECODE_MODE_AUTO);
+}
+
+START_TEST(test_bytecode_prepare_preserves_forced_interpreter)
+{
+    cl_init(CL_INIT_DEFAULT);
+    runtest_mode("input" PATHSEP "bytecode_sigs" PATHSEP "retmagic.cbc",
+                 0x1234f00d, CL_SUCCESS, 0, NULL, NULL, NULL, NULL, 0,
+                 CL_BYTECODE_MODE_INTERPRETER);
+}
+END_TEST
 
 START_TEST(test_retmagic_jit)
 {
@@ -2031,8 +2056,133 @@ START_TEST(test_bytecode_lsig_rejects_invalid_dispatch_arguments)
     /* Invalid dispatch metadata must be rejected before all_bcs[bc_idx - 1]
      * can perform pointer arithmetic on a null or out-of-range base. */
     ck_assert_int_eq(cli_bytecode_run(NULL, NULL, NULL), CL_ENULLARG);
-    ck_assert_int_eq(cli_bytecode_runlsig(&cctx, NULL, NULL, 0, NULL, NULL, NULL), CL_ENULLARG);
-    ck_assert_int_eq(cli_bytecode_runlsig(&cctx, NULL, &bcs, 0, NULL, NULL, NULL), CL_ENULLARG);
+    ck_assert_int_eq(cli_bytecode_runlsig(&cctx, NULL, NULL, 0, NULL, NULL, NULL, CLI_OFF_NONE64), CL_ENULLARG);
+    ck_assert_int_eq(cli_bytecode_runlsig(&cctx, NULL, &bcs, 0, NULL, NULL, NULL, CLI_OFF_NONE64), CL_ENULLARG);
+}
+END_TEST
+
+START_TEST(test_bytecode_lsig_alert_anchor_reporting)
+{
+    static const unsigned char bytes[64] = {0};
+    static const struct {
+        const char *expression;
+        uint32_t count;
+        uint64_t first;
+        uint64_t last;
+        bool has_anchor;
+        bool detects;
+    } cases[] = {
+        {"0",   1, 11,             11,             true,  true},
+        {"0|1", 1, 11,             11,             false, true},
+        {"0",   2, 11,             25,             false, true},
+        {"0",   1, CLI_OFF_NONE64, CLI_OFF_NONE64, false, true},
+        {"0",   1, sizeof(bytes),  sizeof(bytes),  false, true},
+        {"0",   1, 11,             11,             true,  false},
+    };
+    const char *fixture = cases[_i].detects
+        ? "input" PATHSEP "bytecode_sigs" PATHSEP "Clamav-Unit-Test-Signature.cbc"
+        : "input" PATHSEP "bytecode_sigs" PATHSEP "retmagic.cbc";
+    struct cl_engine *engine;
+    struct cli_all_bc bcs;
+    struct cli_bc bc;
+    struct cl_scan_options options;
+    cli_scan_layer_t layer;
+    cli_ctx cctx;
+    cl_scan_report_t *report = NULL;
+    fmap_t *map;
+    FILE *input;
+    int fd;
+    uint32_t counts[64] = {0};
+    uint64_t first[64], last[64];
+    uint64_t alert_anchor = CLI_OFF_NONE64;
+    uint64_t alert_offset = 0;
+    bool present = true;
+    const char *last_alert;
+    cl_error_t ret;
+    unsigned i;
+
+    ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
+    memset(&bcs, 0, sizeof(bcs));
+    memset(&bc, 0, sizeof(bc));
+    memset(&options, 0, sizeof(options));
+    memset(&layer, 0, sizeof(layer));
+    memset(&cctx, 0, sizeof(cctx));
+    engine = cl_engine_new();
+    ck_assert_ptr_nonnull(engine);
+    ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
+
+    /* Use unmodified compiled fixtures through the real interpreter and
+     * runlsig reporting path; no linker wrapping or format-header mutation. */
+    fd = open_testfile(fixture, O_RDONLY);
+    ck_assert_int_ge(fd, 0);
+    input = fdopen(fd, "r");
+    ck_assert_ptr_nonnull(input);
+    ck_assert_int_eq(cli_bytecode_load(&bc, input, NULL, 1, 0), CL_SUCCESS);
+    ck_assert_int_eq(fclose(input), 0);
+    ck_assert_int_eq(bc.state, bc_loaded);
+    bcs.all_bcs = &bc;
+    bcs.count = 1;
+    engine->bytecode_mode = CL_BYTECODE_MODE_INTERPRETER;
+    ck_assert_int_eq(cli_bytecode_prepare2(engine, &bcs, BYTECODE_ENGINE_MASK), CL_SUCCESS);
+    ck_assert_int_eq(bc.state, bc_interp);
+
+    map = cl_fmap_open_memory(bytes, sizeof(bytes));
+    ck_assert_ptr_nonnull(map);
+    layer.fmap = map;
+    cctx.engine = engine;
+    cctx.dconf = engine->dconf;
+    cctx.options = &options;
+    cctx.fmap = map;
+    cctx.recursion_stack = &layer;
+    cctx.recursion_stack_size = 1;
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    cctx.report = report;
+
+    for (i = 0; i < 64; i++)
+        first[i] = last[i] = CLI_OFF_NONE64;
+    counts[0] = cases[_i].count;
+    first[0] = cases[_i].first;
+    last[0] = cases[_i].last;
+    ck_assert_int_eq(cli_lsig_unique_alert_anchor(cases[_i].expression, 2, 1,
+                                                  counts, first, last, map->len,
+                                                  &alert_anchor),
+                     cases[_i].has_anchor);
+    /* Also check runlsig's own range guard with an invalid supplied anchor. */
+    if (_i == 4)
+        alert_anchor = map->len;
+
+    cli_scan_report_note_match_offset(report, 7);
+    ret = cli_bytecode_runlsig(&cctx, NULL, &bcs, 1, counts, first, map, alert_anchor);
+    ck_assert_int_eq(ret, cases[_i].detects ? CL_VIRUS : CL_SUCCESS);
+    ck_assert(!cctx.scan_incomplete);
+    last_alert = cli_get_last_virus(&cctx);
+    if (cases[_i].detects) {
+        ck_assert_ptr_nonnull(last_alert);
+        ck_assert_str_eq(last_alert, "BC.Clamav-Unit-Test-Signature");
+        ck_assert(!cli_scan_report_take_match_offset(report, &alert_offset));
+    } else {
+        /* Clearing belongs only to the successful detection boundary. */
+        ck_assert_ptr_null(last_alert);
+        ck_assert(cli_scan_report_take_match_offset(report, &alert_offset));
+        ck_assert_uint_eq(alert_offset, 7);
+    }
+    cli_scan_report_finish(report, &cctx, ret,
+                           cases[_i].detects ? CL_VERDICT_STRONG_INDICATOR
+                                            : CL_VERDICT_NOTHING_FOUND,
+                           last_alert);
+    ck_assert_int_eq(cl_scan_report_get_last_alert_offset(report, &alert_offset,
+                                                          &present), CL_SUCCESS);
+    ck_assert_int_eq(present, cases[_i].detects && cases[_i].has_anchor);
+    if (present)
+        ck_assert_uint_eq(alert_offset, 11);
+
+    if (layer.evidence)
+        evidence_free(layer.evidence);
+    cl_scan_report_free(report);
+    cl_fmap_close(map);
+    cli_bytecode_destroy(&bc);
+    cli_bytecode_done(&bcs);
+    cl_engine_free(engine);
 }
 END_TEST
 
@@ -2083,7 +2233,7 @@ START_TEST(test_bytecode_lsig_execution_failure_is_fail_visible)
     /* A loaded, unprepared bytecode entry makes cli_bytecode_run return an
      * execution error. That required logical matcher failure must not become
      * a clean result. */
-    ret = cli_bytecode_runlsig(&cctx, NULL, &bcs, 1, lsigcnt, lsigoff, map);
+    ret = cli_bytecode_runlsig(&cctx, NULL, &bcs, 1, lsigcnt, lsigoff, map, CLI_OFF_NONE64);
     ck_assert_int_eq(ret, CL_EARG);
     ck_assert(cctx.scan_incomplete);
     ck_assert(map->dont_cache_flag);
@@ -2093,7 +2243,7 @@ START_TEST(test_bytecode_lsig_execution_failure_is_fail_visible)
     cctx.scan_incomplete = false;
     map->dont_cache_flag  = false;
     bc.state               = bc_disabled;
-    ret = cli_bytecode_runlsig(&cctx, NULL, &bcs, 1, lsigcnt, lsigoff, map);
+    ret = cli_bytecode_runlsig(&cctx, NULL, &bcs, 1, lsigcnt, lsigoff, map, CLI_OFF_NONE64);
     ck_assert_int_eq(ret, CL_EBYTECODE);
     ck_assert(cctx.scan_incomplete);
     ck_assert(map->dont_cache_flag);
@@ -2495,6 +2645,7 @@ Suite *test_bytecode_suite(void)
     tcase_set_timeout(tc_cli_loader, 20);
     tcase_set_timeout(tc_cli_valid_loader, 20);
     tcase_add_test(tc_cli_arith, test_retmagic_jit);
+    tcase_add_test(tc_cli_arith, test_bytecode_prepare_preserves_forced_interpreter);
     tcase_add_test(tc_cli_arith, test_arith_jit);
     tcase_add_test(tc_cli_arith, test_apicalls_jit);
     tcase_add_test(tc_cli_arith, test_apicalls2_jit);
@@ -2547,6 +2698,7 @@ Suite *test_bytecode_suite(void)
     tcase_add_test(tc_cli_arith, test_bytecode_large_map_hook_gates_only_applicable_bytecode);
     tcase_add_test(tc_cli_arith, test_bytecode_v1_offset_overflow_continues_to_v2_hook);
     tcase_add_test(tc_cli_arith, test_bytecode_lsig_rejects_invalid_dispatch_arguments);
+    tcase_add_loop_test(tc_cli_arith, test_bytecode_lsig_alert_anchor_reporting, 0, 6);
     tcase_add_test(tc_cli_arith, test_bytecode_lsig_execution_failure_is_fail_visible);
     tcase_add_test(tc_cli_arith, test_bytecode_timeout_respects_scan_deadline);
     tcase_add_loop_test(tc_cli_read, test_bytecode_buffer_pipe_initializes_map_ownership, 0, 3);

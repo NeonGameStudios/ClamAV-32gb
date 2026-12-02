@@ -401,9 +401,10 @@ cl_error_t pdf_objstm_attach_file(struct pdf_struct *pdf,
 
     objstm->parse_status = pdf_find_and_parse_objs_in_objstm(pdf, objstm);
     if (objstm->parse_status != CL_SUCCESS) {
-        cli_mark_scan_incomplete(
-            pdf->ctx,
-            "PDF object-stream parsing did not complete");
+        cli_mark_scan_incomplete(pdf->ctx,
+                                 (objstm->parse_status == CL_EFORMAT || objstm->parse_status == CL_EPARSE)
+                                     ? "PDF object-stream malformed: parsing did not complete"
+                                     : "PDF object-stream parsing did not complete");
     }
     pdf_objstm_release_range(objstm, 0, objstm->streambuf_len);
     return CL_SUCCESS;
@@ -1536,8 +1537,23 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     if ((bytes_remaining > 0) && (*index == ' ')) {
         unsigned long genid;
 
-        index++;
-        bytes_remaining--;
+        do {
+            index++;
+            bytes_remaining--;
+        } while (bytes_remaining > 0 &&
+                 (*index == ' ' || *index == '\t' || *index == '\r' ||
+                  *index == '\n' || *index == '\f' || *index == '\0'));
+
+        /* A direct /Length can be followed by another key or the end of the
+         * dictionary. Do not interpret that separator as an indirect genid. */
+        if (bytes_remaining == 0 || *index == '/' || *index == '>' ||
+            *index == ']')
+            goto limit_length;
+
+        if (!isdigit((unsigned char)*index)) {
+            cli_dbgmsg("find_length: invalid token after object length or objid\n");
+            return 0;
+        }
 
         if (CL_SUCCESS != cli_strntol_wrap(index, bytes_remaining, 0, 10, &temp_long)) {
             cli_dbgmsg("find_length: failed to parse object genid\n");
@@ -1626,6 +1642,7 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
         }
     }
 
+limit_length:
     /* limit length */
     if ((size_t)(obj_start - pdf->map) + length + 5 > pdf->size)
         length = pdf->size - (obj_start - pdf->map) - 5;
@@ -2201,9 +2218,9 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
         size_t dict_size;
         int dict_len; /* Legacy dictionary helpers use an int length. */
 
-        const char *pstr;
         struct objstm_struct *objstm = NULL;
         int xref                     = 0;
+        bool is_objstm              = false;
 
         if (obj->stream == NULL || obj->stream < start) {
             cli_mark_scan_incomplete(pdf->ctx, "PDF stream dictionary bounds are invalid");
@@ -2329,6 +2346,12 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
 
             for (node = stream_dict->nodes; node != NULL; node = node->next) {
                 if (node->key != NULL &&
+                    pdf_name_equals(node->key, "Type") &&
+                    node->type == PDF_DICT_STRING &&
+                    pdf_name_equals((const char *)node->value, "ObjStm")) {
+                    is_objstm = true;
+                }
+                if (node->key != NULL &&
                     strcmp(node->key, "/DecodeParms") == 0) {
                     if (decodeparms_node != NULL) {
                         cli_mark_scan_incomplete(
@@ -2379,7 +2402,9 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
          * Go back to the start of the dictionary and check to see if the stream
          * is an object stream. If so, collect the relevant info.
          */
-        if (NULL != (pstr = pdf_getdict(pdf, start, &dict_len, "/Type/ObjStm"))) {
+        /* The parsed dictionary recognizes both `/Type /ObjStm` and the
+         * whitespace-free `/Type/ObjStm` form as separate name tokens. */
+        if (is_objstm) {
             int objstm_first  = -1;
             int objstm_length = -1;
             int objstm_n      = -1;
@@ -2495,7 +2520,10 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
             bytesleft -= q2 - q + 11;
             q = q2 + 11;
 
-            js = pdf_readstring(pdf, q, bytesleft, "/JS", NULL, &q2, !(pdf->flags & (1 << DECRYPTABLE_PDF)));
+            /* Object-stream strings are plaintext after the stream is
+             * decrypted, so use the ordinary unencrypted-string path. */
+            js = pdf_readstring(pdf, q, bytesleft, "/JS", NULL, &q2,
+                                obj->objstm != NULL || !(pdf->flags & (1 << DECRYPTABLE_PDF)));
             bytesleft -= q2 - q;
             q = q2;
 
@@ -2503,7 +2531,10 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
                 char *decrypted = NULL;
                 const char *out = js;
                 js_len          = strlen(js);
-                if (pdf->flags & (1 << DECRYPTABLE_PDF)) {
+                /* Strings inside an object stream are already decrypted with
+                 * that stream. Decrypting them again corrupts embedded script
+                 * bytes (PDF 1.7, object-stream encryption rule). */
+                if ((pdf->flags & (1 << DECRYPTABLE_PDF)) && obj->objstm == NULL) {
                     cli_dbgmsg("pdf_extract_obj: encrypted string\n");
                     decrypted = decrypt_any(pdf, obj->id, js, &js_len, pdf->enc_method_string);
 
@@ -3301,6 +3332,10 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
 static const char *pdf_getdict(struct pdf_struct *pdf, const char *q0, int *len, const char *key)
 {
     const char *q;
+    const char *search_start;
+    const char *end;
+    size_t search_len;
+    size_t key_len;
     cl_error_t search_status;
 
     if (*len <= 0) {
@@ -3311,14 +3346,27 @@ static const char *pdf_getdict(struct pdf_struct *pdf, const char *q0, int *len,
     if (!q0)
         return NULL;
 
-    /* find the key */
-    if (pdf != NULL)
-        q = pdf_memstr_deadline(pdf, q0, *len, key, strlen(key), &search_status);
-    else
-        q = cli_memstr(q0, *len, key, strlen(key));
-    if (pdf != NULL && CL_ETIMEOUT == search_status) {
-        cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary key search reached the configured time limit");
-        return NULL;
+    /* A shorter name must not match a longer one (for example /P in /Perms). */
+    end          = q0 + *len;
+    search_start = q0;
+    search_len   = (size_t)*len;
+    key_len      = strlen(key);
+    for (;;) {
+        if (pdf != NULL)
+            q = pdf_memstr_deadline(pdf, search_start, search_len, key, key_len, &search_status);
+        else
+            q = cli_memstr(search_start, search_len, key, key_len);
+        if (pdf != NULL && CL_ETIMEOUT == search_status) {
+            cli_mark_scan_incomplete(pdf->ctx, "PDF dictionary key search reached the configured time limit");
+            return NULL;
+        }
+        if (q == NULL)
+            break;
+        search_start = q + key_len;
+        if (search_start == end || isspace((unsigned char)*search_start) ||
+            strchr("/<>[]()%", (unsigned char)*search_start) != NULL)
+            break;
+        search_len = (size_t)(end - search_start);
     }
     if (!q) {
         cli_dbgmsg("pdf_getdict: %s not found in dict\n", key);

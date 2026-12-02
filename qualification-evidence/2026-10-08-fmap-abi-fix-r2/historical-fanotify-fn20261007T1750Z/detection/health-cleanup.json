@@ -1,0 +1,36 @@
+{
+  "cleanup": {
+    "actor": {
+      "alive_after_cleanup": false,
+      "exit_code": null,
+      "started": false
+    },
+    "clamd": {
+      "alive_after_cleanup": false,
+      "exit_code": 0,
+      "name": "clamd",
+      "started": true
+    },
+    "clamonacc": {
+      "alive_after_cleanup": false,
+      "exit_code": 0,
+      "name": "clamonacc",
+      "started": true
+    },
+    "complete": true,
+    "observer": {
+      "alive_after_cleanup": false,
+      "exit_code": 0,
+      "name": "fanotify observer",
+      "started": true
+    },
+    "pid_absent": true,
+    "socket_absent": true
+  },
+  "health": {
+    "clamd_pre_cleanup_pong": true,
+    "clamd_startup_pong": true,
+    "clamonacc_alive_before_actor": true,
+    "observer_ready": true
+  }
+}

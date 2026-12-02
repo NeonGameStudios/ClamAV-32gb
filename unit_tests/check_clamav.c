@@ -62,7 +62,9 @@
 #include "rtf.h"
 #include "swf.h"
 #include "tnef.h"
+#define UNZIP_STREAM_PRIVATE
 #include "unzip.h"
+#undef UNZIP_STREAM_PRIVATE
 #include "hwp.h"
 #include "ole2_extract.h"
 #include "vba_extract.h"
@@ -84,7 +86,7 @@
 #include "unsp.h"
 #include "yc.h"
 #include "wwunpack.h"
-#include "elf.h"
+#include "clamav_elf.h"
 #include "dmg.h"
 #include "adc.h"
 #include "egg.h"
@@ -170,10 +172,20 @@ xmlTextReaderPtr __wrap_xmlReaderForIO(xmlInputReadCallback ioread,
 
 #ifdef CLAMAV_TEST_JS_IO_WRAP
 extern int clamav_test_fail_write;
+extern int clamav_test_corrupt_write;
+extern int clamav_test_corrupt_write_succeeded;
 extern int clamav_test_fail_close;
+extern int clamav_test_close_tag_fd, clamav_test_close_reuse_source_fd;
+extern int clamav_test_close_tag_calls, clamav_test_close_reuse_failed;
+extern int clamav_test_close_inode_enabled, clamav_test_close_inode_calls;
+extern dev_t clamav_test_close_device;
+extern ino_t clamav_test_close_inode;
 extern int clamav_test_fail_fclose;
 extern int clamav_test_fail_ferror;
 extern int clamav_test_fail_fgets;
+extern void clamav_test_zip_swap_begin(FILE *stream, int fault_call, int fault_kind,
+                                       int fail_close, int fail_open);
+extern void clamav_test_zip_swap_end(int observations[8]);
 extern int clamav_test_fail_fread;
 extern size_t __real_cli_readn(int fd, void *buff, size_t count);
 extern int clamav_test_fail_update_hash, clamav_test_fail_finish_hash;
@@ -185,6 +197,8 @@ extern int clamav_test_fail_readdir;
 extern int clamav_test_fail_stat;
 extern int clamav_test_short_write;
 extern size_t clamav_test_short_write_count;
+extern void (*clamav_test_zip_write_observer)(int fd, size_t requested,
+                                              size_t written, int after);
 extern int __real_inflateInit_(z_streamp strm, const char *version, int stream_size);
 extern int __real_inflateInit2_(z_streamp strm, int windowBits, const char *version, int stream_size);
 extern int __real_inflateReset(z_streamp strm);
@@ -2452,6 +2466,204 @@ START_TEST(test_mhtml_large_body_uses_streaming_spool)
 }
 END_TEST
 
+START_TEST(test_mhtml_body_spool_is_removed_when_keep_temp_is_off)
+{
+    static const char header[] =
+        "From: sender@example.com\n"
+        "Date: Thu, 01 Jan 1970 00:00:00 +0000\n"
+        "MIME-Version: 1.0\n"
+        "Content-Type: multipart/related; boundary=mhtml-cleanup\n"
+        "\n"
+        "--mhtml-cleanup\n"
+        "Content-Type: text/html; charset=UTF-8\n"
+        "Content-Location: https://example.invalid/root.html\n"
+        "\n"
+        "<html><body>\n";
+    static const char trailer[] = "\n</body></html>\n--mhtml-cleanup--\n";
+    const size_t body_len = 65536U;
+    const size_t fixture_len = sizeof(header) - 1U + body_len + sizeof(trailer) - 1U;
+    struct cl_scan_options options = {0};
+    cl_scan_report_t *report = NULL;
+    cl_scan_completion_t completion;
+    cl_verdict_t verdict = CL_VERDICT_NOTHING_FOUND;
+    cl_error_t status, report_status;
+    const char *last_alert = NULL;
+    uint64_t scanned = 0;
+    char *fixture, *scan_tmpdir, *file_type = NULL;
+    fmap_t *map;
+    DIR *dir;
+    struct dirent *entry;
+
+    fixture = malloc(fixture_len);
+    ck_assert_ptr_nonnull(fixture);
+    memcpy(fixture, header, sizeof(header) - 1U);
+    memset(fixture + sizeof(header) - 1U, 'M', body_len);
+    fixture[sizeof(header) - 1U + body_len - 1U] = '\n';
+    memcpy(fixture + sizeof(header) - 1U + body_len, trailer, sizeof(trailer) - 1U);
+
+    scan_tmpdir = cli_gentemp(tmpdir);
+    ck_assert_ptr_nonnull(scan_tmpdir);
+    ck_assert_int_eq(mkdir(scan_tmpdir, 0700), 0);
+    ck_assert_int_eq(cl_engine_set_str(g_engine, CL_ENGINE_TMPDIR, scan_tmpdir), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_KEEPTMP, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_TMPDIR_RECURSION, 0), CL_SUCCESS);
+
+    map = cl_fmap_open_memory(fixture, fixture_len);
+    ck_assert_ptr_nonnull(map);
+    options.parse = CL_SCAN_PARSE_MAIL | CL_SCAN_PARSE_HTML;
+    status = cl_scanmap_ex2(map, "mhtml-spool-cleanup.mht", &verdict, &last_alert,
+                            &scanned, g_engine, &options, NULL, NULL, NULL, NULL,
+                            NULL, &file_type, &report);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+    ck_assert_ptr_null(last_alert);
+    ck_assert_str_eq(file_type, "CL_TYPE_MAIL");
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(cl_scan_report_get_status(report, &report_status), CL_SUCCESS);
+    ck_assert_int_eq(report_status, CL_SUCCESS);
+    ck_assert_int_eq(cl_scan_report_get_completion(report, &completion), CL_SUCCESS);
+    ck_assert_int_eq(completion, CL_SCAN_COMPLETION_COMPLETE);
+    ck_assert_uint_gt(scanned, fixture_len);
+    ck_assert_msg(scanned < fixture_len * 5U,
+                  "mail body spool was scanned again as a saved attachment: %llu bytes",
+                  (unsigned long long)scanned);
+
+    dir = opendir(scan_tmpdir);
+    ck_assert_ptr_nonnull(dir);
+    while ((entry = readdir(dir)) != NULL) {
+        ck_assert_msg(strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0,
+                      "mail scan retained temporary entry: %s", entry->d_name);
+    }
+    ck_assert_int_eq(closedir(dir), 0);
+
+    cl_scan_report_free(report);
+    cl_fmap_close(map);
+    free(file_type);
+    free(fixture);
+    ck_assert_int_eq(cl_engine_set_str(g_engine, CL_ENGINE_TMPDIR, tmpdir), CL_SUCCESS);
+    free(scan_tmpdir);
+}
+END_TEST
+
+START_TEST(test_multipart_mail_spools_stay_owned_across_nested_scans)
+{
+    static const char header[] =
+        "From: sender@example.com\n"
+        "MIME-Version: 1.0\n"
+        "Content-Type: multipart/mixed; boundary=nested-spool\n\n"
+        "--nested-spool\nContent-Type: text/plain\n\n";
+    static const char middle[] = "\n--nested-spool\nContent-Type: text/plain\n\n";
+    static const char trailer[] = "\n--nested-spool--\n";
+    const size_t body_len = 65536U;
+    const size_t fixture_len = sizeof(header) - 1U + body_len +
+                               sizeof(middle) - 1U + body_len + sizeof(trailer) - 1U;
+    struct cl_scan_options options = {0};
+    cl_scan_report_t *report = NULL;
+    cl_scan_completion_t completion;
+    cl_verdict_t verdict = CL_VERDICT_NOTHING_FOUND;
+    cl_error_t status, report_status;
+    const char *last_alert = NULL;
+    uint64_t scanned = 0;
+    char *fixture, *scan_tmpdir, *file_type = NULL;
+    char layer_path[PATH_MAX], child_path[PATH_MAX];
+    fmap_t *map;
+    DIR *top, *layer;
+    struct dirent *entry, *child;
+    struct stat metadata;
+    size_t at = 0;
+    unsigned layer_count = 0, spool_dirs = 0, direct_files = 0;
+
+    fixture = malloc(fixture_len);
+    ck_assert_ptr_nonnull(fixture);
+    memcpy(fixture + at, header, sizeof(header) - 1U);
+    at += sizeof(header) - 1U;
+    memset(fixture + at, 'A', body_len - 1U);
+    fixture[at + body_len - 1U] = '\n';
+    at += body_len;
+    memcpy(fixture + at, middle, sizeof(middle) - 1U);
+    at += sizeof(middle) - 1U;
+    memset(fixture + at, 'B', body_len - 1U);
+    fixture[at + body_len - 1U] = '\n';
+    at += body_len;
+    memcpy(fixture + at, trailer, sizeof(trailer) - 1U);
+    at += sizeof(trailer) - 1U;
+    ck_assert_uint_eq(at, fixture_len);
+
+    scan_tmpdir = cli_gentemp(tmpdir);
+    ck_assert_ptr_nonnull(scan_tmpdir);
+    ck_assert_int_eq(mkdir(scan_tmpdir, 0700), 0);
+    ck_assert_int_eq(cl_engine_set_str(g_engine, CL_ENGINE_TMPDIR, scan_tmpdir), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_KEEPTMP, 1), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_TMPDIR_RECURSION, 1), CL_SUCCESS);
+
+    map = cl_fmap_open_memory(fixture, fixture_len);
+    ck_assert_ptr_nonnull(map);
+    options.parse = CL_SCAN_PARSE_MAIL | CL_SCAN_PARSE_HTML;
+    status = cl_scanmap_ex2(map, "multipart-spool-probe.eml", &verdict, &last_alert,
+                            &scanned, g_engine, &options, NULL, NULL, NULL, NULL,
+                            NULL, &file_type, &report);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+    ck_assert_ptr_null(last_alert);
+    ck_assert_str_eq(file_type, "CL_TYPE_MAIL");
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(cl_scan_report_get_status(report, &report_status), CL_SUCCESS);
+    ck_assert_int_eq(report_status, CL_SUCCESS);
+    ck_assert_int_eq(cl_scan_report_get_completion(report, &completion), CL_SUCCESS);
+    ck_assert_int_eq(completion, CL_SCAN_COMPLETION_COMPLETE);
+    ck_assert_uint_gt(scanned, fixture_len);
+    ck_assert_msg(scanned < fixture_len * 5U,
+                  "mail body spool was scanned again: %llu bytes",
+                  (unsigned long long)scanned);
+
+    /* Keep-temp reveals ownership before scan-level cleanup can hide a
+     * misplaced spool. A nested part scan must not leave a body spool as a
+     * regular file directly in the parent mail layer's directory. */
+    top = opendir(scan_tmpdir);
+    ck_assert_ptr_nonnull(top);
+    while ((entry = readdir(top)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        ck_assert_int_lt(snprintf(layer_path, sizeof(layer_path), "%s/%s",
+                                  scan_tmpdir, entry->d_name), (int)sizeof(layer_path));
+        ck_assert_int_eq(lstat(layer_path, &metadata), 0);
+        ck_assert_msg(S_ISDIR(metadata.st_mode), "unexpected mail scan entry: %s", layer_path);
+        layer_count++;
+        layer = opendir(layer_path);
+        ck_assert_ptr_nonnull(layer);
+        while ((child = readdir(layer)) != NULL) {
+            if (strcmp(child->d_name, ".") == 0 || strcmp(child->d_name, "..") == 0)
+                continue;
+            ck_assert_int_lt(snprintf(child_path, sizeof(child_path), "%s/%s",
+                                      layer_path, child->d_name), (int)sizeof(child_path));
+            ck_assert_int_eq(lstat(child_path, &metadata), 0);
+            if (S_ISREG(metadata.st_mode))
+                direct_files++;
+            if (S_ISDIR(metadata.st_mode) && strstr(child->d_name, "mail-spool") != NULL)
+                spool_dirs++;
+        }
+        ck_assert_int_eq(closedir(layer), 0);
+    }
+    ck_assert_int_eq(closedir(top), 0);
+
+    cl_scan_report_free(report);
+    cl_fmap_close(map);
+    free(file_type);
+    free(fixture);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_KEEPTMP, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(g_engine, CL_ENGINE_TMPDIR_RECURSION, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_str(g_engine, CL_ENGINE_TMPDIR, tmpdir), CL_SUCCESS);
+    ck_assert_int_eq(cli_rmdirs(scan_tmpdir), 0);
+    free(scan_tmpdir);
+
+    ck_assert_uint_eq(layer_count, 1);
+    ck_assert_uint_eq(spool_dirs, 1);
+    ck_assert_msg(direct_files == 0,
+                  "nested mail scan retained %u body spool(s) outside mail-spool",
+                  direct_files);
+}
+END_TEST
+
 START_TEST(test_mbox_large_body_uses_streaming_spool)
 {
     char *path = create_materialization_limit_fixture(1);
@@ -2613,6 +2825,319 @@ START_TEST(test_metadata_json_output_failures_are_fail_visible)
 }
 END_TEST
 #endif
+
+START_TEST(test_required_private_cleanup_report_preserves_detections)
+{
+    static const struct {
+        cl_error_t status;
+        cl_verdict_t verdict;
+    } cases[] = {
+        {CL_VIRUS, CL_VERDICT_STRONG_INDICATOR},
+        {CL_SUCCESS, CL_VERDICT_STRONG_INDICATOR},
+        {CL_SUCCESS, CL_VERDICT_POTENTIALLY_UNWANTED}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cl_scan_report_t *report = NULL;
+        char *json = NULL;
+        ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+        cli_scan_report_finish(report, NULL, cases[i].status, cases[i].verdict, "Test.Private.Detected");
+        cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "required private descriptor close failed");
+        ck_assert_int_eq(report->status, cases[i].status);
+        ck_assert_int_eq(report->verdict, cases[i].verdict);
+        ck_assert_str_eq(report->last_alert, "Test.Private.Detected");
+        ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+        ck_assert_uint_eq(report->metrics.skipped_operations, 1);
+        ck_assert_int_eq(cl_scan_report_to_json(report, &json), CL_SUCCESS);
+        ck_assert_ptr_nonnull(strstr(json, "\"completion\":\"RESOURCE_FAILURE\""));
+        ck_assert_ptr_nonnull(strstr(json, "Test.Private.Detected"));
+        ck_assert_ptr_nonnull(strstr(json, "required private descriptor close failed"));
+        free(json);
+        cl_scan_report_free(report);
+    }
+}
+END_TEST
+
+START_TEST(test_required_private_cleanup_report_merge_preserves_alert)
+{
+    unsigned int order, kind;
+    for (order = 0; order < 2; order++) {
+        for (kind = 0; kind < 3; kind++) {
+            cl_scan_report_t *aggregate = NULL, *failure = NULL, *detected = NULL;
+            cl_verdict_t verdict = kind == 2 ? CL_VERDICT_POTENTIALLY_UNWANTED : CL_VERDICT_STRONG_INDICATOR;
+            cl_error_t status = kind == 0 ? CL_VIRUS : CL_SUCCESS;
+            ck_assert_int_eq(cli_scan_report_create(&aggregate, NULL), CL_SUCCESS);
+            ck_assert_int_eq(cli_scan_report_create(&failure, NULL), CL_SUCCESS);
+            ck_assert_int_eq(cli_scan_report_create(&detected, NULL), CL_SUCCESS);
+            cli_scan_report_finish(failure, NULL, CL_EREAD, CL_VERDICT_NOTHING_FOUND, NULL);
+            cli_scan_report_finish(detected, NULL, status, verdict, "Test.Private.Aggregated");
+            detected->last_alert_offset = 12345;
+            detected->last_alert_offset_valid = true;
+            cli_scan_report_note_required_cleanup_failure(detected, CL_EREAD, "private close failed");
+            cli_scan_report_merge(aggregate, order ? detected : failure);
+            cli_scan_report_merge(aggregate, order ? failure : detected);
+            ck_assert_int_eq(aggregate->verdict, verdict);
+            ck_assert_str_eq(aggregate->last_alert, "Test.Private.Aggregated");
+            ck_assert(aggregate->last_alert_offset_valid);
+            ck_assert(aggregate->last_alert_offset == 12345);
+            ck_assert_int_eq(aggregate->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+            ck_assert_uint_eq(aggregate->metrics.skipped_operations, 1);
+            cl_scan_report_free(aggregate);
+            cl_scan_report_free(failure);
+            cl_scan_report_free(detected);
+        }
+    }
+}
+END_TEST
+
+START_TEST(test_required_private_cleanup_report_clean_and_existing_failure)
+{
+    cl_scan_report_t *report = NULL;
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    cli_scan_report_finish(report, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "private teardown is pending");
+    ck_assert_int_eq(report->status, CL_EREAD);
+    ck_assert_int_eq(report->verdict, CL_VERDICT_NOTHING_FOUND);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 1);
+    report->status = CL_EMEM;
+    cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "second cleanup failure");
+    ck_assert_int_eq(report->status, CL_EMEM);
+    ck_assert_str_eq(report->reason, "private teardown is pending");
+    ck_assert_uint_eq(report->metrics.skipped_operations, 2);
+    report->metrics.skipped_operations = UINT64_MAX;
+    cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "third cleanup failure");
+    ck_assert(report->metrics.skipped_operations == UINT64_MAX);
+    cl_scan_report_free(report);
+    cli_scan_report_note_required_cleanup_failure(NULL, CL_EREAD, "no report");
+}
+END_TEST
+
+START_TEST(test_required_private_cleanup_report_noop_and_legacy_contract)
+{
+    cl_scan_report_t *report = NULL;
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    cli_scan_report_finish(report, NULL, CL_VIRUS, CL_VERDICT_STRONG_INDICATOR, "Test.Legacy.Detection");
+    cli_scan_report_note_required_cleanup_failure(report, CL_SUCCESS, "not a failure");
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_DETECTION_TERMINATED);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 0);
+    cli_scan_report_note_post_scan_failure(report, CL_EREAD, "legacy cleanup failure");
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_DETECTION_TERMINATED);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 0);
+    ck_assert_str_eq(report->last_alert, "Test.Legacy.Detection");
+    cl_scan_report_free(report);
+}
+END_TEST
+
+/* R28 report-unit fixtures only: no actual cleanup fault, large input or
+ * scanner/worker lifecycle is synthesized by these assertions. The private
+ * required_cleanup_failures field and its JSON key are owned by scan_report. */
+static void assert_required_cleanup_counter_json(cl_scan_report_t *report, uint64_t expected)
+{
+    char *text = NULL;
+    char expected_text[32];
+    json_object *object, *counter = NULL;
+    cl_error_t status;
+
+    status = cl_scan_report_to_json(report, &text);
+#if JSON_C_MINOR_VERSION < 14
+    if (expected > INT64_MAX) {
+        ck_assert_int_eq(status, CL_EARG);
+        ck_assert_ptr_null(text);
+        return;
+    }
+#endif
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(text);
+    object = json_tokener_parse(text);
+    ck_assert_ptr_nonnull(object);
+    ck_assert(json_object_object_get_ex(object, "required_cleanup_failures", &counter));
+    ck_assert_ptr_nonnull(counter);
+    ck_assert_int_eq(json_object_get_type(counter), json_type_int);
+#if JSON_C_MINOR_VERSION >= 14
+    ck_assert(json_object_get_uint64(counter) == expected);
+#else
+    ck_assert(json_object_get_int64(counter) == (int64_t)expected);
+#endif
+    ck_assert(snprintf(expected_text, sizeof(expected_text), "%" PRIu64, expected) > 0);
+    ck_assert_str_eq(json_object_to_json_string_ext(counter, JSON_C_TO_STRING_PLAIN), expected_text);
+    json_object_put(object);
+    free(text);
+}
+
+START_TEST(test_required_cleanup_counter_retains_oversize_limit)
+{
+    static const char limit_reason[] = "root exceeds configured file size limit";
+    cl_scan_report_t *report = NULL;
+    cl_error_t status;
+    cl_scan_completion_t completion;
+    const char *reason = NULL;
+    cli_ctx ctx;
+
+    /* Exercise the real report finalization for the oversize status without
+     * allocating an oversize payload or claiming an ingress/CLI test. */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.scan_incomplete = true;
+    ctx.limit_exceeded = true;
+    ctx.limit_exceeded_result = CL_EMAXSIZE;
+    ctx.scan_incomplete_reason = limit_reason;
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    cli_scan_report_finish(report, &ctx, CL_EMAXSIZE, CL_VERDICT_NOTHING_FOUND, NULL);
+    ck_assert(report->required_cleanup_failures == 0);
+    ck_assert_int_eq(cl_scan_report_get_reason(report, &reason), CL_SUCCESS);
+    ck_assert_str_eq(reason, limit_reason);
+
+    cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "private close also failed");
+    ck_assert(report->required_cleanup_failures == 1);
+    ck_assert_int_eq(cl_scan_report_get_status(report, &status), CL_SUCCESS);
+    ck_assert_int_eq(status, CL_EMAXSIZE);
+    ck_assert_int_eq(cl_scan_report_get_completion(report, &completion), CL_SUCCESS);
+    ck_assert_int_eq(completion, CL_SCAN_COMPLETION_LIMIT_INCOMPLETE);
+    ck_assert_int_eq(cl_scan_report_get_reason(report, &reason), CL_SUCCESS);
+    ck_assert_str_eq(reason, limit_reason);
+    ck_assert_int_eq(report->verdict, CL_VERDICT_NOTHING_FOUND);
+    assert_required_cleanup_counter_json(report, 1);
+    cl_scan_report_free(report);
+}
+END_TEST
+
+START_TEST(test_required_cleanup_counter_success_is_noop)
+{
+    cl_scan_report_t *report = NULL;
+
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    ck_assert(report->required_cleanup_failures == 0);
+    cli_scan_report_finish(report, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_note_required_cleanup_failure(report, CL_SUCCESS, "not a cleanup failure");
+    ck_assert(report->required_cleanup_failures == 0);
+    ck_assert_int_eq(report->status, CL_SUCCESS);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_COMPLETE);
+    ck_assert(report->metrics.skipped_operations == 0);
+    assert_required_cleanup_counter_json(report, 0);
+    cl_scan_report_free(report);
+    cli_scan_report_note_required_cleanup_failure(NULL, CL_EREAD, "no report to update");
+}
+END_TEST
+
+START_TEST(test_required_cleanup_counter_is_sticky_and_saturates)
+{
+    cl_scan_report_t *report = NULL;
+
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    cli_scan_report_finish(report, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_note_required_cleanup_failure(report, CL_EREAD, "first private failure");
+    ck_assert(report->required_cleanup_failures == 1);
+    cli_scan_report_note_required_cleanup_failure(report, CL_EWRITE, "second private failure");
+    ck_assert(report->required_cleanup_failures == 2);
+    ck_assert_int_eq(report->status, CL_EREAD);
+    ck_assert_str_eq(report->reason, "first private failure");
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    cli_scan_report_note_required_cleanup_failure(report, CL_SUCCESS, "successful later cleanup");
+    ck_assert(report->required_cleanup_failures == 2);
+
+    /* Boundary injection is private counter arithmetic, not 2^64 real faults. */
+    report->required_cleanup_failures = UINT64_MAX - 1U;
+    cli_scan_report_note_required_cleanup_failure(report, CL_EWRITE, "reaches maximum");
+    ck_assert(report->required_cleanup_failures == UINT64_MAX);
+    cli_scan_report_note_required_cleanup_failure(report, CL_BREAK, "must not wrap");
+    cli_scan_report_note_required_cleanup_failure(report, CL_SUCCESS, "still no decrement");
+    ck_assert(report->required_cleanup_failures == UINT64_MAX);
+    ck_assert_int_eq(report->status, CL_EREAD);
+    ck_assert_str_eq(report->reason, "first private failure");
+    assert_required_cleanup_counter_json(report, UINT64_MAX);
+    cl_scan_report_free(report);
+}
+END_TEST
+
+START_TEST(test_required_cleanup_counter_merge_preserves_detection)
+{
+    unsigned int order;
+
+    for (order = 0; order < 2; order++) {
+        cl_scan_report_t *aggregate = NULL, *failure = NULL, *detected = NULL;
+        ck_assert_int_eq(cli_scan_report_create(&aggregate, NULL), CL_SUCCESS);
+        ck_assert_int_eq(cli_scan_report_create(&failure, NULL), CL_SUCCESS);
+        ck_assert_int_eq(cli_scan_report_create(&detected, NULL), CL_SUCCESS);
+        cli_scan_report_finish(failure, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+        cli_scan_report_note_required_cleanup_failure(failure, CL_EREAD, "first close failed");
+        cli_scan_report_note_required_cleanup_failure(failure, CL_EWRITE, "second close failed");
+        cli_scan_report_finish(detected, NULL, CL_VIRUS, CL_VERDICT_STRONG_INDICATOR,
+                               "Test.RequiredCleanup.Aggregated");
+        detected->last_alert_offset = 12345;
+        detected->last_alert_offset_valid = true;
+        cli_scan_report_note_required_cleanup_failure(detected, CL_EREAD, "detected close failed");
+        cli_scan_report_merge(aggregate, order ? detected : failure);
+        cli_scan_report_merge(aggregate, order ? failure : detected);
+        ck_assert(aggregate->required_cleanup_failures == 3);
+        ck_assert(failure->required_cleanup_failures == 2);
+        ck_assert(detected->required_cleanup_failures == 1);
+        ck_assert_int_eq(aggregate->verdict, CL_VERDICT_STRONG_INDICATOR);
+        ck_assert_str_eq(aggregate->last_alert, "Test.RequiredCleanup.Aggregated");
+        ck_assert(aggregate->last_alert_offset_valid && aggregate->last_alert_offset == 12345);
+        ck_assert_int_eq(aggregate->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+        assert_required_cleanup_counter_json(aggregate, 3);
+        cl_scan_report_free(aggregate);
+        cl_scan_report_free(failure);
+        cl_scan_report_free(detected);
+    }
+}
+END_TEST
+
+START_TEST(test_required_cleanup_counter_merge_saturates)
+{
+    cl_scan_report_t *aggregate = NULL, *source = NULL;
+
+    ck_assert_int_eq(cli_scan_report_create(&aggregate, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_scan_report_create(&source, NULL), CL_SUCCESS);
+    cli_scan_report_finish(source, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_note_required_cleanup_failure(source, CL_EREAD, "first source failure");
+    cli_scan_report_note_required_cleanup_failure(source, CL_EWRITE, "second source failure");
+    aggregate->required_cleanup_failures = UINT64_MAX - 1U;
+    cli_scan_report_merge(aggregate, source);
+    ck_assert(aggregate->required_cleanup_failures == UINT64_MAX);
+    cli_scan_report_merge(aggregate, source);
+    ck_assert(aggregate->required_cleanup_failures == UINT64_MAX);
+    ck_assert(source->required_cleanup_failures == 2);
+    assert_required_cleanup_counter_json(aggregate, UINT64_MAX);
+    cl_scan_report_free(aggregate);
+    cl_scan_report_free(source);
+}
+END_TEST
+
+START_TEST(test_required_cleanup_counter_survives_deferred_merge_error)
+{
+    cl_scan_report_t *aggregate = NULL, *seed = NULL, *source = NULL;
+
+    ck_assert_int_eq(cli_scan_report_create(&aggregate, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_scan_report_create(&seed, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_scan_report_create(&source, NULL), CL_SUCCESS);
+    cli_scan_report_finish(seed, NULL, CL_SUCCESS, CL_VERDICT_NOTHING_FOUND, NULL);
+    cli_scan_report_note_required_cleanup_failure(seed, CL_EREAD, "seed close failed");
+    cli_scan_report_note_required_cleanup_failure(seed, CL_EWRITE, "another seed close failed");
+    cli_scan_report_merge(aggregate, seed); /* Destination remains mergeable. */
+    ck_assert(aggregate->required_cleanup_failures == 2);
+    cli_scan_report_finish(source, NULL, CL_VIRUS, CL_VERDICT_STRONG_INDICATOR,
+                           "Test.RequiredCleanup.MergeError");
+    cli_scan_report_note_required_cleanup_failure(source, CL_EREAD, "source close failed");
+    /* A malformed owned metadata receipt forces the real deferred merge
+     * early-error path; no invented live collector or ownership certificate. */
+    source->deferred_receipts_json = malloc(3U);
+    ck_assert_ptr_nonnull(source->deferred_receipts_json);
+    memcpy(source->deferred_receipts_json, "{]", 3U);
+    source->deferred_receipts_bytes = 2;
+    cli_scan_report_merge(aggregate, source);
+    ck_assert(aggregate->required_cleanup_failures == 3);
+    ck_assert(source->required_cleanup_failures == 1);
+    ck_assert_int_eq(aggregate->deferred_required_failure, CL_EREAD);
+    ck_assert_int_eq(aggregate->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    ck_assert_int_eq(aggregate->verdict, CL_VERDICT_STRONG_INDICATOR);
+    ck_assert_str_eq(aggregate->last_alert, "Test.RequiredCleanup.MergeError");
+    assert_required_cleanup_counter_json(aggregate, 3);
+    cl_scan_report_free(aggregate);
+    cl_scan_report_free(seed);
+    cl_scan_report_free(source);
+}
+END_TEST
 
 START_TEST(test_scan_report_complete_and_json)
 {
@@ -2874,6 +3399,99 @@ START_TEST(test_scan_report_last_alert_offset_contract)
 }
 END_TEST
 
+START_TEST(test_scan_fmap_detection_counts_one_detector_operation)
+{
+    static const unsigned char bytes[] = "DETECTOR-COUNT-ONCE";
+    struct cl_engine *engine;
+    struct cl_scan_options options;
+    cli_scan_layer_t layer;
+    cli_ctx ctx;
+    fmap_t *map;
+    cl_scan_report_t *report = NULL;
+    cl_scan_report_metrics_t metrics;
+    uint64_t scanned = 0;
+
+    ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
+    memset(&options, 0, sizeof(options));
+    memset(&layer, 0, sizeof(layer));
+    memset(&ctx, 0, sizeof(ctx));
+    engine = cl_engine_new();
+    ck_assert_ptr_nonnull(engine);
+    ck_assert_int_eq(cli_initroots(engine, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(
+                         engine->root[0], "Detector.Count.Once",
+                         "4445544543544f522d434f554e542d4f4e4345",
+                         0, 0, 0, "0", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
+    map = cl_fmap_open_memory(bytes, sizeof(bytes) - 1U);
+    ck_assert_ptr_nonnull(map);
+    layer.fmap = map;
+    layer.type = CL_TYPE_BINARY_DATA;
+    ctx.engine = engine;
+    ctx.dconf = engine->dconf;
+    ctx.options = &options;
+    ctx.fmap = map;
+    ctx.recursion_stack = &layer;
+    ctx.recursion_stack_size = 1;
+    ctx.scanned = &scanned;
+    ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+    ctx.report = report;
+    ck_assert_int_eq(cl_scan_report_get_metrics(report, &metrics), CL_SUCCESS);
+    ck_assert_uint_eq(metrics.detector_operations, 0);
+
+    /* Call the matcher directly: no public scan or earlier file-type pass
+     * can satisfy the counter assertion before this CL_VIRUS return. */
+    ck_assert_int_eq(cli_scan_fmap(&ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR,
+                                    NULL), CL_VIRUS);
+    ck_assert_int_eq(cl_scan_report_get_metrics(report, &metrics), CL_SUCCESS);
+    ck_assert_uint_eq(metrics.detector_operations, 1);
+    ck_assert_uint_eq(scanned, sizeof(bytes) - 1U);
+    ck_assert(!ctx.scan_incomplete);
+    ck_assert_ptr_nonnull(cli_get_last_virus(&ctx));
+    ck_assert_str_eq(cli_get_last_virus(&ctx), "Detector.Count.Once.UNOFFICIAL");
+
+    free_test_layer_evidence(&layer, 1);
+    cl_scan_report_free(report);
+    cl_fmap_close(map);
+    cl_engine_free(engine);
+}
+END_TEST
+
+START_TEST(test_lsig_unique_alert_anchor_contract)
+{
+    uint32_t counts[2] = {1, 0};
+    uint64_t first[2] = {UINT64_C(4294967328), CLI_OFF_NONE64};
+    uint64_t last[2] = {UINT64_C(4294967328), CLI_OFF_NONE64};
+    const uint64_t map_size = UINT64_C(4295032832);
+    uint64_t offset = 17;
+
+    ck_assert(cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, &offset));
+    ck_assert_uint_eq(offset, UINT64_C(4294967328));
+    offset = 17;
+    ck_assert(!cli_lsig_unique_alert_anchor("0|1", 2, 1, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 3, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("2", 2, 4, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("64", 65, 1, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("-1", 2, 1, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("", 2, 1, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor(NULL, 2, 1, counts, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, NULL, first, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, NULL, last, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, NULL, map_size, &offset));
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, NULL));
+    counts[0] = 2;
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, &offset));
+    counts[0] = 1;
+    last[0]++;
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, &offset));
+    first[0] = last[0] = CLI_OFF_NONE64;
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, &offset));
+    first[0] = last[0] = map_size;
+    ck_assert(!cli_lsig_unique_alert_anchor("0", 2, 1, counts, first, last, map_size, &offset));
+    ck_assert_uint_eq(offset, 17);
+}
+END_TEST
+
 START_TEST(test_scan_report_json_preserves_unsigned_boundaries)
 {
     cl_scan_report_t *report = NULL;
@@ -2988,6 +3606,7 @@ static void assert_library_exact_edge_result(
     ck_assert_str_eq(file_type, "CL_TYPE_BINARY_DATA");
     ck_assert_uint_eq(metrics.root_size, file_size);
     ck_assert_uint_ge(metrics.matcher_bytes, file_size);
+    ck_assert_uint_ge(metrics.detector_operations, 1);
     ck_assert_uint_ge(scanned, marker_offset + marker_size);
     ck_assert_msg(metrics.logical_bytes >= marker_offset + marker_size,
                   "%s stopped before the exact-tail marker: " STDu64,
@@ -3970,7 +4589,9 @@ START_TEST(test_parser_gate_limits_reject_above_32g)
     settings->maxhtmlnormalize = (uint64_t)over_32g;
     ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_EARG);
     settings->maxhtmlnormalize = CLI_MAX_LARGE_FILESIZE;
-    settings->maxscansize      = CLI_MAX_LOGICAL_SCAN_SIZE + 1;
+    settings->maxscansize      = (uint64_t)96 * 1024 * 1024 * 1024;
+    ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_SUCCESS);
+    settings->maxscansize      = ((uint64_t)128 * 1024 * 1024 * 1024) + 1;
     ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_EARG);
     ck_assert_int_eq(cl_engine_settings_free(settings), CL_SUCCESS);
     cl_engine_free(engine);
@@ -3995,7 +4616,15 @@ START_TEST(test_engine_set_num_rejects_narrowing_and_negative_values)
     ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_ZIPTYPERCG, -1), CL_EARG);
     ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE, -1), CL_EARG);
     ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE,
-                                       (long long)CLI_MAX_LOGICAL_SCAN_SIZE + 1), CL_EARG);
+                                       (long long)CLI_MAX_LOGICAL_SCAN_SIZE + 1), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE,
+                                       (long long)96 * 1024 * 1024 * 1024), CL_SUCCESS);
+    ck_assert_uint_eq((uint64_t)cl_engine_get_num(engine, CL_ENGINE_MAX_SCANSIZE, NULL),
+                      (uint64_t)96 * 1024 * 1024 * 1024);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE,
+                                       (long long)128 * 1024 * 1024 * 1024), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE,
+                                       (long long)128 * 1024 * 1024 * 1024 + 1), CL_EARG);
     ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANTIME, -1), CL_EARG);
     ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANTIME,
                                        (long long)UINT32_MAX + 1), CL_EARG);
@@ -5663,7 +6292,7 @@ START_TEST(test_html_uri_metadata_record_failure_is_fail_visible)
     char file_path[PATH_MAX];
     struct cl_engine *scan_engine;
     struct cl_scan_options options;
-    struct stat sb;
+    STATBUF sb;
     cl_verdict_t verdict;
     const char *last_alert;
     uint64_t scanned;
@@ -5832,6 +6461,17 @@ START_TEST(test_maxscansize_exact_and_crossing_are_fail_visible)
     result = CL_SUCCESS;
     ck_assert(cli_scan_result_should_halt(&ctx, CL_SUCCESS, &result));
     ck_assert_int_eq(result, CL_EMAXSIZE);
+
+    /* A bounded nested budget must retain the same exact/crossing semantics. */
+    init_synthetic_limit_ctx(&engine, &options, &ctx, layers, 1, &map);
+    engine.maxscansize = (uint64_t)96 * 1024 * 1024 * 1024;
+    ctx.scansize       = engine.maxscansize - 10;
+    ck_assert_int_eq(cli_updatelimits(&ctx, 10), CL_SUCCESS);
+    ck_assert_uint_eq(ctx.scansize, engine.maxscansize);
+    ck_assert_int_eq(cli_updatelimits(&ctx, 1), CL_EMAXSIZE);
+    ck_assert(ctx.scan_incomplete);
+    ck_assert(ctx.limit_exceeded);
+    ck_assert(map.dont_cache_flag);
 
     /* A zero MaxScanSize means unlimited: accounting must continue instead
      * of being clamped back to zero, and impossible native accumulation must
@@ -7744,6 +8384,1453 @@ static uint64_t synthetic_count_paged(const cl_fmap_t *map)
     return count;
 }
 
+#ifdef C_LINUX
+static cl_fmap_t *fmap_pcre_test_create_map(size_t page_count, int *fd_out)
+{
+    char path[] = "/tmp/clamav-fmap-pcre-pager-XXXXXX";
+    unsigned char *page_data = NULL;
+    cl_fmap_t *map = NULL;
+    long page_size;
+    size_t page;
+    int fd;
+
+    if (fd_out == NULL || page_count == 0)
+        return NULL;
+    *fd_out = -1;
+    page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || page_count > SIZE_MAX / (size_t)page_size)
+        return NULL;
+
+    fd = mkstemp(path);
+    if (fd < 0)
+        return NULL;
+    (void)unlink(path);
+    page_data = (unsigned char *)malloc((size_t)page_size);
+    if (page_data == NULL)
+        goto done;
+
+    for (page = 0; page < page_count; page++) {
+        size_t written = 0;
+        memset(page_data, (int)(0x31U + (page % 64U)), (size_t)page_size);
+        while (written < (size_t)page_size) {
+            ssize_t count = write(fd, page_data + written, (size_t)page_size - written);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                goto done;
+            written += (size_t)count;
+        }
+    }
+
+    map = fmap_new(fd, 0, page_count * (size_t)page_size, NULL, NULL);
+    if (map != NULL) {
+        *fd_out = fd;
+        fd = -1;
+    }
+
+done:
+    free(page_data);
+    if (fd >= 0)
+        close(fd);
+    return map;
+}
+
+START_TEST(test_ram_pcre_budget_uses_intrinsic_consumed_profile)
+{
+    cl_fmap_t *map = NULL, *memory = NULL;
+    struct cli_consumed_ram_profile profile;
+    cli_ctx ctx;
+    const char *prior_env;
+    char *saved_env = NULL;
+    static const unsigned char byte = 0;
+    int fd = -1;
+
+    prior_env = getenv("CLAMAV_RAM_VIRTUAL_SCRIPT");
+    if (prior_env != NULL) {
+        saved_env = strdup(prior_env);
+        ck_assert_ptr_nonnull(saved_env);
+    }
+    ck_assert_int_eq(unsetenv("CLAMAV_RAM_VIRTUAL_SCRIPT"), 0);
+
+    memset(&profile, 0, sizeof(profile));
+    memset(&ctx, 0, sizeof(ctx));
+    map = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(map);
+    ck_assert(fmap_pcre_subject_pager_eligible(map));
+
+    ck_assert_uint_eq(cli_pcre_subject_budget_for_context(map, NULL),
+                      FMAP_PCRE_PAGER_BUDGET_BYTES);
+    ctx.consumed_ram_profile = &profile;
+    ck_assert_uint_eq(cli_pcre_subject_budget_for_context(map, &ctx),
+                      FMAP_RAM_PCRE_PAGER_BUDGET_BYTES);
+
+    /* A profile does not lower the budget when this map has no safe pager. */
+    memory = fmap_open_memory(&byte, 1, NULL);
+    ck_assert_ptr_nonnull(memory);
+    ck_assert_uint_eq(cli_pcre_subject_budget_for_context(memory, &ctx),
+                      FMAP_PCRE_PAGER_BUDGET_BYTES);
+
+    fmap_free(memory);
+    fmap_free(map);
+    ck_assert_int_eq(close(fd), 0);
+    if (saved_env != NULL) {
+        ck_assert_int_eq(setenv("CLAMAV_RAM_VIRTUAL_SCRIPT", saved_env, 1), 0);
+        free(saved_env);
+    }
+}
+END_TEST
+
+static int fmap_pcre_test_advance_source_mtime(int fd, const cl_fmap_t *map)
+{
+    struct timespec times[2];
+
+    if (map == NULL)
+        return -1;
+
+    /* The fixture is unlinked before use. Some filesystems do not advance an
+     * unlinked inode's timestamps on pwrite, so force a deterministic change
+     * relative to the source stat captured when the fmap was created. */
+    times[0].tv_sec  = (time_t)(map->source_mtime_sec + 1);
+    times[0].tv_nsec = (long)map->source_mtime_nsec;
+    times[1]          = times[0];
+    return futimens(fd, times);
+}
+
+START_TEST(test_fmap_pcre_pager_refaults_subject_within_budget)
+{
+    cl_fmap_t *map;
+    const unsigned char *subject = NULL;
+    volatile const unsigned char *read_subject;
+    size_t page_size;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+
+    map = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(map);
+    ck_assert(fmap_pcre_subject_pager_eligible(map));
+    page_size = (size_t)map->pgsz;
+
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(map, 2U * page_size, &subject), CL_SUCCESS);
+    ck_assert_ptr_nonnull(subject);
+    read_subject = subject;
+    ck_assert_uint_eq(read_subject[0], 0x31U);
+    ck_assert_uint_eq(read_subject[3U * page_size], 0x34U);
+    ck_assert_uint_eq(read_subject[0], 0x31U);
+    ck_assert_uint_eq(read_subject[2U * page_size], 0x33U);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(map), CL_SUCCESS);
+    ck_assert_msg(map->pcre_pager_peak_pages <= 2,
+                  "bounded pager reached %llu resident pages with a two-page budget",
+                  (unsigned long long)map->pcre_pager_peak_pages);
+    ck_assert_uint_eq(map->paged, 0);
+
+    cl_fmap_close(map);
+    close(fd);
+}
+END_TEST
+
+struct fmap_owned_test_state {
+    fmap_t *source;
+    unsigned int bound;
+    unsigned int released;
+    unsigned int reads;
+    int read_failure;
+    bool transform;
+    cl_error_t cleanup_status;
+};
+#ifdef CLAMAV_TEST_MALLOC_WRAP
+static int fmap_owned_test_fail_malloc_after;
+static int fmap_owned_test_fail_calloc_after;
+#endif
+static unsigned int fmap_owned_test_open_fds(void)
+{
+    DIR *directory = opendir("/proc/self/fd");
+    struct dirent *entry;
+    unsigned int count = 0;
+    ck_assert_ptr_nonnull(directory);
+    while ((entry = readdir(directory)) != NULL) {
+        if (entry->d_name[0] != '.')
+            count++;
+    }
+    ck_assert_int_eq(closedir(directory), 0);
+    return count;
+}
+
+static void fmap_owned_test_bind(void *context, fmap_t *source)
+{
+    struct fmap_owned_test_state *state = context;
+    state->source = source;
+    state->bound++;
+}
+
+static off_t fmap_owned_test_read(void *context, void *buffer, size_t count, off_t offset)
+{
+    struct fmap_owned_test_state *state = context;
+    const void *raw;
+
+    state->reads++;
+    if (state->read_failure) {
+        memset(buffer, 0, count);
+        errno = EIO;
+        if (state->read_failure == 2)
+            return count ? (off_t)(count - 1) : 0;
+        if (state->read_failure == 3)
+            return (off_t)(count + 1);
+        return -1;
+    }
+    if (state->transform) {
+        size_t i;
+        if ((uint64_t)offset > SIZE_MAX / 2 || count > SIZE_MAX / 2) {
+            errno = EIO;
+            return -1;
+        }
+        raw = fmap_need_off_once(state->source, 2 * (size_t)offset, 2 * count);
+        if (!raw) {
+            errno = EIO;
+            return -1;
+        }
+        for (i = 0; i < count; i++)
+            ((unsigned char *)buffer)[i] = ((const unsigned char *)raw)[2 * i] ^ 0x20;
+        return (off_t)count;
+    }
+    raw = fmap_need_off_once(state->source, (size_t)offset, count);
+    if (!raw) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(buffer, raw, count);
+    return (off_t)count;
+}
+
+static cl_error_t fmap_owned_test_release(void *context)
+{
+    struct fmap_owned_test_state *state = context;
+    state->released++;
+    state->source = NULL; /* borrowed private slice is destroyed by the lease */
+    return state->cleanup_status;
+}
+
+struct fmap_owned_guard_test_state {
+    size_t live_bytes;
+    unsigned int calls;
+    bool deny;
+};
+
+static cl_error_t fmap_owned_test_guard(void *context, size_t at, size_t length)
+{
+    struct fmap_owned_guard_test_state *gate = context;
+    gate->calls++;
+    if (gate->deny || at > gate->live_bytes || length > gate->live_bytes - at)
+        return CL_EREAD;
+    return CL_SUCCESS;
+}
+
+static fmap_t *private_ram_cleanup_test_map(void)
+{
+    int fd;
+    cl_error_t status;
+    fmap_t *original = fmap_pcre_test_create_map(4, &fd);
+    fmap_t *owned;
+    size_t length;
+    ck_assert_ptr_nonnull(original);
+    length = original->len;
+    fmap_free(original);
+    owned = fmap_new_private_ram_fd(fd, length, NULL, NULL, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_int_eq(close(fd), 0);
+    return owned;
+}
+
+START_TEST(test_fmap_private_ram_cleanup_pending_alias_and_success)
+{
+    fmap_t *root = private_ram_cleanup_test_map();
+    fmap_t *child = fmap_duplicate(root, root->pgsz, root->pgsz, "child");
+    fmap_t *grandchild;
+    struct fmap_private_ram_cleanup *receipt = fmap_private_ram_cleanup_observe(root);
+    bool done = true;
+    const unsigned char *bytes;
+    ck_assert_ptr_nonnull(child);
+    grandchild = fmap_duplicate(child, 0, 16, "grandchild");
+    ck_assert_ptr_nonnull(grandchild);
+    ck_assert_ptr_nonnull(receipt);
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(receipt, &done), CL_SUCCESS);
+    ck_assert(!done);
+    free_duplicate_fmap(child);
+    bytes = fmap_need_off_once(grandchild, 0, 16);
+    ck_assert_ptr_nonnull(bytes);
+    ck_assert_int_eq(bytes[0], 0x32);
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(root), 2);
+    free_duplicate_fmap(grandchild);
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(receipt, &done), CL_SUCCESS);
+    ck_assert(!done);
+    fmap_free(root);
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(receipt, &done), CL_SUCCESS);
+    ck_assert(done);
+    fmap_private_ram_cleanup_release(&receipt);
+    ck_assert_ptr_null(receipt);
+    done = true;
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(NULL, &done), CL_EARG);
+    ck_assert(!done);
+}
+END_TEST
+
+START_TEST(test_fmap_private_ram_cleanup_observer_dropped_early)
+{
+    fmap_t *root = private_ram_cleanup_test_map();
+    struct fmap_private_ram_cleanup *first = fmap_private_ram_cleanup_observe(root);
+    struct fmap_private_ram_cleanup *second = fmap_private_ram_cleanup_observe(root);
+    bool done;
+    ck_assert_ptr_nonnull(first);
+    ck_assert_ptr_nonnull(second);
+    fmap_private_ram_cleanup_release(&first);
+    ck_assert_ptr_null(first);
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(second, &done), CL_SUCCESS);
+    ck_assert(!done);
+    fmap_private_ram_cleanup_release(&second);
+    fmap_free(root); /* The lease still owns its receipt; ASan checks teardown. */
+}
+END_TEST
+
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+START_TEST(test_fmap_private_ram_cleanup_close_failure_preserves_reused_fd)
+{
+    fmap_t *root = private_ram_cleanup_test_map();
+    struct fmap_private_ram_cleanup *receipt = fmap_private_ram_cleanup_observe(root);
+    int owned_fd = fmap_fd(root);
+    int unrelated = open("/dev/null", O_RDONLY);
+    int calls, reuse_failed;
+    bool done = false;
+    ck_assert_ptr_nonnull(receipt);
+    ck_assert_int_ne(unrelated, -1);
+    ck_assert_int_ne(unrelated, owned_fd);
+    clamav_test_close_tag_calls = clamav_test_close_reuse_failed = 0;
+    clamav_test_close_reuse_source_fd = unrelated;
+    clamav_test_close_tag_fd = owned_fd;
+    fmap_free(root); /* Wrapper really closes, reuses the number, then fails. */
+    calls = clamav_test_close_tag_calls;
+    reuse_failed = clamav_test_close_reuse_failed;
+    clamav_test_close_tag_fd = clamav_test_close_reuse_source_fd = -1;
+    ck_assert_int_eq(calls, 1);
+    ck_assert_int_eq(reuse_failed, 0);
+    ck_assert_int_eq(fmap_private_ram_cleanup_result(receipt, &done), CL_EREAD);
+    ck_assert(done);
+    ck_assert_int_ne(fcntl(owned_fd, F_GETFD), -1);
+    ck_assert_int_eq(close(owned_fd), 0);
+    ck_assert_int_eq(close(unrelated), 0);
+    fmap_private_ram_cleanup_release(&receipt);
+}
+END_TEST
+#endif
+
+START_TEST(test_fmap_private_ram_fd_alias_lease)
+{
+    int fd, owned_fd;
+    cl_error_t status = CL_ERROR;
+    fmap_t *original = fmap_pcre_test_create_map(4, &fd);
+    fmap_t *owned, *child, *grandchild;
+    const unsigned char *bytes;
+    size_t page;
+
+    ck_assert_ptr_nonnull(original);
+    page = original->pgsz;
+    fmap_free(original);
+    ck_assert_int_eq(lseek(fd, 17, SEEK_SET), 17);
+    owned = fmap_new_private_ram_fd(fd, 4 * page, "private-root", NULL, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_int_eq(lseek(fd, 0, SEEK_CUR), 17);
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(owned), 1);
+    owned_fd = fmap_fd(owned);
+    ck_assert_int_ne(owned_fd, fd);
+    ck_assert_int_eq(close(fd), 0);
+    bytes = fmap_need_off_once(owned, 0, 1);
+    ck_assert_ptr_nonnull(bytes);
+    ck_assert_int_eq(bytes[0], 0x31);
+    child = fmap_duplicate(owned, page, page, "child");
+    ck_assert_ptr_nonnull(child);
+    grandchild = fmap_duplicate(child, 8, 16, "grandchild");
+    ck_assert_ptr_nonnull(grandchild);
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(owned), 3);
+    bytes = fmap_need_off_once(grandchild, 0, 16);
+    ck_assert_ptr_nonnull(bytes);
+    ck_assert_int_eq(bytes[0], 0x32);
+    free_duplicate_fmap(grandchild);
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(owned), 2);
+    free_duplicate_fmap(child);
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(owned), 1);
+    ck_assert_int_ne(fcntl(owned_fd, F_GETFD), -1);
+    fmap_free(owned);
+    errno = 0;
+    ck_assert_int_eq(fcntl(owned_fd, F_GETFD), -1);
+    ck_assert_int_eq(errno, EBADF);
+}
+END_TEST
+
+START_TEST(test_fmap_private_ram_fd_rejects_unowned_or_sparse_input)
+{
+    char path[] = "/tmp/clamav-private-ram-admit-XXXXXX";
+    char bytes[4096];
+    cl_error_t status = CL_SUCCESS;
+    fmap_t *map;
+    int fd = mkstemp(path);
+    ck_assert_int_ne(fd, -1);
+    memset(bytes, 'X', sizeof(bytes));
+    ck_assert_int_eq(write(fd, bytes, sizeof(bytes)), sizeof(bytes));
+    /* Linked files are caller-owned even on tmpfs. */
+    map = fmap_new_private_ram_fd(fd, sizeof(bytes), NULL, NULL, &status);
+    ck_assert_ptr_null(map);
+    ck_assert_int_ne(status, CL_SUCCESS);
+    ck_assert_int_ne(fcntl(fd, F_GETFD), -1);
+    ck_assert_int_eq(unlink(path), 0);
+    /* Establish an admissible tmpfs baseline before individual rejections. */
+    map = fmap_new_private_ram_fd(fd, sizeof(bytes), NULL, NULL, &status);
+    ck_assert_ptr_nonnull(map);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    fmap_free(map);
+    ck_assert_int_eq(fchmod(fd, 0644), 0);
+    ck_assert_ptr_null(fmap_new_private_ram_fd(fd, sizeof(bytes), NULL, NULL, &status));
+    ck_assert_int_eq(fchmod(fd, 0600), 0);
+    ck_assert_ptr_null(fmap_new_private_ram_fd(fd, sizeof(bytes) - 1, NULL, NULL, &status));
+    ck_assert_int_eq(ftruncate(fd, sizeof(bytes) * 4), 0);
+    ck_assert_ptr_null(fmap_new_private_ram_fd(fd, sizeof(bytes) * 4, NULL, NULL, &status));
+    ck_assert_int_ne(fcntl(fd, F_GETFD), -1);
+    ck_assert_ptr_null(fmap_new_private_ram_fd(-1, sizeof(bytes), NULL, NULL, &status));
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+START_TEST(test_fmap_private_ram_fd_failed_alias_keeps_pin)
+{
+    int fd;
+    cl_error_t status;
+    fmap_t *original = fmap_pcre_test_create_map(2, &fd);
+    fmap_t *owned;
+    size_t length;
+    ck_assert_ptr_nonnull(original);
+    length = original->len;
+    fmap_free(original);
+    owned = fmap_new_private_ram_fd(fd, length, NULL, NULL, &status);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_null(fmap_duplicate(owned, length + 1, 1, "invalid"));
+    ck_assert_uint_eq(fmap_private_ram_lease_refs(owned), 1);
+    ck_assert_ptr_nonnull(fmap_need_off_once(owned, length - 1, 1));
+    ck_assert_int_eq(close(fd), 0);
+    fmap_free(owned);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_rejects_cached_and_callback_reads)
+{
+    struct fmap_owned_test_state state;
+    struct fmap_owned_guard_test_state gate;
+    fmap_t *root, *owned;
+    const void *data;
+    unsigned int reads;
+    size_t at = 0;
+    char output[16];
+    int fd;
+
+    memset(&state, 0, sizeof(state));
+    memset(&gate, 0, sizeof(gate));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    gate.live_bytes = (size_t)root->pgsz;
+    ck_assert_ptr_null(fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, NULL, root));
+    ck_assert_uint_eq(state.bound, 0);
+    ck_assert_uint_eq(state.released, 0);
+    owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+    ck_assert_ptr_nonnull(owned);
+    /* Only page0 is live: speculative reads of later pages must not make a
+     * valid page0 access fail. This also populates the owned-map cache. */
+    data = fmap_need_off_once(owned, 0, sizeof(output));
+    ck_assert_ptr_nonnull(data);
+    ck_assert_int_eq(((const unsigned char *)data)[0], 0x31);
+    ck_assert_uint_gt(state.reads, 0);
+    reads = state.reads;
+    gate.deny = true;
+    errno = 0;
+    ck_assert_ptr_null(fmap_need_off_once(owned, 0, sizeof(output)));
+    ck_assert_int_eq(errno, EIO);
+    ck_assert_ptr_null(fmap_need_offstr(owned, 0, sizeof(output)));
+    ck_assert_ptr_null(fmap_gets(owned, output, &at, sizeof(output)));
+    ck_assert_uint_eq(at, 0);
+    ck_assert_int_eq(owned->pread_cb(owned->handle, output, sizeof(output), 0), -1);
+    ck_assert_uint_eq(state.reads, reads);
+    ck_assert_uint_ge(gate.calls, 5);
+    ck_assert(fmap_owned_read_guard_failed(owned));
+    /* A later allowed cache read must not erase the earlier failure. */
+    gate.deny = false;
+    ck_assert_ptr_nonnull(fmap_need_off_once(owned, 0, sizeof(output)));
+    {
+        unsigned char seeded[32] = {0};
+        unsigned char *hash = NULL;
+        cli_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ck_assert_int_eq(fmap_set_hash(owned, seeded, CLI_HASH_SHA2_256), CL_SUCCESS);
+        ck_assert_int_eq(fmap_get_hash_ctx(owned, &hash, CLI_HASH_SHA2_256, &ctx), CL_EREAD);
+        ck_assert(ctx.scan_incomplete);
+        ck_assert_ptr_null(hash);
+    }
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_callback_failure_is_sticky)
+{
+    struct fmap_owned_test_state state;
+    struct fmap_owned_guard_test_state gate;
+    fmap_t *root, *owned;
+    char output[16];
+    int fd;
+
+    memset(&state, 0, sizeof(state));
+    memset(&gate, 0, sizeof(gate));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    gate.live_bytes = root->len;
+    owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert(!fmap_owned_read_guard_failed(owned));
+    gate.deny = true;
+    ck_assert_int_eq(owned->pread_cb(owned->handle, output, sizeof(output), 0), -1);
+    ck_assert_uint_eq(state.reads, 0);
+    gate.deny = false;
+    ck_assert_int_eq(owned->pread_cb(owned->handle, output, sizeof(output), 0), sizeof(output));
+    ck_assert(fmap_owned_read_guard_failed(owned));
+    {
+        cli_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.fmap = owned;
+        /* Even validation's early return must publish the prior read failure.
+         * This does not exercise a compiled-engine parser or cache hit. */
+        ck_assert_int_ne(cli_magic_scan(&ctx, CL_TYPE_ANY), CL_SUCCESS);
+        ck_assert(ctx.scan_incomplete);
+        ck_assert(owned->dont_cache_flag);
+    }
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_healthy_close)
+{
+    struct fmap_owned_test_state state;
+    struct fmap_owned_guard_test_state gate;
+    fmap_t *root, *owned;
+    unsigned char *hash = NULL;
+    int fd;
+
+    memset(&state, 0, sizeof(state));
+    memset(&gate, 0, sizeof(gate));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    gate.live_bytes = root->len;
+    owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert(!fmap_owned_read_guard_failed(NULL));
+    ck_assert(!fmap_owned_read_guard_failed(root));
+    ck_assert_int_eq(fmap_get_hash(owned, &hash, CLI_HASH_SHA2_256), CL_SUCCESS);
+    ck_assert_ptr_nonnull(hash);
+    ck_assert(!fmap_owned_read_guard_failed(owned));
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+struct fmap_owned_guard_scan_state {
+    fmap_t *map;
+    struct fmap_owned_guard_test_state *gate;
+    unsigned int post_calls;
+    cl_error_t callback_status;
+    bool require_prior_detection;
+};
+
+static cl_error_t fmap_owned_guard_post_scan(int fd, int result, const char *name, void *context)
+{
+    struct fmap_owned_guard_scan_state *probe = context;
+    (void)fd;
+    (void)result;
+    (void)name;
+    if (probe->require_prior_detection) {
+        ck_assert_ptr_nonnull(name);
+        ck_assert_ptr_nonnull(strstr(name, "Guard.Prior.Detection"));
+        ck_assert_int_eq(result, CL_VERDICT_STRONG_INDICATOR);
+    }
+    probe->post_calls++;
+    probe->gate->deny = true;
+    ck_assert_ptr_null(fmap_need_off_once(probe->map, 0, 16));
+    probe->gate->deny = false;
+    ck_assert_ptr_nonnull(fmap_need_off_once(probe->map, 0, 16));
+    return probe->callback_status;
+}
+
+static cl_error_t fmap_owned_guard_modern_post_scan(cl_scan_layer_t *layer, void *context)
+{
+    const char *alert = NULL;
+    ck_assert_int_eq(cl_scan_layer_get_last_alert(layer, &alert), CL_SUCCESS);
+    return fmap_owned_guard_post_scan(-1, CL_VERDICT_STRONG_INDICATOR, alert, context);
+}
+
+static void fmap_owned_guard_engine_setup(void)
+{
+    mhtml_engine_setup();
+    /* cl_load normally initializes this cache. The empty-engine fixture
+     * intentionally loads no database, so initialize it explicitly here. */
+    ck_assert_ptr_null(g_engine->cache);
+    ck_assert_int_eq(clean_cache_init(g_engine), CL_SUCCESS);
+}
+
+static cl_error_t private_native_scan_flags(int fd, bool private_mode, uint32_t flags,
+                                      cl_verdict_t *verdict, const char **alert,
+                                      cl_scan_report_t **report)
+{
+    struct cl_scan_options options = {0};
+    uint64_t scanned = 0;
+    options.general = flags;
+    if (private_mode)
+        return cli_scandesc_private_ram_ex2(fd, "private-native", verdict, alert,
+            &scanned, g_engine, &options, NULL, NULL, NULL, NULL, NULL, NULL, 0, report);
+    return cli_scandesc_ex2_with_temporary_bytes(fd, "ordinary-native", verdict, alert,
+        &scanned, g_engine, &options, NULL, NULL, NULL, NULL, NULL, NULL, 0, report);
+}
+
+static cl_error_t private_native_scan(int fd, bool private_mode,
+                                      cl_verdict_t *verdict, const char **alert,
+                                      cl_scan_report_t **report)
+{
+    return private_native_scan_flags(fd, private_mode, 0, verdict, alert, report);
+}
+
+START_TEST(test_private_native_clean_scan_preserves_caller_fd)
+{
+    int fd;
+    fmap_t *original = fmap_pcre_test_create_map(4, &fd);
+    cl_scan_report_t *report = NULL;
+    cl_verdict_t verdict;
+    const char *alert = NULL;
+    size_t length;
+    unsigned char byte;
+    ck_assert_ptr_nonnull(original);
+    length = original->len;
+    fmap_free(original);
+    ck_assert_int_eq(private_native_scan(fd, true, &verdict, &alert, &report), CL_SUCCESS);
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+    ck_assert_ptr_null(alert);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_COMPLETE);
+    ck_assert(report->metrics.root_size == length);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 0);
+    ck_assert(report->metrics.files_scanned > 0);
+    ck_assert_int_eq(pread(fd, &byte, 1, 0), 1);
+    ck_assert_int_eq(byte, 0x31);
+    cl_scan_report_free(report);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+static void private_native_load_detection_signature(void)
+{
+    char path[1024];
+    FILE *signature;
+    unsigned int sigs = 0;
+    ck_assert_int_lt(snprintf(path, sizeof(path), "%s/private-native.ndb", tmpdir), sizeof(path));
+    signature = fopen(path, "wb");
+    ck_assert_ptr_nonnull(signature);
+    ck_assert_int_ge(fputs("Private.Native.Detection:0:*:3131313131313131\n", signature), 0);
+    ck_assert_int_eq(fclose(signature), 0);
+    cl_engine_free(g_engine);
+    g_engine = cl_engine_new();
+    ck_assert_ptr_nonnull(g_engine);
+    ck_assert_int_eq(cl_load(path, g_engine, &sigs, CL_DB_STDOPT), CL_SUCCESS);
+    ck_assert_uint_eq(sigs, 1);
+    ck_assert_int_eq(cl_engine_compile(g_engine), CL_SUCCESS);
+}
+
+START_TEST(test_private_native_real_detection_is_preserved)
+{
+    int fd;
+    fmap_t *original;
+    cl_scan_report_t *report = NULL;
+    cl_verdict_t verdict;
+    const char *alert = NULL;
+    private_native_load_detection_signature();
+    original = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(original);
+    fmap_free(original);
+    ck_assert_int_eq(private_native_scan(fd, true, &verdict, &alert, &report), CL_VIRUS);
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(verdict, CL_VERDICT_STRONG_INDICATOR);
+    ck_assert_ptr_nonnull(alert);
+    ck_assert_ptr_nonnull(strstr(alert, "Private.Native.Detection"));
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_DETECTION_TERMINATED);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 0);
+    ck_assert_int_ne(fcntl(fd, F_GETFD), -1);
+    cl_scan_report_free(report);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+static void private_native_close_failure_scan(bool detection, bool allmatch)
+{
+    int fd, calls;
+    fmap_t *original;
+    struct stat sb;
+    unsigned char byte;
+    cl_error_t status;
+    cl_scan_report_t *report = NULL;
+    cl_verdict_t verdict;
+    const char *alert = NULL;
+    if (detection)
+        private_native_load_detection_signature();
+    original = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(original);
+    fmap_free(original);
+    ck_assert_int_eq(fstat(fd, &sb), 0);
+    ck_assert_int_eq(fcntl(fd, F_GETFL) & O_ACCMODE, O_RDWR);
+    clamav_test_close_device = sb.st_dev;
+    clamav_test_close_inode = sb.st_ino;
+    clamav_test_close_inode_calls = 0;
+    clamav_test_close_inode_enabled = 1;
+    status = private_native_scan_flags(fd, true, allmatch ? CL_SCAN_GENERAL_ALLMATCHES : 0, &verdict, &alert, &report);
+    calls = clamav_test_close_inode_calls;
+    clamav_test_close_inode_enabled = 0;
+    ck_assert_int_eq(calls, 1);
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 1);
+    ck_assert_ptr_nonnull(report->reason);
+    ck_assert_ptr_nonnull(strstr(report->reason, "descriptor close failed"));
+    if (detection) {
+        ck_assert_int_eq(status, allmatch ? CL_SUCCESS : CL_VIRUS);
+        ck_assert_int_eq(verdict, CL_VERDICT_STRONG_INDICATOR);
+        ck_assert_ptr_nonnull(alert);
+        ck_assert_ptr_nonnull(strstr(alert, "Private.Native.Detection"));
+    } else {
+        ck_assert_int_eq(status, CL_EREAD);
+        ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+        ck_assert_ptr_null(alert);
+    }
+    ck_assert_int_eq(report->status, status);
+    ck_assert_int_eq(pread(fd, &byte, 1, 0), 1);
+    ck_assert_int_eq(byte, 0x31);
+    cl_scan_report_free(report);
+    ck_assert_int_eq(close(fd), 0);
+}
+
+START_TEST(test_private_native_clean_close_failure_is_incomplete)
+{
+    private_native_close_failure_scan(false, false);
+}
+END_TEST
+
+START_TEST(test_private_native_detection_survives_close_failure)
+{
+    private_native_close_failure_scan(true, false);
+}
+END_TEST
+
+START_TEST(test_private_native_allmatch_close_failure_status_matches_report)
+{
+    private_native_close_failure_scan(true, true);
+}
+END_TEST
+#endif
+
+START_TEST(test_private_native_rejection_keeps_ordinary_scan_contract)
+{
+    char *path = NULL;
+    int fd;
+    char payload[4096];
+    cl_scan_report_t *report = NULL;
+    cl_verdict_t verdict;
+    const char *alert = NULL;
+    memset(payload, 'A', sizeof(payload));
+    ck_assert_int_eq(cli_gentempfd(tmpdir, &path, &fd), CL_SUCCESS);
+    ck_assert_int_eq(write(fd, payload, sizeof(payload)), sizeof(payload));
+    ck_assert_int_ne(private_native_scan(fd, true, &verdict, &alert, &report), CL_SUCCESS);
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 1);
+    ck_assert_ptr_nonnull(report->reason);
+    cl_scan_report_free(report); report = NULL;
+    ck_assert_int_eq(private_native_scan(fd, false, &verdict, &alert, &report), CL_SUCCESS);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_COMPLETE);
+    cl_scan_report_free(report); report = NULL;
+    ck_assert_int_eq(unlink(path), 0); free(path);
+    ck_assert_int_eq(ftruncate(fd, 0), 0);
+    ck_assert_int_eq(private_native_scan(fd, true, &verdict, &alert, &report), CL_EARG);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_RESOURCE_FAILURE);
+    cl_scan_report_free(report); report = NULL;
+    ck_assert_int_eq(private_native_scan(fd, false, &verdict, &alert, &report), CL_SUCCESS);
+    cl_scan_report_free(report); report = NULL;
+    ck_assert_int_eq(ftruncate(fd, 32), 0);
+    g_engine->maxfilesize = 16;
+    ck_assert_int_eq(private_native_scan(fd, true, &verdict, &alert, &report), CL_EMAXSIZE);
+    ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_LIMIT_INCOMPLETE);
+    ck_assert_uint_eq(report->metrics.skipped_operations, 1);
+    ck_assert_int_ne(fcntl(fd, F_GETFD), -1);
+    cl_scan_report_free(report);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+static cl_error_t fmap_owned_guard_scan_report(fmap_t *map, void *context, bool incomplete)
+{
+    struct cl_scan_options options;
+    cl_scan_report_t *report = NULL;
+    cl_scan_completion_t completion;
+    cl_error_t status, reported;
+    cl_verdict_t verdict;
+    const char *alert = NULL;
+    uint64_t scanned = 0;
+    memset(&options, 0, sizeof(options));
+    status = cl_scanmap_ex2(map, "owned-guard-scan", &verdict, &alert, &scanned,
+                           g_engine, &options, context, NULL, NULL, NULL, NULL, NULL, &report);
+    ck_assert_ptr_nonnull(report);
+    ck_assert_int_eq(cl_scan_report_get_status(report, &reported), CL_SUCCESS);
+    ck_assert_int_eq(reported, status);
+    ck_assert_int_eq(cl_scan_report_get_completion(report, &completion), CL_SUCCESS);
+    if (context && ((struct fmap_owned_guard_scan_state *)context)->callback_status == CL_VIRUS) {
+        ck_assert_ptr_nonnull(alert);
+        ck_assert_int_eq(verdict, CL_VERDICT_STRONG_INDICATOR);
+    }
+    if (incomplete) {
+        ck_assert_int_ne(status, CL_SUCCESS);
+        ck_assert_int_ne(completion, CL_SCAN_COMPLETION_COMPLETE);
+        if (status == CL_VIRUS) {
+            ck_assert_ptr_nonnull(alert);
+            ck_assert_int_eq(verdict, CL_VERDICT_STRONG_INDICATOR);
+        }
+    } else {
+        ck_assert_int_eq(status, CL_SUCCESS);
+        ck_assert_int_eq(completion, CL_SCAN_COMPLETION_COMPLETE);
+    }
+    cl_scan_report_free(report);
+    return status;
+}
+
+START_TEST(test_fmap_owned_guard_post_scan_cannot_clear_incomplete)
+{
+    unsigned int i;
+    for (i = 0; i < 3; i++) {
+        struct fmap_owned_test_state state;
+        struct fmap_owned_guard_test_state gate;
+        struct fmap_owned_guard_scan_state probe;
+        fmap_t *root, *owned;
+        int fd;
+        memset(&state, 0, sizeof(state));
+        memset(&gate, 0, sizeof(gate));
+        memset(&probe, 0, sizeof(probe));
+        root = fmap_pcre_test_create_map(4, &fd);
+        ck_assert_ptr_nonnull(root);
+        gate.live_bytes = root->len;
+        owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+            fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+        ck_assert_ptr_nonnull(owned);
+        probe.map = owned;
+        probe.gate = &gate;
+        probe.callback_status = i == 0 ? CL_SUCCESS : (i == 1 ? CL_BREAK : CL_VIRUS);
+        cl_engine_set_clcb_post_scan(g_engine, fmap_owned_guard_post_scan);
+        /* Prevent insertion; the callback count below separately detects a
+         * skipped callback. This flag does not disable cache lookup. */
+        owned->dont_cache_flag = true;
+        if (i == 2)
+            /* Debug-mode FP checking requests a hash after this callback's
+             * denial. Preserve that required I/O error and the visible alert;
+             * an incomplete detection is not a completed FP check. */
+            ck_assert_int_eq(fmap_owned_guard_scan_report(owned, &probe, true), CL_EREAD);
+        else
+            (void)fmap_owned_guard_scan_report(owned, &probe, true);
+        cl_engine_set_clcb_post_scan(g_engine, NULL);
+        ck_assert_uint_gt(probe.post_calls, 0);
+        ck_assert(fmap_owned_read_guard_failed(owned));
+        ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+        ck_assert_uint_eq(state.released, 1);
+        fmap_free(root);
+        ck_assert_int_eq(close(fd), 0);
+    }
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_rescan_cannot_clear_incomplete)
+{
+    struct fmap_owned_test_state state;
+    struct fmap_owned_guard_test_state gate;
+    fmap_t *root, *owned;
+    int fd;
+    memset(&state, 0, sizeof(state));
+    memset(&gate, 0, sizeof(gate));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    gate.live_bytes = root->len;
+    owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+    ck_assert_ptr_nonnull(owned);
+    (void)fmap_owned_guard_scan_report(owned, NULL, false);
+    {
+        cli_ctx ctx;
+        struct cl_scan_options options;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&options, 0, sizeof(options));
+        ctx.engine = g_engine;
+        ctx.options = &options;
+        ctx.fmap = owned;
+        /* Establish an actual positive cache lookup before the denial. */
+        ck_assert_int_eq(clean_cache_check(&ctx), CL_SUCCESS);
+    }
+    gate.deny = true;
+    ck_assert_ptr_null(fmap_need_off_once(owned, 0, 16));
+    gate.deny = false;
+    (void)fmap_owned_guard_scan_report(owned, NULL, true);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_prior_detection_and_trust)
+{
+    char signature_path[1024];
+    FILE *signature;
+    unsigned int sigs = 0, i;
+    ck_assert_int_lt(snprintf(signature_path, sizeof(signature_path), "%s/guard-prior.ndb", tmpdir), sizeof(signature_path));
+    signature = fopen(signature_path, "wb");
+    ck_assert_ptr_nonnull(signature);
+    ck_assert_int_ge(fputs("Guard.Prior.Detection:0:*:3131313131313131\n", signature), 0);
+    ck_assert_int_eq(fclose(signature), 0);
+    cl_engine_free(g_engine);
+    g_engine = cl_engine_new();
+    ck_assert_ptr_nonnull(g_engine);
+    ck_assert_int_eq(cl_load(signature_path, g_engine, &sigs, CL_DB_STDOPT), CL_SUCCESS);
+    ck_assert_uint_eq(sigs, 1);
+    ck_assert_int_eq(cl_engine_compile(g_engine), CL_SUCCESS);
+    for (i = 0; i < 3; i++) {
+        struct fmap_owned_test_state state;
+        struct fmap_owned_guard_test_state gate;
+        struct fmap_owned_guard_scan_state probe;
+        fmap_t *root, *owned;
+        cl_error_t status;
+        int fd;
+        memset(&state, 0, sizeof(state));
+        memset(&gate, 0, sizeof(gate));
+        memset(&probe, 0, sizeof(probe));
+        root = fmap_pcre_test_create_map(4, &fd);
+        ck_assert_ptr_nonnull(root);
+        gate.live_bytes = root->len;
+        owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+            fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+        ck_assert_ptr_nonnull(owned);
+        probe.map = owned;
+        probe.gate = &gate;
+        probe.require_prior_detection = true;
+        probe.callback_status = i == 0 ? CL_SUCCESS : (i == 1 ? CL_BREAK : CL_VERIFIED);
+        if (i == 2)
+            cl_engine_set_scan_callback(g_engine, fmap_owned_guard_modern_post_scan, CL_SCAN_CALLBACK_POST_SCAN);
+        else
+            cl_engine_set_clcb_post_scan(g_engine, fmap_owned_guard_post_scan);
+        status = fmap_owned_guard_scan_report(owned, &probe, true);
+        if (i == 0)
+            ck_assert_int_eq(status, CL_VIRUS);
+        /* Explicit trust may remove the alert, but cannot make the scan
+         * complete after the required read failed. */
+        cl_engine_set_clcb_post_scan(g_engine, NULL);
+        cl_engine_set_scan_callback(g_engine, NULL, CL_SCAN_CALLBACK_POST_SCAN);
+        ck_assert_uint_gt(probe.post_calls, 0);
+        ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+        ck_assert_uint_eq(state.released, 1);
+        fmap_free(root);
+        ck_assert_int_eq(close(fd), 0);
+    }
+}
+END_TEST
+
+START_TEST(test_fmap_owned_guard_cache_hash_denial_is_incomplete)
+{
+    struct fmap_owned_test_state state;
+    struct fmap_owned_guard_test_state gate;
+    struct cl_scan_options options;
+    cli_ctx ctx;
+    fmap_t *root, *owned;
+    int fd;
+    memset(&state, 0, sizeof(state));
+    memset(&gate, 0, sizeof(gate));
+    memset(&options, 0, sizeof(options));
+    memset(&ctx, 0, sizeof(ctx));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    gate.live_bytes = root->len;
+    owned = fmap_open_owned_handle_guarded(&state, root->len, fmap_owned_test_read,
+        fmap_owned_test_bind, fmap_owned_test_release, fmap_owned_test_guard, &gate, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert(!owned->have_hash[CLI_HASH_SHA2_256]);
+    ck_assert(!fmap_owned_read_guard_failed(owned));
+    ctx.engine = g_engine;
+    ctx.options = &options;
+    ctx.fmap = owned;
+    gate.deny = true;
+    /* A fresh digest is requested inside the real cache lookup. The guard
+     * must be reached and its failure must mark this context incomplete. */
+    ck_assert_int_eq(clean_cache_check(&ctx), CL_VIRUS);
+    ck_assert_uint_gt(gate.calls, 0);
+    ck_assert_uint_eq(state.reads, 0);
+    ck_assert(ctx.scan_incomplete);
+    ck_assert(!owned->have_hash[CLI_HASH_SHA2_256]);
+    ck_assert(fmap_owned_read_guard_failed(owned));
+    gate.deny = false;
+    (void)fmap_owned_guard_scan_report(owned, NULL, true);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_source_survives_caller_and_unaligned_slice)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *slice, *owned;
+    const unsigned char *data;
+    size_t page;
+    int fd, private_fd;
+
+    memset(&state, 0, sizeof(state));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    page = (size_t)root->pgsz;
+    slice = fmap_duplicate(root, page / 2, 2 * page, NULL);
+    ck_assert_ptr_nonnull(slice);
+    owned = fmap_open_owned_handle(&state, slice->len, fmap_owned_test_read,
+                                   fmap_owned_test_bind, fmap_owned_test_release, slice);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert(fmap_has_owned_source(owned));
+    ck_assert_uint_eq(fmap_pcre_subject_budget(root, false), FMAP_PCRE_PAGER_BUDGET_BYTES);
+    ck_assert_uint_eq(fmap_pcre_subject_budget(root, true), FMAP_RAM_PCRE_PAGER_BUDGET_BYTES);
+    ck_assert_uint_eq(fmap_pcre_subject_budget(owned, false), FMAP_PCRE_PAGER_BUDGET_BYTES);
+    ck_assert_uint_eq(fmap_pcre_subject_budget(owned, true), FMAP_RAM_PCRE_PAGER_BUDGET_BYTES);
+    ck_assert_uint_eq(fmap_pcre_subject_budget(NULL, true), FMAP_PCRE_PAGER_BUDGET_BYTES);
+    {
+        static const unsigned char byte = 0;
+        fmap_t *memory = fmap_open_memory(&byte, 1, NULL);
+        ck_assert_ptr_nonnull(memory);
+        ck_assert_uint_eq(fmap_pcre_subject_budget(memory, true), FMAP_PCRE_PAGER_BUDGET_BYTES);
+        fmap_free(memory);
+    }
+    ck_assert_uint_eq(state.bound, 1);
+    private_fd = fmap_fd(state.source);
+    ck_assert_int_ne(private_fd, fd);
+    free_duplicate_fmap(slice);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+
+    data = fmap_need_off_once(owned, 0, 2 * page);
+    ck_assert_ptr_nonnull(data);
+    ck_assert_uint_eq(data[0], 0x31);
+    ck_assert_uint_eq(data[page / 2], 0x32);
+    ck_assert_uint_eq(data[3 * page / 2], 0x33);
+    ck_assert_ptr_null(fmap_duplicate(owned, 0, owned->len, NULL));
+    free_duplicate_fmap(owned); /* wrong close must not free the owned header */
+    ck_assert_uint_eq(state.released, 0);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    ck_assert_int_eq(fcntl(private_fd, F_GETFD), -1);
+    ck_assert_int_eq(errno, EBADF);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+    ck_assert_uint_eq(state.released, 1);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_pager_replays_transformed_shorter_subject)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    const unsigned char *subject = NULL;
+    volatile const unsigned char *read_subject;
+    size_t page;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+    memset(&state, 0, sizeof(state));
+    state.transform = true;
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    page = (size_t)root->pgsz;
+    owned = fmap_open_owned_handle(&state, root->len / 2, fmap_owned_test_read,
+                                   fmap_owned_test_bind, fmap_owned_test_release, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_uint_eq(state.source->len, 4 * page);
+    ck_assert_uint_eq(owned->len, 2 * page);
+    fmap_free(root);
+    ck_assert_int_eq(close(fd), 0);
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(owned, page, &subject), CL_SUCCESS);
+    read_subject = subject;
+    ck_assert_uint_eq(read_subject[0], 0x11);
+    ck_assert_uint_eq(read_subject[page], 0x13);
+    ck_assert_uint_eq(read_subject[page / 2], 0x12);
+    ck_assert_uint_eq(read_subject[2 * page - 1], 0x14);
+    ck_assert_uint_eq(read_subject[0], 0x11);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(owned), CL_SUCCESS);
+    ck_assert_uint_le(owned->pcre_pager_peak_pages, 1);
+    ck_assert_uint_ge(state.reads, 3);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+    ck_assert_uint_eq(state.released, 1);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_source_partial_constructor_unwinds)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    unsigned int before, failures = 0;
+    int fd;
+#ifdef CLAMAV_TEST_MALLOC_WRAP
+    int allocator, nth;
+#endif
+
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+#ifdef CLAMAV_TEST_MALLOC_WRAP
+    for (allocator = 0; allocator < 2; allocator++) {
+        for (nth = 1; nth <= 4; nth++) {
+            memset(&state, 0, sizeof(state));
+            before = fmap_owned_test_open_fds();
+            fmap_owned_test_fail_malloc_after = allocator == 0 ? nth : 0;
+            fmap_owned_test_fail_calloc_after = allocator == 1 ? nth : 0;
+            owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                           fmap_owned_test_bind, fmap_owned_test_release, root);
+            fmap_owned_test_fail_malloc_after = 0;
+            fmap_owned_test_fail_calloc_after = 0;
+            /* The second calloc is the private raw-map header after dup(fd).
+             * Wrap the external allocator, not fmap_new's intra-TU call:
+             * linker symbol wrapping need not intercept locally defined calls. */
+            if (allocator == 1 && nth == 2)
+                ck_assert_ptr_null(owned);
+            if (owned == NULL) {
+                failures++;
+                ck_assert_uint_eq(state.bound, 0);
+                ck_assert_uint_eq(state.released, 0);
+            } else {
+                ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+                ck_assert_uint_eq(state.bound, 1);
+                ck_assert_uint_eq(state.released, 1);
+            }
+            ck_assert_uint_eq(fmap_owned_test_open_fds(), before);
+        }
+    }
+    ck_assert_uint_ge(failures, 2);
+#else
+    (void)state; (void)owned; (void)before; (void)failures;
+#endif
+    fmap_free(root);
+    close(fd);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_source_constructor_and_read_failures)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    int fd, failure;
+
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    memset(&state, 0, sizeof(state));
+    ck_assert_ptr_null(fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                              fmap_owned_test_bind, NULL, root));
+    ck_assert_uint_eq(state.bound, 0);
+    ck_assert_uint_eq(state.released, 0);
+    for (failure = 1; failure <= 3; failure++) {
+        memset(&state, 0, sizeof(state));
+        state.read_failure = failure;
+        owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                       fmap_owned_test_bind, fmap_owned_test_release, root);
+        ck_assert_ptr_nonnull(owned);
+        ck_assert_ptr_null(fmap_need_off_once(owned, 0, 1));
+        ck_assert_uint_eq(owned->paged, 0);
+        ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_SUCCESS);
+        ck_assert_ptr_null(owned);
+        ck_assert_uint_eq(state.released, 1);
+    }
+    memset(&state, 0, sizeof(state));
+    ck_assert_int_eq(fmap_pcre_test_advance_source_mtime(fd, root), 0);
+    ck_assert_ptr_null(fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                              fmap_owned_test_bind, fmap_owned_test_release, root));
+    ck_assert_uint_eq(state.bound, 0);
+    ck_assert_uint_eq(state.released, 0);
+    fmap_free(root);
+    close(fd);
+}
+END_TEST
+
+START_TEST(test_fmap_owned_source_public_and_internal_close)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    int fd, private_fd, public_close;
+
+    for (public_close = 0; public_close < 2; public_close++) {
+        memset(&state, 0, sizeof(state));
+        root = fmap_pcre_test_create_map(4, &fd);
+        ck_assert_ptr_nonnull(root);
+        owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                       fmap_owned_test_bind, fmap_owned_test_release, root);
+        ck_assert_ptr_nonnull(owned);
+        private_fd = fmap_fd(state.source);
+        fmap_free(root);
+        close(fd);
+        if (public_close)
+            cl_fmap_close(owned);
+        else
+            fmap_free(owned);
+        owned = NULL;
+        ck_assert_uint_eq(state.released, 1);
+        ck_assert_ptr_null(state.source);
+        ck_assert_int_eq(fcntl(private_fd, F_GETFD), -1);
+    }
+}
+END_TEST
+
+START_TEST(test_fmap_owned_source_mutation_and_cleanup_error)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    int fd;
+
+    memset(&state, 0, sizeof(state));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                   fmap_owned_test_bind, fmap_owned_test_release, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_int_eq(fmap_pcre_test_advance_source_mtime(fd, root), 0);
+    ck_assert_ptr_null(fmap_need_off_once(owned, 0, 1));
+    ck_assert_uint_eq(state.reads, 0);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    close(fd);
+
+    memset(&state, 0, sizeof(state));
+    state.cleanup_status = CL_EWRITE;
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                   fmap_owned_test_bind, fmap_owned_test_release, root);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EWRITE);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    fmap_free(root);
+    close(fd);
+}
+END_TEST
+
+#ifdef CLAMAV_TEST_PCRE_JOIN_WRAP
+#include <pthread.h>
+static int fmap_owned_test_fail_join;
+extern int __real_pthread_join(pthread_t thread, void **result);
+int __wrap_pthread_join(pthread_t thread, void **result)
+{
+    if (fmap_owned_test_fail_join) {
+        fmap_owned_test_fail_join--;
+        return EBUSY;
+    }
+    return __real_pthread_join(thread, result);
+}
+
+START_TEST(test_fmap_owned_pager_retains_full_lease_after_join_failure)
+{
+    struct fmap_owned_test_state state;
+    fmap_t *root, *owned;
+    const unsigned char *subject = NULL;
+    volatile const unsigned char *read_subject;
+    size_t page;
+    int fd, private_fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+    memset(&state, 0, sizeof(state));
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    page = (size_t)root->pgsz;
+    owned = fmap_open_owned_handle(&state, root->len, fmap_owned_test_read,
+                                   fmap_owned_test_bind, fmap_owned_test_release, root);
+    ck_assert_ptr_nonnull(owned);
+    private_fd = fmap_fd(state.source);
+    fmap_free(root);
+    close(fd);
+    ck_assert(fmap_pcre_subject_pager_eligible(owned));
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(owned, 2 * page, &subject), CL_SUCCESS);
+    read_subject = subject;
+    ck_assert_uint_eq(read_subject[0], 0x31);
+    ck_assert_uint_eq(read_subject[3 * page], 0x34);
+    ck_assert_uint_eq(read_subject[0], 0x31);
+    fmap_owned_test_fail_join = 1;
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_ptr_nonnull(owned);
+    ck_assert_ptr_nonnull(owned->pcre_pager);
+    ck_assert_uint_eq(state.released, 0);
+    ck_assert_int_ge(fcntl(private_fd, F_GETFD), 0);
+    /* A later proven join permits exactly-once destruction. The earlier join
+     * error remains sticky, so this safe cleanup is still an error result. */
+    ck_assert_int_eq(fmap_close_owned_handle(&owned), CL_EREAD);
+    ck_assert_ptr_null(owned);
+    ck_assert_uint_eq(state.released, 1);
+    ck_assert_int_eq(fcntl(private_fd, F_GETFD), -1);
+}
+END_TEST
+#endif
+
+START_TEST(test_fmap_pcre_pager_supports_shared_root_and_nested_maps)
+{
+    cl_fmap_t *root;
+    cl_fmap_t *consumer;
+    const unsigned char *subject = NULL;
+    volatile const unsigned char *read_subject;
+    size_t page_size;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+
+    root = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(root);
+    page_size = (size_t)root->pgsz;
+
+    /* HandlerType re-scans use a distinct fmap header over the full root
+     * mapping, with the root retaining ownership of its paging bitmap. */
+    consumer = fmap_duplicate(root, 0, root->len, NULL);
+    ck_assert_ptr_nonnull(consumer);
+    ck_assert(consumer->aging_owner == root);
+    ck_assert(fmap_pcre_subject_pager_eligible(consumer));
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(consumer, page_size, &subject), CL_SUCCESS);
+    read_subject = subject;
+    ck_assert_uint_eq(read_subject[0], 0x31U);
+    ck_assert_uint_eq(read_subject[3U * page_size], 0x34U);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(consumer), CL_SUCCESS);
+    ck_assert_uint_eq(root->paged, 0);
+    ck_assert_uint_eq(consumer->paged, 0);
+    ck_assert_msg(consumer->pcre_pager_peak_pages <= 1,
+                  "full-map duplicate pager exceeded its one-page residency budget");
+    free_duplicate_fmap(consumer);
+
+    /* Nested parser maps expose a slice into that same root VMA; faults must
+     * still be resolved and accounted in root coordinates. */
+    consumer = fmap_duplicate(root, page_size / 2U, 2U * page_size, NULL);
+    ck_assert_ptr_nonnull(consumer);
+    ck_assert(fmap_pcre_subject_pager_eligible(consumer));
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(consumer, page_size, &subject), CL_SUCCESS);
+    read_subject = subject;
+    ck_assert_uint_eq(read_subject[0], 0x31U);
+    ck_assert_uint_eq(read_subject[page_size / 2U], 0x32U);
+    ck_assert_uint_eq(read_subject[3U * page_size / 2U], 0x33U);
+    ck_assert_uint_eq(read_subject[2U * page_size - 1U], 0x33U);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(consumer), CL_SUCCESS);
+    ck_assert_uint_eq(root->paged, 0);
+    ck_assert_uint_eq(consumer->paged, 0);
+    ck_assert_msg(consumer->pcre_pager_peak_pages <= 1,
+                  "nested-map pager exceeded its one-page residency budget");
+
+    free_duplicate_fmap(consumer);
+    cl_fmap_close(root);
+    close(fd);
+}
+END_TEST
+
+START_TEST(test_fmap_pcre_pager_marks_mutated_source_incomplete)
+{
+    cl_fmap_t *map;
+    const unsigned char *subject = NULL;
+    unsigned char replacement = 0x7f;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+
+    map = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(map);
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(map, map->pgsz, &subject), CL_SUCCESS);
+    ck_assert_uint_eq(subject[0], 0x31U);
+    ck_assert_int_eq(pwrite(fd, &replacement, sizeof(replacement), 0), (ssize_t)sizeof(replacement));
+    ck_assert_int_eq(fmap_pcre_test_advance_source_mtime(fd, map), 0);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(map), CL_EREAD);
+    ck_assert_uint_eq(map->paged, 0);
+
+    cl_fmap_close(map);
+    close(fd);
+}
+END_TEST
+
+START_TEST(test_fmap_pcre_pager_rejects_source_changed_before_begin)
+{
+    cl_fmap_t *map;
+    const unsigned char *subject = NULL;
+    unsigned char replacement = 0x7f;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+
+    map = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(map);
+    ck_assert_int_eq(pwrite(fd, &replacement, sizeof(replacement), 0), (ssize_t)sizeof(replacement));
+    ck_assert_int_eq(fmap_pcre_test_advance_source_mtime(fd, map), 0);
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(map, map->pgsz, &subject), CL_EREAD);
+    ck_assert_ptr_null(subject);
+
+    cl_fmap_close(map);
+    close(fd);
+}
+END_TEST
+
+START_TEST(test_fmap_pcre_pager_marks_truncated_source_incomplete)
+{
+    cl_fmap_t *map;
+    const unsigned char *subject = NULL;
+    volatile unsigned char final_byte;
+    int fd;
+
+    if (getenv("CLAMAV_TEST_USERFAULTFD_PAGER") == NULL)
+        return;
+
+    map = fmap_pcre_test_create_map(4, &fd);
+    ck_assert_ptr_nonnull(map);
+    ck_assert_int_eq(fmap_pcre_subject_pager_begin(map, map->pgsz, &subject), CL_SUCCESS);
+    ck_assert_int_eq(ftruncate(fd, 0), 0);
+    final_byte = subject[map->len - 1U];
+    ck_assert_uint_eq(final_byte, 0U);
+    ck_assert_int_eq(fmap_pcre_subject_pager_end(map), CL_EREAD);
+    ck_assert_uint_eq(map->paged, 0);
+    ck_assert_uint_eq(map->pcre_pager_peak_pages, 0);
+
+    cl_fmap_close(map);
+    close(fd);
+}
+END_TEST
+#endif /* C_LINUX */
+
 START_TEST(test_fmap_aging_is_bounded_and_wraps)
 {
     struct synthetic_pread_state state;
@@ -7956,6 +10043,40 @@ START_TEST(test_fmap_release_unlocked_evicts_whole_subject_pages)
     ck_assert_uint_eq(data[0], synthetic_byte_at(0));
     ck_assert_msg(state.reads > reads_before, "evicted pages were not re-read");
 
+    cl_fmap_close(map);
+}
+END_TEST
+
+START_TEST(test_fmap_release_unlocked_refreshes_duplicate_page_count)
+{
+    struct synthetic_pread_state state;
+    cl_fmap_t *map;
+    cl_fmap_t *duplicate;
+    const unsigned char *data;
+    size_t length = 4 * 1024 * 1024;
+
+    memset(&state, 0, sizeof(state));
+    state.length  = length;
+    state.fail_at = -1;
+    map = cl_fmap_open_handle(&state, 0, length, synthetic_pread_cb, 1);
+    ck_assert_ptr_nonnull(map);
+
+    /* Model the Stored-ZIP path: CRC has populated the owner before the
+     * nested member view is duplicated, so its scalar page count is a copy. */
+    data = fmap_need_off_once(map, 0, length);
+    ck_assert_ptr_nonnull(data);
+    duplicate = fmap_duplicate(map, 0, length, NULL);
+    ck_assert_ptr_nonnull(duplicate);
+    ck_assert(duplicate->aging_owner == map);
+    ck_assert_uint_eq(duplicate->paged, map->paged);
+    ck_assert_msg(duplicate->paged > 0, "duplicate did not inherit resident-page snapshot");
+
+    fmap_release_unlocked(duplicate);
+    ck_assert_uint_eq(map->paged, 0);
+    ck_assert_uint_eq(duplicate->paged, 0);
+    ck_assert_uint_eq(synthetic_count_paged(map), 0);
+
+    free_duplicate_fmap(duplicate);
     cl_fmap_close(map);
 }
 END_TEST
@@ -8534,6 +10655,106 @@ START_TEST(test_authenticode_post_container_parse_failure_is_fail_visible)
 }
 END_TEST
 
+#ifdef C_LINUX
+START_TEST(test_normalized_hash_signature_survives_nonmatching_pcre)
+{
+    enum { INPUT_SIZE = 1048576 };
+    static const char tail[] = "EDGE-LATE-MARKER";
+    static const char hash_signature[] =
+        "b061fbdbf52376969b52d5e143b335776a7e3cdc709b8c1ec1a5f7a4504635f6:1048576:NormalizedHashPcreWindow\n";
+    static const char pcre_signature[] =
+        "NormalizedHashPcreNoMatch;Engine:81-255,Target:0;1;656467652d6c6174652d6d61726b6572;0/edge-late-markerX$/\n";
+    unsigned char block[4096];
+    char input_path[PATH_MAX], hash_path[PATH_MAX], pcre_path[PATH_MAX];
+    const char *work = getenv("TMPDIR");
+    const char *certs = getenv("CVD_CERTS_DIR");
+    const char *previous = getenv("CLAMAV_RAM_VIRTUAL_SCRIPT");
+    char *saved = previous ? strdup(previous) : NULL;
+    int input_fd, fd, pass;
+    size_t at;
+
+    if (!work)
+        work = "/tmp";
+    ck_assert_ptr_nonnull(certs);
+    if (previous)
+        ck_assert_ptr_nonnull(saved);
+    snprintf(input_path, sizeof(input_path), "%s/hash-pcre-window-%ld.bin", work, (long)getpid());
+    snprintf(hash_path, sizeof(hash_path), "%s/hash-pcre-window-%ld.hsb", work, (long)getpid());
+    snprintf(pcre_path, sizeof(pcre_path), "%s/hash-pcre-window-%ld.ldb", work, (long)getpid());
+    input_fd = open(input_path, O_CREAT | O_EXCL | O_RDWR | O_BINARY, 0600);
+    ck_assert_int_ge(input_fd, 0);
+    memset(block, 'A', sizeof(block));
+    for (at = 0; at < INPUT_SIZE; at += sizeof(block))
+        ck_assert_int_eq(write(input_fd, block, sizeof(block)), (ssize_t)sizeof(block));
+    ck_assert_int_eq(lseek(input_fd, INPUT_SIZE - (sizeof(tail) - 1U), SEEK_SET),
+                     INPUT_SIZE - (sizeof(tail) - 1U));
+    ck_assert_int_eq(write(input_fd, tail, sizeof(tail) - 1U), (ssize_t)(sizeof(tail) - 1U));
+    fd = open(hash_path, O_CREAT | O_EXCL | O_WRONLY | O_BINARY, 0600);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(write(fd, hash_signature, sizeof(hash_signature) - 1U),
+                     (ssize_t)(sizeof(hash_signature) - 1U));
+    ck_assert_int_eq(close(fd), 0);
+    fd = open(pcre_path, O_CREAT | O_EXCL | O_WRONLY | O_BINARY, 0600);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(write(fd, pcre_signature, sizeof(pcre_signature) - 1U),
+                     (ssize_t)(sizeof(pcre_signature) - 1U));
+    ck_assert_int_eq(close(fd), 0);
+    ck_assert_int_eq(setenv("CLAMAV_RAM_VIRTUAL_SCRIPT", "1", 1), 0);
+    ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
+
+    /* The hash-only control and the identical file plus a nonmatching PCRE
+     * must both detect. The latter used to hash a discarded final window. */
+    for (pass = 0; pass < 2; pass++) {
+        struct cl_engine *engine = cl_engine_new();
+        struct cl_scan_options options;
+        cl_scan_report_t *report = NULL;
+        cl_scan_report_metrics_t metrics;
+        cl_verdict_t verdict = CL_VERDICT_NOTHING_FOUND;
+        const char *alert = NULL;
+        uint64_t scanned = 0;
+        unsigned int sigs = 0;
+        fmap_t *map;
+
+        ck_assert_ptr_nonnull(engine);
+        ck_assert_int_eq(cl_engine_set_str(engine, CL_ENGINE_TMPDIR, work), CL_SUCCESS);
+        ck_assert_int_eq(cl_engine_set_str(engine, CL_ENGINE_CVDCERTSDIR, certs), CL_SUCCESS);
+        ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_DISABLE_CACHE, 1), CL_SUCCESS);
+        ck_assert_int_eq(cl_load(hash_path, engine, &sigs, CL_DB_STDOPT), CL_SUCCESS);
+        if (pass)
+            ck_assert_int_eq(cl_load(pcre_path, engine, &sigs, CL_DB_STDOPT), CL_SUCCESS);
+        ck_assert_uint_eq(sigs, pass ? 2 : 1);
+        ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
+        map = fmap_new(input_fd, 0, INPUT_SIZE, NULL, input_path);
+        ck_assert_ptr_nonnull(map);
+        ck_assert(map->aging);
+        memset(&options, 0, sizeof(options));
+        options.parse = CL_SCAN_PARSE_HTML;
+        ck_assert_int_eq(cl_scanmap_ex2(map, input_path, &verdict, &alert, &scanned,
+                                        engine, &options, NULL, NULL, NULL, NULL,
+                                        "CL_TYPE_TEXT_ASCII", NULL, &report), CL_VIRUS);
+        ck_assert_int_eq(verdict, CL_VERDICT_STRONG_INDICATOR);
+        ck_assert_str_eq(alert, "NormalizedHashPcreWindow.UNOFFICIAL");
+        ck_assert_ptr_nonnull(report);
+        ck_assert_int_eq(cl_scan_report_get_metrics(report, &metrics), CL_SUCCESS);
+        ck_assert_uint_eq(metrics.skipped_operations, 0);
+        cl_scan_report_free(report);
+        fmap_free(map);
+        cl_engine_free(engine);
+    }
+    if (saved) {
+        ck_assert_int_eq(setenv("CLAMAV_RAM_VIRTUAL_SCRIPT", saved, 1), 0);
+        free(saved);
+    } else {
+        ck_assert_int_eq(unsetenv("CLAMAV_RAM_VIRTUAL_SCRIPT"), 0);
+    }
+    ck_assert_int_eq(close(input_fd), 0);
+    ck_assert_int_eq(unlink(input_path), 0);
+    ck_assert_int_eq(unlink(hash_path), 0);
+    ck_assert_int_eq(unlink(pcre_path), 0);
+}
+END_TEST
+#endif
+
 START_TEST(test_fmap_hash_read_failure_is_fail_visible)
 {
     size_t length = (size_t)10 * 1024 * 1024 + 1;
@@ -9042,20 +11263,100 @@ static off_t zip_stream_pread_cb(void *handle, void *buf, size_t count, off_t of
 static const uint8_t *zip_stream_expected;
 static size_t zip_stream_expected_length;
 static unsigned int zip_stream_callback_calls;
+static uint32_t zip_stream_callback_attributes;
 static cl_error_t zip_stream_callback_result;
 static uint64_t zip_stream_temporary_limit;
+static bool zip_stream_mutate_after_readback;
+static size_t zip_stream_mutation_offset;
+static const char *zip_stream_last_incomplete_reason;
+static bool zip_stream_capture_tempfile;
+static char *zip_stream_captured_tempfile;
+
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+/* Passive physical-write regression, not decoder-error-only coverage. Observe
+ * exactly one real output inode during one explicit fixture call; never skip
+ * writes or select based on payload bytes. All state is off by default. */
+static bool zip_extent_observe_requested;
+static cli_ctx *zip_extent_observe_ctx;
+static struct {
+    int fd;
+    bool bound;
+    bool bad_metadata;
+    bool unreserved_write;
+    dev_t device;
+    ino_t inode;
+    uint64_t admitted;
+    uint64_t actual_bytes;
+    uint64_t file_peak;
+    uint64_t reservation_at_writes;
+    uint64_t released_temporary;
+    uint64_t temporary_peak;
+    size_t before_calls;
+    size_t after_calls;
+} zip_extent_observation;
+
+static void zip_extent_observe_write(int fd, size_t requested, size_t written, int after)
+{
+    STATBUF sb;
+    off_t offset;
+
+    if (zip_extent_observe_ctx == NULL || FSTAT(fd, &sb) != 0 ||
+        !S_ISREG(sb.st_mode) || sb.st_size < 0 ||
+        (offset = lseek(fd, 0, SEEK_CUR)) < 0) {
+        zip_extent_observation.bad_metadata = true;
+        return;
+    }
+    if (!zip_extent_observation.bound) {
+        if (after || sb.st_size != 0 || offset != 0)
+            zip_extent_observation.bad_metadata = true;
+        zip_extent_observation.bound = true;
+        zip_extent_observation.fd = fd;
+        zip_extent_observation.device = sb.st_dev;
+        zip_extent_observation.inode = sb.st_ino;
+    }
+    if (fd != zip_extent_observation.fd ||
+        sb.st_dev != zip_extent_observation.device || sb.st_ino != zip_extent_observation.inode ||
+        zip_extent_observe_ctx->temporary_bytes != zip_extent_observation.admitted)
+        zip_extent_observation.bad_metadata = true;
+    zip_extent_observation.reservation_at_writes = zip_extent_observe_ctx->temporary_bytes;
+    if (!after) {
+        zip_extent_observation.before_calls++;
+        if ((uint64_t)sb.st_size != zip_extent_observation.actual_bytes ||
+            (uint64_t)offset != zip_extent_observation.actual_bytes)
+            zip_extent_observation.bad_metadata = true;
+        return;
+    }
+    zip_extent_observation.after_calls++;
+    if (written > requested || (uint64_t)written > UINT64_MAX - zip_extent_observation.actual_bytes) {
+        zip_extent_observation.bad_metadata = true;
+        return;
+    }
+    zip_extent_observation.actual_bytes += (uint64_t)written;
+    if ((uint64_t)sb.st_size > zip_extent_observation.file_peak)
+        zip_extent_observation.file_peak = (uint64_t)sb.st_size;
+    if ((uint64_t)sb.st_size != zip_extent_observation.actual_bytes ||
+        (uint64_t)offset != zip_extent_observation.actual_bytes)
+        zip_extent_observation.bad_metadata = true;
+    if ((uint64_t)sb.st_size > zip_extent_observation.admitted ||
+        zip_extent_observation.actual_bytes > zip_extent_observation.admitted)
+        zip_extent_observation.unreserved_write = true;
+}
+#endif
 
 static cl_error_t zip_stream_test_cb(int fd, const char *filepath, cli_ctx *ctx, const char *name, uint32_t attributes)
 {
     uint8_t *actual = NULL;
     STATBUF sb;
 
-    UNUSEDPARAM(filepath);
     UNUSEDPARAM(ctx);
     UNUSEDPARAM(name);
-    UNUSEDPARAM(attributes);
-
+    zip_stream_callback_attributes = attributes;
     zip_stream_callback_calls++;
+    if (zip_stream_capture_tempfile) {
+        ck_assert_ptr_null(zip_stream_captured_tempfile);
+        zip_stream_captured_tempfile = strdup(filepath);
+        ck_assert_ptr_nonnull(zip_stream_captured_tempfile);
+    }
     ck_assert_int_eq(FSTAT(fd, &sb), 0);
     ck_assert_msg((uint64_t)sb.st_size == zip_stream_expected_length,
                   "ZIP callback got %llu bytes, expected %zu",
@@ -9069,6 +11370,15 @@ static cl_error_t zip_stream_test_cb(int fd, const char *filepath, cli_ctx *ctx,
         ck_assert_msg(0 == memcmp(actual, zip_stream_expected, zip_stream_expected_length),
                       "ZIP callback received incomplete or corrupted tail data");
         free(actual);
+    }
+
+    if (zip_stream_mutate_after_readback) {
+        static const uint8_t changed = '!';
+        ck_assert_msg(zip_stream_mutation_offset < zip_stream_expected_length,
+                      "ZIP mutation offset must be within the member");
+        ck_assert_int_eq(lseek(fd, (off_t)zip_stream_mutation_offset, SEEK_SET),
+                         (off_t)zip_stream_mutation_offset);
+        ck_assert_uint_eq(cli_writen(fd, &changed, 1), 1);
     }
 
     return zip_stream_callback_result;
@@ -10011,10 +12321,30 @@ static cl_error_t zip_stream_run(
     zip_stream_callback_result = callback_result;
 
     *files_unzipped = 0;
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+    if (zip_extent_observe_requested) {
+        ck_assert_ptr_null(clamav_test_zip_write_observer);
+        memset(&zip_extent_observation, 0, sizeof(zip_extent_observation));
+        zip_extent_observation.fd = -1;
+        zip_extent_observation.admitted = advertised_size;
+        zip_extent_observe_ctx = &ctx;
+        clamav_test_zip_write_observer = zip_extent_observe_write;
+    }
+#endif
     ret = unzip_single_internal(&ctx, 0, zip_stream_test_cb);
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+    if (zip_extent_observe_requested) {
+        /* Disable before assertions/fixture teardown; never leak a stack ctx. */
+        clamav_test_zip_write_observer = NULL;
+        zip_extent_observe_ctx = NULL;
+        zip_extent_observation.released_temporary = ctx.temporary_bytes;
+        zip_extent_observation.temporary_peak = ctx.temporary_peak;
+    }
+#endif
     *files_unzipped = zip_stream_callback_calls;
     *max_read        = state.max_read;
     *scan_incomplete = ctx.scan_incomplete;
+    zip_stream_last_incomplete_reason = ctx.scan_incomplete_reason;
     cl_fmap_close(map);
     free(archive);
     return ret;
@@ -10106,6 +12436,90 @@ START_TEST(test_zip_stream_stored_refill_bound_and_tail)
 }
 END_TEST
 
+#if defined(C_LINUX)
+START_TEST(test_zip_failed_output_diagnostic_retains_only_failed_member)
+{
+    static const uint8_t input[] = "ZIP retained-output diagnostic";
+    static const char suffix[] = ".zip-readback-failed";
+    const char *previous = getenv("CLAMAV_ZIP_RETAIN_FAILED_OUTPUT_DIAG");
+    char *saved = previous != NULL ? strdup(previous) : NULL;
+    char *retained;
+    size_t max_read;
+    size_t files_unzipped;
+    bool incomplete;
+    cl_error_t ret;
+    struct stat sb;
+    int retained_fd;
+    uint8_t changed;
+
+    ck_assert_msg(previous == NULL || saved != NULL, "environment backup allocation failed");
+    ck_assert_int_eq(setenv("CLAMAV_ZIP_RETAIN_FAILED_OUTPUT_DIAG", "1", 1), 0);
+    zip_stream_capture_tempfile = true;
+    zip_stream_mutate_after_readback = true;
+    zip_stream_mutation_offset = 4;
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    zip_stream_mutate_after_readback = false;
+    zip_stream_capture_tempfile = false;
+    zip_stream_mutation_offset = 0;
+    ck_assert_int_eq(ret, CL_EUNPACK);
+    ck_assert(incomplete);
+    ck_assert_uint_eq(files_unzipped, 1);
+    ck_assert_ptr_nonnull(zip_stream_captured_tempfile);
+    retained = malloc(strlen(zip_stream_captured_tempfile) + sizeof(suffix));
+    ck_assert_ptr_nonnull(retained);
+    sprintf(retained, "%s%s", zip_stream_captured_tempfile, suffix);
+    ck_assert_int_eq(stat(retained, &sb), 0);
+    ck_assert_msg((uint64_t)sb.st_size == sizeof(input) - 1U, "retained output size changed");
+    retained_fd = open(retained, O_RDONLY);
+    ck_assert_int_ge(retained_fd, 0);
+    ck_assert_int_eq(pread(retained_fd, &changed, 1, 4), 1);
+    ck_assert_int_eq(changed, '!');
+    ck_assert_int_eq(close(retained_fd), 0);
+    ck_assert_int_eq(access(zip_stream_captured_tempfile, F_OK), -1);
+    ck_assert_int_eq(unlink(retained), 0);
+    free(retained);
+    free(zip_stream_captured_tempfile);
+    zip_stream_captured_tempfile = NULL;
+    if (saved != NULL) {
+        ck_assert_int_eq(setenv("CLAMAV_ZIP_RETAIN_FAILED_OUTPUT_DIAG", saved, 1), 0);
+        free(saved);
+    } else {
+        ck_assert_int_eq(unsetenv("CLAMAV_ZIP_RETAIN_FAILED_OUTPUT_DIAG"), 0);
+    }
+}
+END_TEST
+#endif
+
+START_TEST(test_zip_output_changed_after_readback_chunk_boundary_is_fail_visible)
+{
+    const size_t length = 3U * 16U * 1024U + 17U;
+    uint8_t *input = malloc(length);
+    size_t max_read;
+    size_t files_unzipped;
+    bool incomplete;
+    cl_error_t ret;
+
+    ck_assert_ptr_nonnull(input);
+    zip_stream_fill(input, length);
+    zip_stream_mutation_offset = 2U * 16U * 1024U + 7U;
+    zip_stream_mutate_after_readback = true;
+    ret = zip_stream_run(input, length, length, ZIP_TEST_METHOD_STORED,
+                         length, input, length, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    zip_stream_mutate_after_readback = false;
+    zip_stream_mutation_offset = 0;
+
+    ck_assert_int_eq(ret, CL_EUNPACK);
+    ck_assert_uint_eq(zip_stream_callback_calls, 1);
+    ck_assert_uint_eq(files_unzipped, 1);
+    ck_assert(incomplete);
+    free(input);
+}
+END_TEST
+
 START_TEST(test_zip_temporary_limit_is_fail_visible)
 {
     static const uint8_t input[] = "ZIP temporary quota";
@@ -10126,6 +12540,240 @@ START_TEST(test_zip_temporary_limit_is_fail_visible)
     ck_assert(incomplete);
 }
 END_TEST
+
+#if defined(C_LINUX) && defined(CLAMAV_TEST_JS_IO_WRAP)
+#include "ram_swap_check.h"
+#include <pthread.h>
+
+/* Matches check_jsnorm.c's private scoped read-fault API. These are explicitly
+ * synthetic FILE metadata faults, not kernel /proc or hardware measurements. */
+enum zip_swap_fixture_fault {
+    ZIP_SWAP_FIXTURE_REAL = 0,
+    ZIP_SWAP_FIXTURE_ERROR = 1,
+    ZIP_SWAP_FIXTURE_AMBIGUOUS = 2,
+    ZIP_SWAP_FIXTURE_ERROR_EOF = 3,
+    ZIP_SWAP_FIXTURE_DATA_ERROR = 4
+};
+
+static FILE *zip_swap_synthetic_stream(const char *metadata)
+{
+    FILE *stream = tmpfile();
+    size_t length = strlen(metadata);
+
+    ck_assert_ptr_nonnull(stream);
+    ck_assert_msg(length < 1024U, "bounded synthetic swap metadata only");
+    ck_assert_uint_eq(fwrite(metadata, 1, length, stream), length);
+    ck_assert_int_eq(fflush(stream), 0);
+    ck_assert_int_eq(fseek(stream, 0, SEEK_SET), 0);
+    ck_assert_int_eq(clamav_test_fail_fgets, 0);
+    ck_assert_int_eq(clamav_test_fail_ferror, 0);
+    ck_assert_int_eq(clamav_test_fail_fread, 0);
+    ck_assert_int_eq(clamav_test_fail_fclose, 0);
+    return stream;
+}
+
+static cl_error_t zip_swap_synthetic_call(cli_ctx *ctx, const char *metadata,
+                                         int fault_call, int fault_kind,
+                                         int fail_close, int fail_open,
+                                         int expected_reads)
+{
+    FILE *stream = zip_swap_synthetic_stream(metadata);
+    int observations[8];
+    cl_error_t ret;
+
+    clamav_test_zip_swap_begin(stream, fault_call, fault_kind, fail_close, fail_open);
+    ret = cli_zip_check_no_swap(ctx); /* Actual production helper, no local clone. */
+    clamav_test_zip_swap_end(observations); /* Off before cleanup/assertions. */
+    if (observations[3] == 0)
+        ck_assert_int_eq(fclose(stream), 0); /* Never delivered / not consumed. */
+    ck_assert_int_eq(observations[0], 1); /* Exact fixed-path real helper call. */
+    ck_assert_int_eq(observations[1], expected_reads);
+    ck_assert_int_eq(observations[2], fail_open ? 0 : 1); /* No fclose retry. */
+    ck_assert_int_eq(observations[3], fail_open ? 0 : 1); /* Real close consumed. */
+    ck_assert_int_eq(observations[6], 0); /* No post-close reads/queries/reopen. */
+    ck_assert_int_eq(observations[7], fail_open ? 0 : 1);
+    if (ret == CL_SUCCESS) {
+        ck_assert_int_ge(observations[4], 1); /* EOF explicitly checked. */
+        ck_assert_int_ge(observations[5], 2); /* Header and terminal ferror. */
+    }
+    return ret;
+}
+
+/* SOURCE-ONLY/UNRUN additions: reuse four existing metadata forms, not a second
+ * parser matrix. table_absent is independent of the once-only close outcome. */
+static void ram_swap_synthetic_result_check(const char *metadata, int fail_close,
+                                            int expected_reads, int expected_absent)
+{
+    struct cli_ram_swap_result result;
+    FILE *stream;
+    int observations[8], ret, saved_errno, cancel_state;
+
+    ck_assert_int_eq(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state), 0);
+    stream = zip_swap_synthetic_stream(metadata);
+    memset(&result, 0xa5, sizeof(result));
+    clamav_test_zip_swap_begin(stream, 0, ZIP_SWAP_FIXTURE_REAL, fail_close, 0);
+    errno = EDOM;
+    ret = cli_ram_swap_check(&result); /* Real shared helper; synthetic FILE data. */
+    saved_errno = errno;
+    clamav_test_zip_swap_end(observations); /* Off before cleanup/assertions. */
+    if (observations[3] == 0)
+        ck_assert_int_eq(fclose(stream), 0); /* Undelivered/unconsumed only. */
+    ck_assert_int_eq(pthread_setcancelstate(cancel_state, NULL), 0);
+
+    ck_assert_int_eq(saved_errno, EDOM);
+    ck_assert_int_eq(ret, expected_absent && !fail_close);
+    ck_assert_int_eq(result.table_absent, expected_absent);
+    ck_assert_int_eq(result.opened, 1);
+    ck_assert_int_eq(result.close_attempted, 1);
+    ck_assert_int_eq(result.close_failed, fail_close);
+    ck_assert_int_eq(result.unsupported, 0);
+    ck_assert_int_eq(result.open_errno, 0);
+    ck_assert_int_eq(result.close_errno, fail_close ? EIO : 0);
+    ck_assert_int_eq(observations[0], 1);
+    ck_assert_int_eq(observations[1], expected_reads);
+    ck_assert_int_eq(observations[2], 1); /* No close retry, even after EIO. */
+    ck_assert_int_eq(observations[3], 1); /* Wrapper consumed the real FILE. */
+    ck_assert_int_eq(observations[6], 0); /* No post-close query/read/reopen. */
+    ck_assert_int_eq(observations[7], 1);
+    if (expected_absent) {
+        ck_assert_int_ge(observations[4], 1);
+        ck_assert_int_ge(observations[5], 2);
+    }
+}
+
+static void ram_swap_null_result_check(void)
+{
+    int observations[8], ret, saved_errno, cancel_state;
+    size_t i;
+
+    ck_assert_int_eq(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state), 0);
+    /* Active hook with no stream: any fixed-path open is counted as bad access. */
+    clamav_test_zip_swap_begin(NULL, 0, ZIP_SWAP_FIXTURE_REAL, 0, 0);
+    errno = EDOM;
+    ret = cli_ram_swap_check(NULL);
+    saved_errno = errno;
+    clamav_test_zip_swap_end(observations);
+    ck_assert_int_eq(pthread_setcancelstate(cancel_state, NULL), 0);
+    ck_assert_int_eq(ret, 0);
+    ck_assert_int_eq(saved_errno, EDOM);
+    for (i = 0; i < sizeof(observations) / sizeof(observations[0]); i++)
+        ck_assert_int_eq(observations[i], 0);
+}
+
+START_TEST(test_zip_no_swap_stream_proof_and_faults)
+{
+    static const char header[] = "Filename Type Size Used Priority\n";
+    const struct {
+        const char *name;
+        const char *metadata;
+        int fault_call, fault_kind, fail_close, fail_open, reads;
+        cl_error_t result;
+        unsigned int skips;
+    } cases[] = {
+        {"valid-header-only", header, 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 2, CL_SUCCESS, 0},
+        {"valid-tab-columns", "Filename\tType\tSize\tUsed\tPriority\n", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 2, CL_SUCCESS, 0},
+        {"enabled-swap", "Filename Type Size Used Priority\n/dev/synthetic partition 16 0 -1\n", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 2, CL_ERESOURCE, 1},
+        {"empty", "", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 1, CL_ERESOURCE, 1},
+        {"truncated-header", "Filename Type Size Used Priority", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 1, CL_ERESOURCE, 1},
+        {"wrong-header-column", "Filename Type Bytes Used Priority\n", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 1, CL_ERESOURCE, 1},
+        {"missing-header-column", "Filename Type Size Used\n", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 1, CL_ERESOURCE, 1},
+        {"extra-header-column", "Filename Type Size Used Priority EXTRA\n", 0, ZIP_SWAP_FIXTURE_REAL, 0, 0, 1, CL_ERESOURCE, 1},
+        {"first-read-error", header, 1, ZIP_SWAP_FIXTURE_ERROR, 0, 0, 1, CL_ERESOURCE, 1},
+        {"header-data-with-error", header, 1, ZIP_SWAP_FIXTURE_DATA_ERROR, 0, 0, 1, CL_ERESOURCE, 1},
+        {"second-read-error", header, 2, ZIP_SWAP_FIXTURE_ERROR, 0, 0, 2, CL_ERESOURCE, 1},
+        {"second-NULL-without-EOF", header, 2, ZIP_SWAP_FIXTURE_AMBIGUOUS, 0, 0, 2, CL_ERESOURCE, 1},
+        {"second-error-and-EOF", header, 2, ZIP_SWAP_FIXTURE_ERROR_EOF, 0, 0, 2, CL_ERESOURCE, 1},
+        {"open-failure", header, 0, ZIP_SWAP_FIXTURE_REAL, 0, 1, 0, CL_ERESOURCE, 1},
+        {"close-failure-once", header, 0, ZIP_SWAP_FIXTURE_REAL, 1, 0, 2, CL_ERESOURCE, 1},
+        {"unknown-plus-close-failure", "Filename Type WRONG Used Priority\n", 0, ZIP_SWAP_FIXTURE_REAL, 1, 0, 1, CL_ERESOURCE, 2},
+    };
+    size_t i;
+
+    /* Real header-only positives precede faulted negatives, establishing the
+     * fopen route, real fgets/EOF semantics and one actual fclose first. */
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cli_ctx ctx;
+        cl_scan_report_t *report = NULL;
+        cl_error_t ret;
+
+        memset(&ctx, 0, sizeof(ctx));
+        ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+        ctx.report = report;
+        ret = zip_swap_synthetic_call(&ctx, cases[i].metadata, cases[i].fault_call,
+                                      cases[i].fault_kind, cases[i].fail_close,
+                                      cases[i].fail_open, cases[i].reads);
+        ck_assert_msg(ret == cases[i].result, "%s: expected exact helper status", cases[i].name);
+        ck_assert_int_eq(ctx.scan_incomplete, cases[i].result != CL_SUCCESS);
+        ck_assert_uint_eq(ctx.skipped_operations, cases[i].skips);
+        ck_assert(report->required_cleanup_failures == (uint64_t)cases[i].fail_close);
+        ck_assert(!report->finalized && !report->has_result);
+        ck_assert_ptr_null(report->reason);
+        ck_assert_int_eq(report->status, CL_SUCCESS);
+        ck_assert_int_eq(report->verdict, CL_VERDICT_NOTHING_FOUND);
+        if (cases[i].result != CL_SUCCESS)
+            ck_assert_str_eq(ctx.scan_incomplete_reason,
+                             cases[i].fail_close && cases[i].skips == 1 ?
+                                 "ZIP RAM swap-state stream cleanup failed" :
+                                 "ZIP RAM member has swap enabled or swap state is unknown");
+        else
+            ck_assert_ptr_null(ctx.scan_incomplete_reason);
+        cl_scan_report_free(report);
+
+        /* Four direct-result boundaries, retaining every existing ZIP outcome. */
+        if (strcmp(cases[i].name, "valid-header-only") == 0 ||
+            strcmp(cases[i].name, "wrong-header-column") == 0 || cases[i].fail_close)
+            ram_swap_synthetic_result_check(cases[i].metadata, cases[i].fail_close,
+                                             cases[i].reads,
+                                             cases[i].result == CL_SUCCESS ||
+                                                 (cases[i].fail_close && cases[i].skips == 1));
+    }
+    ram_swap_null_result_check();
+}
+END_TEST
+
+START_TEST(test_zip_no_swap_close_keeps_report_finalization_live)
+{
+    static const char prior_reason[] = "earlier synthetic required-path failure";
+    unsigned int finalized_first;
+
+    for (finalized_first = 0; finalized_first < 2; finalized_first++) {
+        cli_ctx ctx;
+        cl_scan_report_t *report = NULL;
+        cl_error_t ret;
+
+        memset(&ctx, 0, sizeof(ctx));
+        ck_assert_int_eq(cli_scan_report_create(&report, NULL), CL_SUCCESS);
+        ctx.report = report;
+        cli_mark_scan_incomplete(&ctx, prior_reason);
+        if (finalized_first)
+            cli_scan_report_finish(report, &ctx, CL_VIRUS, CL_VERDICT_STRONG_INDICATOR,
+                                   "Test.ZIP.Swap.PreservedDetection");
+        ret = zip_swap_synthetic_call(&ctx, "Filename Type WRONG Used Priority\n",
+                                      0, ZIP_SWAP_FIXTURE_REAL, 1, 0, 1);
+        ck_assert_int_eq(ret, CL_ERESOURCE);
+        ck_assert(ctx.scan_incomplete);
+        ck_assert_uint_eq(ctx.skipped_operations, 3); /* earlier + unknown + close */
+        ck_assert_str_eq(ctx.scan_incomplete_reason, prior_reason);
+        ck_assert(report->required_cleanup_failures == 1);
+        if (!finalized_first) {
+            ck_assert(!report->finalized && !report->has_result);
+            ck_assert_ptr_null(report->reason);
+            cli_scan_report_finish(report, &ctx, CL_VIRUS, CL_VERDICT_STRONG_INDICATOR,
+                                   "Test.ZIP.Swap.LaterDetection");
+        }
+        ck_assert(report->finalized && report->has_result);
+        ck_assert_int_eq(report->status, CL_VIRUS);
+        ck_assert_int_eq(report->verdict, CL_VERDICT_STRONG_INDICATOR);
+        ck_assert_int_eq(report->completion, CL_SCAN_COMPLETION_DETECTION_TERMINATED);
+        ck_assert_str_eq(report->reason, prior_reason);
+        ck_assert_str_eq(report->last_alert, finalized_first ?
+                         "Test.ZIP.Swap.PreservedDetection" : "Test.ZIP.Swap.LaterDetection");
+        assert_required_cleanup_counter_json(report, 1);
+        cl_scan_report_free(report);
+    }
+}
+END_TEST
+#endif
 
 START_TEST(test_zip_missing_map_is_fail_visible)
 {
@@ -10276,6 +12924,9 @@ START_TEST(test_zip_stream_zipcrypto_stored_is_bounded)
                                  &files_unzipped);
     ck_assert_int_eq(ret, CL_SUCCESS);
     ck_assert_uint_eq(files_unzipped, 1);
+    /* A boolean true is NORMALIZED (0x1), not DECRYPTED (0x2).
+     * Mislabeling a real child suppresses its logical/file admission. */
+    ck_assert_uint_eq(zip_stream_callback_attributes, LAYER_ATTRIBUTES_DECRYPTED);
     ck_assert(!incomplete);
     ck_assert_msg(max_read <= CLI_ZIP_INPUT_CHUNK_SIZE + (size_t)cli_getpagesize(),
                   "ZipCrypto requested %zu bytes in one fmap read", max_read);
@@ -10422,6 +13073,110 @@ START_TEST(test_zip_stream_exact_limit_and_n_plus_one)
 }
 END_TEST
 
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+START_TEST(test_zip_deflate_admitted_extent_bounds_physical_writes)
+{
+    const size_t length = 3U * BUFSIZ + 17U;
+    uint8_t *input = malloc(length);
+    /* Successful exact admission and genuine callback-status propagation
+     * establish observer activity before any malformed declaration case. */
+    const struct {
+        const char *name;
+        size_t actual;
+        size_t declared;
+        size_t file_limit;
+        size_t temporary_limit;
+        size_t expected_peak;
+        cl_error_t callback;
+        cl_error_t result;
+    } cases[] = {
+        {"truthful-clean", 3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U,
+         3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U, CL_SUCCESS, CL_SUCCESS},
+        {"truthful-detection", 3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U,
+         3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U, 3U * BUFSIZ + 17U, CL_VIRUS, CL_VIRUS},
+        {"zero-declaration", 3U * BUFSIZ + 17U, 0,
+         4U * BUFSIZ, BUFSIZ, 0, CL_SUCCESS, CL_EUNPACK},
+        {"declaration-before-first-chunk", 3U * BUFSIZ + 17U, BUFSIZ - 1U,
+         4U * BUFSIZ, BUFSIZ - 1U, 0, CL_SUCCESS, CL_EUNPACK},
+        {"tight-quota-mid-chunk", 3U * BUFSIZ + 17U, BUFSIZ + 1U,
+         4U * BUFSIZ, BUFSIZ + 1U, BUFSIZ, CL_SUCCESS, CL_EUNPACK},
+        {"tight-quota-exact-chunk", 3U * BUFSIZ + 17U, 2U * BUFSIZ,
+         4U * BUFSIZ, 2U * BUFSIZ, 2U * BUFSIZ, CL_SUCCESS, CL_EUNPACK},
+        {"file-Nplus1-precedes-extent", 2U * BUFSIZ + 1U, 2U * BUFSIZ,
+         2U * BUFSIZ, 2U * BUFSIZ, 2U * BUFSIZ, CL_SUCCESS, CL_EMAXSIZE},
+    };
+    size_t i;
+
+    ck_assert_ptr_nonnull(input);
+    zip_stream_fill(input, length);
+    ck_assert(!zip_extent_observe_requested);
+    ck_assert_ptr_null(clamav_test_zip_write_observer);
+    ck_assert_int_eq(clamav_test_fail_write, 0);
+    ck_assert_int_eq(clamav_test_short_write, 0);
+    ck_assert_int_eq(clamav_test_corrupt_write, 0);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t *compressed;
+        size_t compressed_length, max_read, files_unzipped;
+        bool incomplete;
+        cl_error_t ret;
+
+        compressed = zip_stream_raw_deflate(input, cases[i].actual, &compressed_length);
+        ck_assert_msg(compressed_length > 0 && compressed_length <= CLI_ZIP_INPUT_CHUNK_SIZE,
+                      "%s: finite fixture must fit one input refill for exact BUFSIZ output-prefix assertions", cases[i].name);
+        zip_stream_temporary_limit = cases[i].temporary_limit;
+        zip_extent_observe_requested = true;
+        ret = zip_stream_run(compressed, compressed_length, cases[i].declared,
+                             ZIP_TEST_METHOD_DEFLATE, cases[i].file_limit,
+                             input, cases[i].actual, cases[i].callback,
+                             &max_read, &incomplete, &files_unzipped);
+        zip_extent_observe_requested = false;
+        zip_stream_temporary_limit = 0;
+        free(compressed);
+
+        ck_assert_msg(ret == cases[i].result, "%s: expected %s, got %s",
+                      cases[i].name, cl_strerror(cases[i].result), cl_strerror(ret));
+        ck_assert_ptr_null(clamav_test_zip_write_observer);
+        ck_assert_ptr_null(zip_extent_observe_ctx);
+        ck_assert_msg(!zip_extent_observation.bad_metadata,
+                      "%s: output FD/inode/offset/reservation observation invalid", cases[i].name);
+        ck_assert_msg(!zip_extent_observation.unreserved_write,
+                      "%s: physical write occupied bytes outside the declared reservation", cases[i].name);
+        ck_assert_msg(zip_extent_observation.actual_bytes == cases[i].expected_peak &&
+                      zip_extent_observation.file_peak == cases[i].expected_peak,
+                      "%s: observed bytes/peak %llu/%llu, expected %zu", cases[i].name,
+                      (unsigned long long)zip_extent_observation.actual_bytes,
+                      (unsigned long long)zip_extent_observation.file_peak, cases[i].expected_peak);
+        ck_assert_uint_eq(zip_extent_observation.before_calls, zip_extent_observation.after_calls);
+        ck_assert_uint_eq(zip_extent_observation.released_temporary, 0);
+        ck_assert_uint_eq(zip_extent_observation.temporary_peak, cases[i].declared);
+        if (cases[i].expected_peak) {
+            ck_assert(zip_extent_observation.bound);
+            ck_assert_msg(zip_extent_observation.after_calls > 0,
+                          "%s: observer did not see a real successful write", cases[i].name);
+            ck_assert_uint_eq(zip_extent_observation.reservation_at_writes, cases[i].declared);
+        } else {
+            ck_assert(!zip_extent_observation.bound);
+            ck_assert_uint_eq(zip_extent_observation.after_calls, 0);
+        }
+        if (i < 2U) {
+            ck_assert(!incomplete);
+            ck_assert_uint_eq(files_unzipped, 1);
+            ck_assert_uint_eq(zip_stream_callback_calls, 1);
+        } else {
+            ck_assert(incomplete);
+            ck_assert_uint_eq(files_unzipped, 0);
+            ck_assert_uint_eq(zip_stream_callback_calls, 0);
+            ck_assert_str_eq(zip_stream_last_incomplete_reason,
+                             cases[i].result == CL_EMAXSIZE ?
+                                 "Heuristics.Limits.Exceeded.MaxFileSize" :
+                                 "ZIP member output exceeds its admitted temporary extent");
+        }
+    }
+    free(input);
+}
+END_TEST
+#endif
+
 START_TEST(test_zip_stream_truncated_deflate_and_callback_status)
 {
     const size_t length = BUFSIZ * 3U + 11U;
@@ -10457,6 +13212,38 @@ START_TEST(test_zip_stream_truncated_deflate_and_callback_status)
 }
 END_TEST
 
+START_TEST(test_zip_output_changed_during_clean_callback_is_fail_visible)
+{
+    static const uint8_t input[] = "ZIP output changed during callback";
+    size_t max_read;
+    size_t files_unzipped;
+    bool incomplete;
+    cl_error_t ret;
+
+    zip_stream_mutate_after_readback = true;
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    zip_stream_mutate_after_readback = false;
+
+    ck_assert_int_eq(ret, CL_EUNPACK);
+    ck_assert_uint_eq(zip_stream_callback_calls, 1);
+    ck_assert(incomplete);
+
+    /* A positive detection remains positive even if the callback changed
+     * its temporary input; the extra full read is for clean results only. */
+    zip_stream_mutate_after_readback = true;
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_VIRUS, &max_read,
+                         &incomplete, &files_unzipped);
+    zip_stream_mutate_after_readback = false;
+    ck_assert_int_eq(ret, CL_VIRUS);
+    ck_assert_uint_eq(zip_stream_callback_calls, 1);
+}
+END_TEST
+
 #ifdef CLAMAV_TEST_JS_IO_WRAP
 START_TEST(test_zip_output_write_failure_is_fail_visible)
 {
@@ -10478,6 +13265,74 @@ START_TEST(test_zip_output_write_failure_is_fail_visible)
     ck_assert(incomplete);
 }
 END_TEST
+
+START_TEST(test_zip_output_readback_mismatch_is_fail_visible)
+{
+    static const uint8_t input[] = "ZIP output readback fault injection";
+    size_t max_read;
+    size_t files_unzipped;
+    bool incomplete;
+    cl_error_t ret;
+
+    clamav_test_corrupt_write_succeeded = 0;
+    clamav_test_corrupt_write = 1;
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    clamav_test_corrupt_write = 0;
+
+    ck_assert_int_eq(clamav_test_corrupt_write_succeeded, 1);
+    ck_assert_int_eq(ret, CL_EUNPACK);
+    ck_assert_uint_eq(zip_stream_callback_calls, 0);
+    ck_assert_uint_eq(files_unzipped, 0);
+    ck_assert(incomplete);
+}
+END_TEST
+
+#if defined(C_LINUX)
+START_TEST(test_zip_immediate_stored_write_diagnostic)
+{
+    static const uint8_t input[] = "ZIP immediate stored write diagnostic";
+    const char *previous = getenv("CLAMAV_ZIP_IMMEDIATE_READBACK_DIAG");
+    char *saved = previous != NULL ? strdup(previous) : NULL;
+    size_t max_read;
+    size_t files_unzipped;
+    bool incomplete;
+    cl_error_t ret;
+
+    ck_assert_msg(previous == NULL || saved != NULL, "environment backup allocation failed");
+    ck_assert_int_eq(setenv("CLAMAV_ZIP_IMMEDIATE_READBACK_DIAG", "1", 1), 0);
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    ck_assert_int_eq(ret, CL_SUCCESS);
+    ck_assert_uint_eq(files_unzipped, 1);
+    ck_assert(!incomplete);
+
+    clamav_test_corrupt_write_succeeded = 0;
+    clamav_test_corrupt_write = 1;
+    ret = zip_stream_run(input, sizeof(input) - 1U, sizeof(input) - 1U,
+                         ZIP_TEST_METHOD_STORED, sizeof(input) - 1U,
+                         input, sizeof(input) - 1U, CL_SUCCESS, &max_read,
+                         &incomplete, &files_unzipped);
+    clamav_test_corrupt_write = 0;
+    if (saved != NULL) {
+        ck_assert_int_eq(setenv("CLAMAV_ZIP_IMMEDIATE_READBACK_DIAG", saved, 1), 0);
+        free(saved);
+    } else {
+        ck_assert_int_eq(unsetenv("CLAMAV_ZIP_IMMEDIATE_READBACK_DIAG"), 0);
+    }
+    ck_assert_int_eq(clamav_test_corrupt_write_succeeded, 1);
+    ck_assert_int_eq(ret, CL_EUNPACK);
+    ck_assert_uint_eq(files_unzipped, 0);
+    ck_assert(incomplete);
+    ck_assert_str_eq(zip_stream_last_incomplete_reason,
+                     "ZIP stored member output differed immediately after write");
+}
+END_TEST
+#endif
 
 START_TEST(test_zip_output_close_failure_is_fail_visible)
 {
@@ -18213,12 +21068,190 @@ END_TEST
 
 START_TEST(test_fmap_ffi_layout)
 {
-    ck_assert_msg(sizeof(cl_fmap_t) == 312, "unexpected C cl_fmap_t size: %zu", sizeof(cl_fmap_t));
-    ck_assert_msg(offsetof(cl_fmap_t, aging_owner) == 80, "unexpected C aging_owner offset: %zu", offsetof(cl_fmap_t, aging_owner));
-    ck_assert_msg(offsetof(cl_fmap_t, offset) == 96, "unexpected C offset field offset: %zu", offsetof(cl_fmap_t, offset));
-    ck_assert_msg(offsetof(cl_fmap_t, bitmap) == 288, "unexpected C bitmap offset: %zu", offsetof(cl_fmap_t, bitmap));
+    if (sizeof(void *) == 8) {
+#ifdef C_LINUX
+        ck_assert_msg(sizeof(cl_fmap_t) == 400, "unexpected Linux C cl_fmap_t size: %zu", sizeof(cl_fmap_t));
+        ck_assert_msg(offsetof(cl_fmap_t, private_ram_lease) == 392, "unexpected Linux C private_ram_lease offset: %zu", offsetof(cl_fmap_t, private_ram_lease));
+        ck_assert_msg(offsetof(cl_fmap_t, aging_owner) == 88, "unexpected Linux C aging_owner offset: %zu", offsetof(cl_fmap_t, aging_owner));
+        ck_assert_msg(offsetof(cl_fmap_t, offset) == 176, "unexpected Linux C offset field offset: %zu", offsetof(cl_fmap_t, offset));
+        ck_assert_msg(offsetof(cl_fmap_t, len) == 200, "unexpected Linux C len field offset: %zu", offsetof(cl_fmap_t, len));
+        ck_assert_msg(offsetof(cl_fmap_t, need) == 216, "unexpected Linux C need field offset: %zu", offsetof(cl_fmap_t, need));
+        ck_assert_msg(offsetof(cl_fmap_t, unneed_off) == 240, "unexpected Linux C unneed_off field offset: %zu", offsetof(cl_fmap_t, unneed_off));
+        ck_assert_msg(offsetof(cl_fmap_t, bitmap) == 368, "unexpected Linux C bitmap offset: %zu", offsetof(cl_fmap_t, bitmap));
+        ck_assert_msg(offsetof(cl_fmap_t, name) == 376, "unexpected Linux C name offset: %zu", offsetof(cl_fmap_t, name));
+#else
+        ck_assert_msg(sizeof(cl_fmap_t) == 328, "unexpected non-Linux C cl_fmap_t size: %zu", sizeof(cl_fmap_t));
+        ck_assert_msg(offsetof(cl_fmap_t, aging_owner) == 88, "unexpected non-Linux C aging_owner offset: %zu", offsetof(cl_fmap_t, aging_owner));
+        ck_assert_msg(offsetof(cl_fmap_t, offset) == 112, "unexpected non-Linux C offset field offset: %zu", offsetof(cl_fmap_t, offset));
+        ck_assert_msg(offsetof(cl_fmap_t, len) == 136, "unexpected non-Linux C len field offset: %zu", offsetof(cl_fmap_t, len));
+        ck_assert_msg(offsetof(cl_fmap_t, need) == 152, "unexpected non-Linux C need field offset: %zu", offsetof(cl_fmap_t, need));
+        ck_assert_msg(offsetof(cl_fmap_t, unneed_off) == 176, "unexpected non-Linux C unneed_off field offset: %zu", offsetof(cl_fmap_t, unneed_off));
+        ck_assert_msg(offsetof(cl_fmap_t, bitmap) == 304, "unexpected non-Linux C bitmap offset: %zu", offsetof(cl_fmap_t, bitmap));
+        ck_assert_msg(offsetof(cl_fmap_t, name) == 312, "unexpected non-Linux C name offset: %zu", offsetof(cl_fmap_t, name));
+#endif
+    }
 }
 END_TEST
+
+#ifdef C_LINUX
+START_TEST(test_qualification_phase_ack_failure_marks_incomplete)
+{
+    static const char phase_env[] = "CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE";
+    static const char ack_env[] = "CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE";
+    static const char protocol_env[] = "CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL";
+    static const char *const invalid_protocols[] = {
+        "", "scan-start,", "scan-start,scan-start", "scan-start,bogus", "complete"
+    };
+    const char *value;
+    char *saved_phase = NULL, *saved_ack = NULL, *saved_protocol = NULL;
+    char phase_path[] = "/tmp/clamav-phase-ack-XXXXXX";
+    char ack_path[] = "/tmp/clamav-phase-reply-XXXXXX";
+    static const char expected_ack[] = "scan-start\t0\t1\t17\n";
+    cli_ctx ctx = {0};
+    cli_scan_layer_t layers[2] = {{0}};
+    fmap_t root = {0}, child = {0};
+    bool optout_incomplete, optout_root_cache, optout_child_cache;
+    bool success_incomplete, success_ack_absent;
+    bool skipped_incomplete, full_protocol_incomplete, malformed_failed = true, fifo_failed, missing_ack_failed;
+    bool failure_incomplete, failure_root_cache, failure_child_cache;
+    int fd, unset_phase_rc, unset_ack_rc, set_phase_rc, set_ack_rc, set_success_ack_rc;
+    int unset_protocol_rc, set_protocol_rc, full_protocol_rc, invalid_protocol_rc = 0;
+    int fifo_create_rc, fifo_ack_rc, fifo_remove_rc, missing_ack_unset_rc;
+    int restore_phase_rc, restore_ack_rc, restore_protocol_rc, remove_rc;
+    size_t protocol_index;
+
+    value = getenv(phase_env);
+    if (value) {
+        saved_phase = strdup(value);
+        ck_assert_ptr_nonnull(saved_phase);
+    }
+    value = getenv(ack_env);
+    if (value) {
+        saved_ack = strdup(value);
+        ck_assert_ptr_nonnull(saved_ack);
+    }
+    value = getenv(protocol_env);
+    if (value) {
+        saved_protocol = strdup(value);
+        ck_assert_ptr_nonnull(saved_protocol);
+    }
+    fd = mkstemp(phase_path);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(close(fd), 0);
+    fd = mkstemp(ack_path);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(write(fd, expected_ack, sizeof(expected_ack) - 1), sizeof(expected_ack) - 1);
+    ck_assert_int_eq(close(fd), 0);
+
+    layers[0].fmap = &root;
+    layers[1].fmap = &child;
+    ctx.fmap = &child;
+    ctx.recursion_stack = layers;
+    ctx.recursion_stack_size = 2;
+    ctx.recursion_level = 1;
+
+    unset_phase_rc = unsetenv(phase_env);
+    unset_ack_rc = unsetenv(ack_env);
+    unset_protocol_rc = unsetenv(protocol_env);
+    largefile_pcre_phase_dbg(&ctx, "scan-start", 17, false);
+    optout_incomplete = ctx.scan_incomplete;
+    optout_root_cache = root.dont_cache_flag;
+    optout_child_cache = child.dont_cache_flag;
+
+    set_phase_rc = setenv(phase_env, phase_path, 1);
+    set_success_ack_rc = setenv(ack_env, ack_path, 1);
+    set_protocol_rc = setenv(protocol_env, "scan-start", 1);
+    largefile_pcre_phase_dbg(&ctx, "scan-start", 17, false);
+    success_incomplete = ctx.scan_incomplete;
+    success_ack_absent = access(ack_path, F_OK) != 0 && errno == ENOENT;
+    missing_ack_unset_rc = unsetenv(ack_env);
+    largefile_pcre_phase_dbg(&ctx, "scan-start", 17, false);
+    missing_ack_failed = ctx.scan_incomplete && root.dont_cache_flag && child.dont_cache_flag;
+    ctx.scan_incomplete = false;
+    ctx.scan_incomplete_reason = NULL;
+    root.dont_cache_flag = false;
+    child.dont_cache_flag = false;
+    /* A FIFO must be rejected immediately rather than blocking in open. */
+    fifo_create_rc = mkfifo(ack_path, 0600);
+    fifo_ack_rc = setenv(ack_env, ack_path, 1);
+    largefile_pcre_phase_dbg(&ctx, "scan-start", 17, false);
+    fifo_failed = ctx.scan_incomplete && root.dont_cache_flag && child.dont_cache_flag;
+    fifo_remove_rc = unlink(ack_path);
+    ctx.scan_incomplete = false;
+    ctx.scan_incomplete_reason = NULL;
+    root.dont_cache_flag = false;
+    child.dont_cache_flag = false;
+    /* An explicitly configured empty ACK path fails immediately, avoiding a
+     * timeout-dependent test and exercising the opt-in failure disposition. */
+    set_ack_rc = setenv(ack_env, "", 1);
+    /* A valid short protocol must not rendezvous at an unrequested phase. */
+    largefile_pcre_phase_dbg(&ctx, "subject-map-start", 17, false);
+    skipped_incomplete = ctx.scan_incomplete;
+    full_protocol_rc = setenv(protocol_env,
+        "scan-start,subject-map-start,pcre-start,post-pcre,deep-parse,complete", 1);
+    largefile_pcre_phase_dbg(&ctx, "before-pcre", 17, false);
+    full_protocol_incomplete = ctx.scan_incomplete;
+    for (protocol_index = 0; protocol_index < sizeof(invalid_protocols) / sizeof(invalid_protocols[0]); protocol_index++) {
+        if (setenv(protocol_env, invalid_protocols[protocol_index], 1) != 0)
+            invalid_protocol_rc = -1;
+        largefile_pcre_phase_dbg(&ctx, "before-pcre", 17, false);
+        if (!ctx.scan_incomplete || !root.dont_cache_flag || !child.dont_cache_flag)
+            malformed_failed = false;
+        ctx.scan_incomplete = false;
+        ctx.scan_incomplete_reason = NULL;
+        root.dont_cache_flag = false;
+        child.dont_cache_flag = false;
+    }
+    if (setenv(protocol_env, "scan-start", 1) != 0)
+        invalid_protocol_rc = -1;
+    largefile_pcre_phase_dbg(&ctx, "scan-start", 17, false);
+    failure_incomplete = ctx.scan_incomplete;
+    failure_root_cache = root.dont_cache_flag;
+    failure_child_cache = child.dont_cache_flag;
+
+    restore_phase_rc = saved_phase ? setenv(phase_env, saved_phase, 1) : unsetenv(phase_env);
+    restore_ack_rc = saved_ack ? setenv(ack_env, saved_ack, 1) : unsetenv(ack_env);
+    restore_protocol_rc = saved_protocol ? setenv(protocol_env, saved_protocol, 1) : unsetenv(protocol_env);
+    remove_rc = unlink(phase_path);
+    if (!success_ack_absent)
+        (void)unlink(ack_path);
+    free(saved_phase);
+    free(saved_ack);
+    free(saved_protocol);
+
+    ck_assert_int_eq(unset_phase_rc, 0);
+    ck_assert_int_eq(unset_ack_rc, 0);
+    ck_assert_int_eq(unset_protocol_rc, 0);
+    ck_assert_int_eq(set_phase_rc, 0);
+    ck_assert_int_eq(set_success_ack_rc, 0);
+    ck_assert_int_eq(missing_ack_unset_rc, 0);
+    ck_assert_int_eq(fifo_create_rc, 0);
+    ck_assert_int_eq(fifo_ack_rc, 0);
+    ck_assert_int_eq(fifo_remove_rc, 0);
+    ck_assert_int_eq(set_ack_rc, 0);
+    ck_assert_int_eq(set_protocol_rc, 0);
+    ck_assert_int_eq(full_protocol_rc, 0);
+    ck_assert_int_eq(invalid_protocol_rc, 0);
+    ck_assert_int_eq(restore_phase_rc, 0);
+    ck_assert_int_eq(restore_ack_rc, 0);
+    ck_assert_int_eq(restore_protocol_rc, 0);
+    ck_assert_int_eq(remove_rc, 0);
+    ck_assert(!optout_incomplete);
+    ck_assert(!optout_root_cache);
+    ck_assert(!optout_child_cache);
+    ck_assert(!success_incomplete);
+    ck_assert(success_ack_absent);
+    ck_assert(missing_ack_failed);
+    ck_assert(fifo_failed);
+    ck_assert(!skipped_incomplete);
+    ck_assert(!full_protocol_incomplete);
+    ck_assert(malformed_failed);
+    ck_assert(failure_incomplete);
+    ck_assert(failure_root_cache);
+    ck_assert(failure_child_cache);
+}
+END_TEST
+#endif
 
 START_TEST(test_format_width_limits_are_fail_visible)
 {
@@ -21157,7 +24190,7 @@ END_TEST
 START_TEST(test_pdf_extract_retains_malformed_object_stream_backing)
 {
     static const uint8_t object_data[] =
-        "<< /Type/ObjStm /N 3 /First 10 /Length 18 >>\n"
+        "<< /Type /ObjStm /N 3 /First 10 /Length 18 >>\n"
         "stream\n"
         "21 0 22 4 null<<>>"
         "\nendstream\n";
@@ -44316,6 +47349,7 @@ START_TEST(test_pdf_unterminated_uri_is_fail_visible)
     char file_path[PATH_MAX];
     struct cl_engine *scan_engine;
     struct cl_scan_options options;
+    cli_scan_layer_t layers[2];
     cli_ctx ctx;
     fmap_t *map;
     uint8_t *data;
@@ -44349,24 +47383,38 @@ START_TEST(test_pdf_unterminated_uri_is_fail_visible)
 
     memset(&options, 0, sizeof(options));
     options.general = CL_SCAN_GENERAL_COLLECT_METADATA | CL_SCAN_GENERAL_STORE_PDF_URIS;
+    memset(layers, 0, sizeof(layers));
     memset(&ctx, 0, sizeof(ctx));
     ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
     scan_engine = cl_engine_new();
     ck_assert_ptr_nonnull(scan_engine);
+    ck_assert_int_eq(cl_engine_set_str(scan_engine, CL_ENGINE_TMPDIR, tmpdir), CL_SUCCESS);
+    ck_assert_int_eq(cli_initroots(scan_engine, 0), CL_SUCCESS);
     ck_assert_int_eq(cl_engine_compile(scan_engine), CL_SUCCESS);
     map = cl_fmap_open_memory(data, data_size);
     ck_assert_ptr_nonnull(map);
+    layers[0].fmap               = map;
+    layers[0].type               = CL_TYPE_PDF;
+    layers[0].size               = map->len;
+    layers[0].tmpdir             = tmpdir;
     ctx.engine                   = scan_engine;
     ctx.dconf                    = scan_engine->dconf;
     ctx.options                  = &options;
     ctx.fmap                     = map;
     ctx.this_layer_tmpdir        = tmpdir;
+    ctx.recursion_stack          = layers;
+    ctx.recursion_stack_size     = sizeof(layers) / sizeof(layers[0]);
     ctx.this_layer_metadata_json = json_object_new_object();
     ck_assert_ptr_nonnull(ctx.this_layer_metadata_json);
 
+    /* Nested scans restore the root metadata from this layer. */
+    layers[0].metadata_json = ctx.this_layer_metadata_json;
     ret = cli_pdf(tmpdir, &ctx, 0);
 
-    ck_assert_int_eq(ret, CL_EPARSE);
+    /* The malformed corpus also has extracted objects. Their fail-closed
+     * status may aggregate to EFORMAT; neither result may be clean. */
+    ck_assert_msg(ret == CL_EPARSE || ret == CL_EFORMAT,
+                  "unterminated corpus URI returned %d", ret);
     ck_assert(ctx.scan_incomplete);
     ck_assert_str_eq(ctx.scan_incomplete_reason, "PDF URI literal was not terminated");
     ck_assert(map->dont_cache_flag);
@@ -44375,6 +47423,82 @@ START_TEST(test_pdf_unterminated_uri_is_fail_visible)
     cl_fmap_close(map);
     cl_engine_free(scan_engine);
     free(data);
+}
+END_TEST
+
+START_TEST(test_pdf_uri_fixture_preserves_fail_closed_status)
+{
+    static const char document[] =
+        "%PDF-1.4\n"
+        "1 0 obj\n<< /Type /Catalog /OpenAction 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /S /URI /URI (https://example.invalid/) >>\nendobj\n"
+        "xref\n0 3\n"
+        "0000000000 65535 f \n"
+        "0000000009 00000 n \n"
+        "0000000063 00000 n \n"
+        "trailer\n<< /Size 3 /Root 1 0 R >>\n"
+        "startxref\n124\n%%EOF\n";
+    char input[sizeof(document)];
+    struct cl_engine *scan_engine;
+    struct cl_scan_options options;
+    cli_scan_layer_t layers[2];
+    cli_ctx ctx;
+    fmap_t *map;
+    char *uri_end;
+    cl_error_t ret;
+    unsigned int malformed;
+
+    memset(&options, 0, sizeof(options));
+    options.general = CL_SCAN_GENERAL_COLLECT_METADATA | CL_SCAN_GENERAL_STORE_PDF_URIS;
+    ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
+    scan_engine = cl_engine_new();
+    ck_assert_ptr_nonnull(scan_engine);
+    ck_assert_int_eq(cl_engine_set_str(scan_engine, CL_ENGINE_TMPDIR, tmpdir), CL_SUCCESS);
+    ck_assert_int_eq(cli_initroots(scan_engine, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_compile(scan_engine), CL_SUCCESS);
+
+    for (malformed = 0; malformed < 2; malformed++) {
+        memcpy(input, document, sizeof(document));
+        uri_end = strstr(input, "/) >>");
+        ck_assert_ptr_nonnull(uri_end);
+        if (malformed)
+            uri_end[1] = 'X';
+        memset(layers, 0, sizeof(layers));
+        memset(&ctx, 0, sizeof(ctx));
+        map = cl_fmap_open_memory(input, sizeof(input) - 1U);
+        ck_assert_ptr_nonnull(map);
+        layers[0].fmap           = map;
+        layers[0].type           = CL_TYPE_PDF;
+        layers[0].size           = map->len;
+        layers[0].tmpdir         = tmpdir;
+        ctx.engine              = scan_engine;
+        ctx.dconf               = scan_engine->dconf;
+        ctx.options             = &options;
+        ctx.fmap                = map;
+        ctx.this_layer_tmpdir   = tmpdir;
+        ctx.recursion_stack     = layers;
+        ctx.recursion_stack_size = sizeof(layers) / sizeof(layers[0]);
+        ctx.this_layer_metadata_json = json_object_new_object();
+        ck_assert_ptr_nonnull(ctx.this_layer_metadata_json);
+        layers[0].metadata_json = ctx.this_layer_metadata_json;
+
+        ret = cli_pdf(tmpdir, &ctx, 0);
+        if (malformed) {
+            /* URI actions are extracted too. The sticky URI parse failure
+             * makes their nested inspection fail; PDF aggregates EFORMAT. */
+            ck_assert_int_eq(ret, CL_EFORMAT);
+            ck_assert(ctx.scan_incomplete);
+            ck_assert_str_eq(ctx.scan_incomplete_reason, "PDF URI literal was not terminated");
+            ck_assert(map->dont_cache_flag);
+        } else {
+            ck_assert_int_eq(ret, CL_SUCCESS);
+            ck_assert(!ctx.scan_incomplete);
+            ck_assert(!map->dont_cache_flag);
+        }
+        json_object_put(ctx.this_layer_metadata_json);
+        cl_fmap_close(map);
+    }
+    cl_engine_free(scan_engine);
 }
 END_TEST
 
@@ -56486,6 +59610,10 @@ extern void *__real_realloc(void *ptr, size_t size);
 
 void *__wrap_malloc(size_t size)
 {
+#ifdef C_LINUX
+    if (fmap_owned_test_fail_malloc_after > 0 && --fmap_owned_test_fail_malloc_after == 0)
+        return NULL;
+#endif
     if (pe_test_fail_nspack_dest_size != 0U && size == pe_test_fail_nspack_dest_size) {
         pe_test_fail_nspack_dest_size = 0;
         pe_test_fail_nspack_dest_failures++;
@@ -56511,6 +59639,10 @@ void *__wrap_malloc(size_t size)
 
 void *__wrap_calloc(size_t nmemb, size_t size)
 {
+#ifdef C_LINUX
+    if (fmap_owned_test_fail_calloc_after > 0 && --fmap_owned_test_fail_calloc_after == 0)
+        return NULL;
+#endif
     if (scan_report_test_fail_allocation &&
         nmemb == 1U && size == sizeof(cl_scan_report_t)) {
         scan_report_test_fail_allocation = false;
@@ -68305,10 +71437,163 @@ static const TTest *test_ai_model_tflite_tensor_and_operator_semantics_are_suppo
 static const TTest *test_ai_model_tflite_tensor_type_is_fail_visible;
 static const TTest *test_ai_model_tflite_tensor_and_operator_references_are_fail_visible; static const TTest *test_egg_solid_azo_members_are_fail_visible;
 
+START_TEST(test_cli_writen_zero_count_is_noop)
+{
+    const unsigned char byte = 0x5a;
+    size_t written;
+    int saved_errno;
+
+    /* An invalid fd exposes an accidental write(2) call even when the
+     * requested byte count is zero. Preserve the non-NULL buffer contract. */
+    errno = 0;
+    written = cli_writen(-1, &byte, 0);
+    saved_errno = errno;
+    ck_assert_uint_eq(written, 0);
+    ck_assert_int_eq(saved_errno, 0);
+}
+END_TEST
+
+/* These tests exercise copy metadata only: no decoder, scanner, or page release. */
+static void zip_copy_receipt_assert_invalid(const struct zip_input *input)
+{
+    size_t offset = 99, length = 99;
+    ck_assert(!zip_input_last_copy(input, &offset, &length));
+    ck_assert(offset == 0);
+    ck_assert(length == 0);
+}
+
+START_TEST(test_zip_copy_receipt_first_final_and_eof)
+{
+    const size_t start = 13;
+    const size_t tail = 7;
+    const size_t size = start + CLI_ZIP_INPUT_CHUNK_SIZE + tail;
+    unsigned char *bytes = malloc(size);
+    struct zip_input input;
+    fmap_t *map;
+    const uint8_t *data = NULL;
+    unsigned int length = 0;
+    size_t offset, copied;
+    ck_assert_ptr_nonnull(bytes);
+    memset(bytes, 0x5a, size);
+    bytes[start + CLI_ZIP_INPUT_CHUNK_SIZE] = 0xa5;
+    map = fmap_open_memory(bytes, size, NULL);
+    ck_assert_ptr_nonnull(map);
+    ck_assert_int_eq(zip_input_init(&input, map, start, size - start), CL_SUCCESS);
+    zip_copy_receipt_assert_invalid(&input);
+    ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+    ck_assert_uint_eq(length, CLI_ZIP_INPUT_CHUNK_SIZE);
+    ck_assert_ptr_eq(data, input.buffer);
+    ck_assert_int_eq(memcmp(data, bytes + start, length), 0);
+    ck_assert(zip_input_last_copy(&input, &offset, &copied));
+    ck_assert(offset == start);
+    ck_assert(copied == CLI_ZIP_INPUT_CHUNK_SIZE);
+    ck_assert(input.offset == start + copied);
+    ck_assert(input.remaining == tail);
+    /* No decoder has run: the receipt describes copying, not consumption. */
+    ck_assert(zip_input_last_copy(&input, &offset, &copied));
+    ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+    ck_assert_uint_eq(length, tail);
+    ck_assert_int_eq(memcmp(data, bytes + start + CLI_ZIP_INPUT_CHUNK_SIZE, tail), 0);
+    ck_assert(zip_input_last_copy(&input, &offset, &copied));
+    ck_assert(offset == start + CLI_ZIP_INPUT_CHUNK_SIZE);
+    ck_assert(copied == tail);
+    ck_assert(input.remaining == 0);
+    ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+    ck_assert_ptr_null(data);
+    ck_assert_uint_eq(length, 0);
+    zip_copy_receipt_assert_invalid(&input);
+    fmap_free(map);
+    free(bytes);
+}
+END_TEST
+
+START_TEST(test_zip_copy_receipt_failure_invalidation)
+{
+    const unsigned char bytes[] = {1, 2, 3, 4};
+    struct zip_input input;
+    fmap_t *map = fmap_open_memory(bytes, sizeof(bytes), NULL);
+    fmap_t missing_reader = {0};
+    const uint8_t *data = NULL;
+    unsigned int length = 0;
+    size_t offset = 99, copied = 99;
+    unsigned int attempt;
+    ck_assert_ptr_nonnull(map);
+    zip_copy_receipt_assert_invalid(NULL);
+    ck_assert_int_eq(zip_input_init(NULL, map, 0, sizeof(bytes)), CL_ENULLARG);
+    ck_assert_int_eq(zip_input_refill(NULL, &data, &length), CL_ENULLARG);
+    for (attempt = 0; attempt < 7; attempt++) {
+        ck_assert_int_eq(zip_input_init(&input, map, 0, sizeof(bytes)), CL_SUCCESS);
+        ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+        ck_assert(zip_input_last_copy(&input, &offset, &copied));
+        switch (attempt) {
+            case 0:
+                ck_assert_int_eq(zip_input_init(&input, NULL, 0, 1), CL_ENULLARG);
+                break;
+            case 1:
+                ck_assert_int_eq(zip_input_init(&input, map, sizeof(bytes) + 1, 0), CL_EPARSE);
+                break;
+            case 2:
+                ck_assert_int_eq(zip_input_init(&input, map, 1, sizeof(bytes)), CL_EPARSE);
+                break;
+            case 3:
+                ck_assert_int_eq(zip_input_refill(&input, NULL, &length), CL_ENULLARG);
+                break;
+            case 4:
+                ck_assert_int_eq(zip_input_refill(&input, &data, NULL), CL_ENULLARG);
+                break;
+            case 5:
+                /* Inject a short source copy after a prior successful receipt. */
+                input.offset = sizeof(bytes) - 1;
+                input.remaining = 2;
+                ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_EREAD);
+                ck_assert_ptr_null(data);
+                ck_assert_uint_eq(length, 0);
+                ck_assert(input.offset == sizeof(bytes) - 1);
+                ck_assert(input.remaining == 2);
+                break;
+            default:
+                missing_reader.len = sizeof(bytes);
+                input.map = &missing_reader;
+                input.offset = 0;
+                input.remaining = sizeof(bytes);
+                ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_EREAD);
+                ck_assert_ptr_null(data);
+                ck_assert_uint_eq(length, 0);
+                break;
+        }
+        zip_copy_receipt_assert_invalid(&input);
+    }
+    ck_assert_int_eq(zip_input_init(&input, map, 0, sizeof(bytes)), CL_SUCCESS);
+    ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+    ck_assert(!zip_input_last_copy(&input, NULL, &copied));
+    ck_assert(copied == 0);
+    ck_assert(!zip_input_last_copy(&input, &offset, NULL));
+    ck_assert(offset == 0);
+    /* A failed query does not consume or invalidate a successful receipt. */
+    ck_assert(zip_input_last_copy(&input, &offset, &copied));
+    ck_assert(copied == sizeof(bytes));
+    ck_assert_int_eq(zip_input_init(&input, map, sizeof(bytes), 0), CL_SUCCESS);
+    zip_copy_receipt_assert_invalid(&input);
+    ck_assert_int_eq(zip_input_refill(&input, &data, &length), CL_SUCCESS);
+    zip_copy_receipt_assert_invalid(&input);
+    fmap_free(map);
+}
+END_TEST
+
 static Suite *test_cl_suite(void)
 {
     Suite *s           = suite_create("cl_suite");
+#ifdef C_LINUX
+    TCase *tc_fmap_pcre_pager = tcase_create("fmap_pcre_pager");
+    TCase *tc_fmap_private_ram = tcase_create("fmap_private_ram");
+    TCase *tc_private_native = tcase_create("private_native");
+    TCase *tc_fmap_owned_guard = tcase_create("fmap_owned_guard");
+    TCase *tc_fmap_owned_guard_scan = tcase_create("fmap_owned_guard_scan");
+#endif
     TCase *tc_cl       = tcase_create("cl_api");
+#if defined(CLAMAV_TEST_JS_IO_WRAP) && defined(C_LINUX)
+    TCase *tc_zip_immediate_diag = tcase_create("zip_immediate_diagnostic");
+#endif
     TCase *tc_cl_callbacks = tcase_create("cl_callback_api");
     TCase *tc_hash_stream = tcase_create("hash_stream");
     TCase *tc_cvd      = tcase_create("cvd_api");
@@ -68437,6 +71722,7 @@ static Suite *test_cl_suite(void)
     TCase *tc_msxml = tcase_create("msxml");
     TCase *tc_msxml_map = tcase_create("msxml_map");
     TCase *tc_msxml_corpus = tcase_create("msxml_corpus");
+    TCase *tc_zip_copy_receipt = tcase_create("zip_copy_receipt");
     TCase *tc_zip = tcase_create("zip");
     TCase *tc_zip_sfx = tcase_create("zip_sfx");
     TCase *tc_zip_map = tcase_create("zip_map");
@@ -68489,6 +71775,11 @@ static Suite *test_cl_suite(void)
     int expect         = expected_testfiles;
     suite_add_tcase(s, tc_cl);
     tcase_add_checked_fixture(tc_cl, cl_setup, cl_teardown);
+#if defined(CLAMAV_TEST_JS_IO_WRAP) && defined(C_LINUX)
+    suite_add_tcase(s, tc_zip_immediate_diag);
+    tcase_add_checked_fixture(tc_zip_immediate_diag, cl_setup, cl_teardown);
+    tcase_add_test(tc_zip_immediate_diag, test_zip_immediate_stored_write_diagnostic);
+#endif
     suite_add_tcase(s, tc_cl_callbacks);
     tcase_add_checked_fixture(tc_cl_callbacks, engine_setup, engine_teardown);
     tcase_add_test(tc_cl_callbacks, test_legacy_callback_errors_are_fail_visible);
@@ -69180,6 +72471,8 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_mhtml, test_mhtml_unterminated_comment_is_fail_visible);
     tcase_add_test(tc_mhtml, test_mhtml_oversized_comment_is_fail_visible);
     tcase_add_test(tc_mhtml, test_mhtml_large_body_uses_streaming_spool);
+    tcase_add_test(tc_mhtml, test_mhtml_body_spool_is_removed_when_keep_temp_is_off);
+    tcase_add_test(tc_mhtml, test_multipart_mail_spools_stay_owned_across_nested_scans);
 #ifdef CLAMAV_TEST_JSON_WRAP
     tcase_add_test(tc_mhtml, test_mhtml_root_metadata_record_failure_is_fail_visible);
 #endif
@@ -69403,6 +72696,9 @@ static Suite *test_cl_suite(void)
     suite_add_tcase(s, tc_msxml_corpus);
     tcase_add_checked_fixture(tc_msxml_corpus, cl_setup, cl_teardown);
     tcase_add_test(tc_msxml_corpus, test_msxml_corpus_detects_embedded_marker);
+    suite_add_tcase(s, tc_zip_copy_receipt);
+    tcase_add_test(tc_zip_copy_receipt, test_zip_copy_receipt_first_final_and_eof);
+    tcase_add_test(tc_zip_copy_receipt, test_zip_copy_receipt_failure_invalidation);
     suite_add_tcase(s, tc_zip);
     tcase_add_checked_fixture(tc_zip, cl_setup, cl_teardown);
     tcase_add_test(tc_zip, test_zip_empty_members_count_toward_maxfiles);
@@ -69682,6 +72978,7 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_arj_map, test_arj_main_header_strings_stay_within_declared_header);
     tcase_add_test(tc_arj_map, test_arj_empty_comment_diagnostic_is_null_safe);
     tcase_add_test(tc_arj_map, test_arj_direct_entries_reject_missing_map);
+    tcase_add_test(tc_arj_map, test_arj_direct_extract_output_open_failure_is_fail_visible);
     tcase_add_test(tc_arj_map, test_arj_header_check_sticky_incomplete_result_is_fail_visible);
     suite_add_tcase(s, tc_binhex_map);
     tcase_add_checked_fixture(tc_binhex_map, cl_setup, cl_teardown);
@@ -69751,6 +73048,7 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_dmg, test_dmg_trailer_read_failure_is_fail_visible);
     tcase_add_test(tc_dmg, test_dmg_invalid_trailer_is_fail_visible);
     tcase_add_test(tc_cl, test_cl_free);
+    tcase_add_test(tc_cl, test_cli_writen_zero_count_is_noop);
     tcase_add_test(tc_cl, test_cl_build);
     tcase_add_test(tc_cl, test_cl_debug);
 #ifndef _WIN32
@@ -69802,8 +73100,16 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_scan_report_json_object_add_failure_is_fail_visible);
 #endif
     tcase_add_test(tc_cl, test_scan_report_last_alert_offset_contract);
+    tcase_add_test(tc_cl, test_scan_fmap_detection_counts_one_detector_operation);
+    tcase_add_test(tc_cl, test_lsig_unique_alert_anchor_contract);
     tcase_add_test(tc_cl, test_scan_report_json_preserves_unsigned_boundaries);
     tcase_add_test(tc_cl, test_scan_report_counters_saturate);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_retains_oversize_limit);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_success_is_noop);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_is_sticky_and_saturates);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_merge_preserves_detection);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_merge_saturates);
+    tcase_add_test(tc_cl, test_required_cleanup_counter_survives_deferred_merge_error);
     tcase_add_test(tc_cl, test_scan_report_detection_precedes_incomplete_state);
     tcase_add_test(tc_cl, test_scan_report_limit_heuristics_are_incomplete_not_detections);
     tcase_add_test(tc_cl, test_scan_report_promotes_enabled_exceeds_max_detection);
@@ -69855,6 +73161,7 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_trusted_indicator_metadata_add_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_virus_indicator_metadata_array_add_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_nested_indicator_metadata_object_add_failure_is_fail_visible);
+    tcase_add_test(tc_cl, test_nested_indicator_metadata_array_copy_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_nested_evidence_merge_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_indicator_evidence_add_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_nested_layer_metadata_array_add_failure_is_fail_visible);
@@ -69868,6 +73175,9 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_parser_error_statuses_are_fail_closed);
     tcase_add_test(tc_cl, test_sequential_parser_status_merge_is_fail_closed);
     tcase_add_test(tc_cl, test_fmap_ffi_layout);
+#ifdef C_LINUX
+    tcase_add_test(tc_cl, test_qualification_phase_ack_failure_marks_incomplete);
+#endif
     tcase_add_test(tc_cl, test_format_width_limits_are_fail_visible);
     tcase_add_test(tc_cl, test_hwpole2_declared_size_mismatch_is_fail_visible);
     tcase_add_test(tc_cl, test_hwpole2_truncated_prefix_is_parse_error);
@@ -70541,6 +73851,7 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_pdf, test_pdf_truncated_flate_after_prefix_is_fail_visible);
     tcase_add_test(tc_pdf, test_pdf_truncated_lzw_after_prefix_is_fail_visible);
     tcase_add_test(tc_pdf, test_pdf_ascii85_markerless_partial_group_is_fail_visible);
+    tcase_add_test(tc_pdf, test_pdf_legacy_asciihex_missing_end_marker_is_fail_visible);
 #ifdef CLAMAV_TEST_JSON_WRAP
     tcase_add_test(tc_pdf, test_pdf_metadata_record_failure_is_fail_visible);
     tcase_add_test(tc_pdf, test_pdf_preclassification_metadata_record_failure_is_fail_visible);
@@ -70548,6 +73859,8 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_pdf, test_pdf_page_count_metadata_record_failure_is_fail_visible);
     tcase_add_test(tc_pdf, test_pdf_uri_metadata_record_failure_is_fail_visible);
 #endif
+    tcase_add_test(tc_pdf, test_pdf_unterminated_uri_is_fail_visible);
+    tcase_add_test(tc_pdf, test_pdf_uri_fixture_preserves_fail_closed_status);
     tcase_add_test(tc_cl, test_top_level_maxfilesize_descriptor_is_fail_visible);
     tcase_add_test(tc_cl, test_action_setup_quarantine_lock_uses_validated_directory_handle);
     tcase_add_test(tc_cl, test_action_source_open_relative_path_stores_absolute_action_path);
@@ -70563,8 +73876,19 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_zip_stream_implode_refill_bound_and_terminal);
     tcase_add_test(tc_cl, test_zip_stream_exact_limit_and_n_plus_one);
     tcase_add_test(tc_cl, test_zip_stream_truncated_deflate_and_callback_status);
+    tcase_add_test(tc_cl, test_zip_output_changed_during_clean_callback_is_fail_visible);
+    tcase_add_test(tc_cl, test_zip_output_changed_after_readback_chunk_boundary_is_fail_visible);
+#if defined(C_LINUX)
+    tcase_add_test(tc_cl, test_zip_failed_output_diagnostic_retains_only_failed_member);
+#endif
 #ifdef CLAMAV_TEST_JS_IO_WRAP
+#if defined(C_LINUX)
+    tcase_add_test(tc_cl, test_zip_no_swap_stream_proof_and_faults);
+    tcase_add_test(tc_cl, test_zip_no_swap_close_keeps_report_finalization_live);
+#endif
+    tcase_add_test(tc_cl, test_zip_deflate_admitted_extent_bounds_physical_writes);
     tcase_add_test(tc_cl, test_zip_output_write_failure_is_fail_visible);
+    tcase_add_test(tc_cl, test_zip_output_readback_mismatch_is_fail_visible);
     tcase_add_test(tc_cl, test_zip_output_close_failure_is_fail_visible);
     tcase_add_test(tc_cl, test_resource_limit_helpers_reject_missing_engine);
     tcase_add_test(tc_cl, test_cryptff_staging_failures_are_fail_visible);
@@ -70605,6 +73929,57 @@ static Suite *test_cl_suite(void)
 #endif
 
     suite_add_tcase(s, tc_cl_scan);
+#ifdef C_LINUX
+    suite_add_tcase(s, tc_private_native);
+    tcase_add_checked_fixture(tc_private_native, fmap_owned_guard_engine_setup, mhtml_engine_teardown);
+    tcase_add_test(tc_private_native, test_private_native_clean_scan_preserves_caller_fd);
+    tcase_add_test(tc_private_native, test_private_native_real_detection_is_preserved);
+    tcase_add_test(tc_private_native, test_private_native_rejection_keeps_ordinary_scan_contract);
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+    tcase_add_test(tc_private_native, test_private_native_clean_close_failure_is_incomplete);
+    tcase_add_test(tc_private_native, test_private_native_detection_survives_close_failure);
+    tcase_add_test(tc_private_native, test_private_native_allmatch_close_failure_status_matches_report);
+#endif
+    suite_add_tcase(s, tc_fmap_private_ram);
+    tcase_add_test(tc_fmap_private_ram, test_required_private_cleanup_report_preserves_detections);
+    tcase_add_test(tc_fmap_private_ram, test_required_private_cleanup_report_clean_and_existing_failure);
+    tcase_add_test(tc_fmap_private_ram, test_required_private_cleanup_report_merge_preserves_alert);
+    tcase_add_test(tc_fmap_private_ram, test_required_private_cleanup_report_noop_and_legacy_contract);
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_cleanup_pending_alias_and_success);
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_cleanup_observer_dropped_early);
+#ifdef CLAMAV_TEST_JS_IO_WRAP
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_cleanup_close_failure_preserves_reused_fd);
+#endif
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_fd_alias_lease);
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_fd_rejects_unowned_or_sparse_input);
+    tcase_add_test(tc_fmap_private_ram, test_fmap_private_ram_fd_failed_alias_keeps_pin);
+    suite_add_tcase(s, tc_fmap_owned_guard);
+    tcase_add_test(tc_fmap_owned_guard, test_fmap_owned_guard_rejects_cached_and_callback_reads);
+    tcase_add_test(tc_fmap_owned_guard, test_fmap_owned_guard_callback_failure_is_sticky);
+    tcase_add_test(tc_fmap_owned_guard, test_fmap_owned_guard_healthy_close);
+    suite_add_tcase(s, tc_fmap_owned_guard_scan);
+    tcase_add_checked_fixture(tc_fmap_owned_guard_scan, fmap_owned_guard_engine_setup, mhtml_engine_teardown);
+    tcase_add_test(tc_fmap_owned_guard_scan, test_fmap_owned_guard_post_scan_cannot_clear_incomplete);
+    tcase_add_test(tc_fmap_owned_guard_scan, test_fmap_owned_guard_rescan_cannot_clear_incomplete);
+    tcase_add_test(tc_fmap_owned_guard_scan, test_fmap_owned_guard_prior_detection_and_trust);
+    tcase_add_test(tc_fmap_owned_guard_scan, test_fmap_owned_guard_cache_hash_denial_is_incomplete);
+    suite_add_tcase(s, tc_fmap_pcre_pager);
+    tcase_add_test(tc_fmap_pcre_pager, test_ram_pcre_budget_uses_intrinsic_consumed_profile);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_source_survives_caller_and_unaligned_slice);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_pager_replays_transformed_shorter_subject);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_source_constructor_and_read_failures);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_source_partial_constructor_unwinds);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_source_public_and_internal_close);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_source_mutation_and_cleanup_error);
+#ifdef CLAMAV_TEST_PCRE_JOIN_WRAP
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_owned_pager_retains_full_lease_after_join_failure);
+#endif
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_pcre_pager_refaults_subject_within_budget);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_pcre_pager_supports_shared_root_and_nested_maps);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_pcre_pager_marks_mutated_source_incomplete);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_pcre_pager_rejects_source_changed_before_begin);
+    tcase_add_test(tc_fmap_pcre_pager, test_fmap_pcre_pager_marks_truncated_source_incomplete);
+#endif
     tcase_add_checked_fixture(tc_cl_scan, engine_setup, engine_teardown);
 
     if (get_fpu_endian() == FPU_ENDIAN_UNKNOWN)
@@ -70659,17 +74034,22 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl_scan, test_fmap_fd_rejects_failed_rewind);
     tcase_add_test(tc_cl_scan, test_fmap_gets_releases_read_pages);
     tcase_add_test(tc_cl_scan, test_fmap_release_unlocked_evicts_whole_subject_pages);
+    tcase_add_test(tc_cl_scan, test_fmap_release_unlocked_refreshes_duplicate_page_count);
     tcase_add_test(tc_cl_scan, test_metadata_hash_read_failure_is_fail_visible);
 #endif
 #ifdef CLAMAV_TEST_JSON_WRAP
     tcase_add_test(tc_cl_scan, test_root_metadata_initial_record_failure_is_fail_visible);
     tcase_add_test(tc_cl_scan, test_root_file_type_metadata_record_failure_is_fail_visible);
+    tcase_add_test(tc_cl_scan, test_root_hash_metadata_record_failure_is_fail_visible);
 #endif
     tcase_add_test(tc_cl_scan, test_authenticode_hash_regions_are_native_and_bounded);
     tcase_add_test(tc_cl_scan, test_authenticode_hash_failure_is_fail_visible);
     tcase_add_test(tc_cl_scan, test_authenticode_parse_read_failure_is_fail_visible);
     tcase_add_test(tc_cl_scan, test_authenticode_post_container_parse_failure_is_fail_visible);
     tcase_add_test(tc_cl_scan, test_fmap_hash_read_failure_is_fail_visible);
+#ifdef C_LINUX
+    tcase_add_test(tc_cl_scan, test_normalized_hash_signature_survives_nonmatching_pcre);
+#endif
 #ifdef CLAMAV_TEST_JS_IO_WRAP
     tcase_add_test(tc_cl_scan, test_fmap_hash_finalization_failure_is_fail_visible);
     tcase_add_test(tc_cl_scan, test_raw_matcher_hash_finalization_failure_is_fail_visible);
@@ -71593,7 +74973,8 @@ int main(int argc, char **argv)
     xmlCleanupParser();
 
     if (log_file) {
-        fclose(log_file);
+        /* Sanitizer exit handlers still need a writable stderr stream. */
+        fflush(log_file);
     }
 
     return (nf == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -235,6 +235,10 @@ def produce(root: Path, manifest: Path, mapping_path: Path,
         fail("direct measured-resource platform differs from runner")
     verdict = report.get("verdict")
     verdict_name = {0: "CLEAN", 1: "TRUSTED", 2: "DETECTED", 3: "MALWARE"}.get(verdict)
+    # A native no-detection verdict can accompany an incomplete size
+    # rejection. The case envelope must preserve that incomplete outcome.
+    if completion == "LIMIT_INCOMPLETE" and verdict in (0, 1):
+        verdict_name = "INCOMPLETE"
     if verdict_name is None:
         fail("direct report has an invalid verdict")
     row = {
@@ -261,7 +265,7 @@ def produce(root: Path, manifest: Path, mapping_path: Path,
         ),
         **{field: str(report[field]) for field in NUMERIC_REPORT_FIELDS},
         "sanitizer": sanitizer,
-        "resource_phase": "rss<=33554432;temporary<=68719476736",
+        "resource_phase": "rss<33554432;temporary<=68719476736",
         "health": "pass", "cleanup": "pass", "artifacts": ",".join(ARTIFACTS),
     }
     destination = root / "provenance/acceptance-cases.tsv"

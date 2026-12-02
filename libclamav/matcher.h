@@ -62,6 +62,12 @@ void cli_targetinfo_destroy(struct cli_target_info *info);
 #include "fmap.h"
 #include "mpool.h"
 
+/* Dedicated owned-RAM scans keep the reduced bounded-subject residency
+ * policy for the root and descendants, independently of virtual normalization.
+ * Eligibility still decides whether a map has a usable pager; this is an
+ * allocation budget, not a roadmap RSS/whole-workload qualification gate. */
+uint64_t cli_pcre_subject_budget_for_context(const fmap_t *map, const cli_ctx *ctx);
+
 // clang-format off
 
 #define CLI_MATCH_METADATA    0xff00
@@ -397,6 +403,12 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
  * without colliding with a legacy bytecode sentinel.
  */
 int cli_lsig_bytecode_compatible(uint64_t file_size, const uint64_t *offsets, uint32_t *legacy_offsets);
+/* A single-subsig expression with one unambiguous match has a native trigger
+ * anchor. This never guesses an anchor for compound or repeated matches. */
+bool cli_lsig_unique_alert_anchor(const char *expression, uint32_t subsigs,
+                                  uint64_t evalids, const uint32_t *counts,
+                                  const uint64_t *first, const uint64_t *last,
+                                  uint64_t map_size, uint64_t *offset_out);
 
 /**
  * @brief Determine if an alert is a known false positive, using each fmap in the ctx->container stack to check MD5, SHA1, and SHA2-256 hashes.
@@ -408,8 +420,44 @@ int cli_lsig_bytecode_compatible(uint64_t file_size, const uint64_t *offsets, ui
  */
 cl_error_t cli_check_fp(cli_ctx *ctx, const char *vname);
 
+/* Unactivated deferred-root prerequisite; INTERNAL, no shared export.
+ * CL_VERIFIED = root allow-list decision; CL_VIRUS = no root allow-list hit.
+ * Neither is a published verdict/alert or authorization to stop other work.
+ * Other statuses are refusal/error, never a clean-prefix decision.
+ * Requires an intact canonical consumed ZIP root, trusted fixed CLI profile,
+ * immutable compiled engine, all13 parser flags and no executable programs.
+ * Refuses AlertExceedsMax and COLLECT_METADATA before work; never disables them.
+ * Does NOT clear evidence, set trust/verdict/abort or invoke application
+ * callbacks. Existing hash-cache fills, debug logs and required hash/deadline
+ * failures may still occur; this is not a side-effect-free function.
+ * Caller must preserve sealed original hashes before eventual retirement;
+ * this probe neither seals nor verifies all remaining witnesses or epoch.
+ * Result is transient, not a replayable capability. No sink/commit yet.
+ */
+/* Operation eligibility only: no root content read, success is NOT clean.
+ * Engine/context lifetime is caller-serialized; no engine mutation allowed. */
+/* Conservative executable-program/table absence only, not future-reader or
+ * context/health eligibility. Immutable live engine required. */
+bool cli_deferred_root_engine_programs_absent(const struct cl_engine *engine);
+cl_error_t cli_deferred_root_reader_gate(const cli_ctx *ctx);
+cl_error_t cli_probe_deferred_root_fp(cli_ctx *ctx, const char *vname);
+struct cli_deferred_root;
+/* NEW OPTIONAL private decision-only probe, no caller activation. Same FP DB
+ * matching algorithm as cli_check_fp / ordinary deferred probe, but digest
+ * provision comes ONLY from owned original-root R9 history. Requires a genuine
+ * ENDED collector and exact current eligible original root (not a slice,
+ * normalized map, detached/pending history or metadata-only ancestor).
+ * CL_VIRUS = no FP hash match; CL_VERIFIED = FP hash match, NOT published trust.
+ * Every other result is a refusal/required error, never clean/fallback.
+ * No append, callbacks, evidence, trust updates or metadata-only-reader waiver.
+ */
+cl_error_t cli_probe_deferred_original_root_fp(struct cli_deferred_root *stage,
+    cli_ctx *ctx, const char *vname);
+
+
+
 /* Emit the opt-in PCRE phase boundary used by the external resource sampler. */
-void largefile_pcre_phase_dbg(const cli_ctx *ctx, const char *phase,
+void largefile_pcre_phase_dbg(cli_ctx *ctx, const char *phase,
                               size_t subject_bytes, bool subject_released);
 
 cl_error_t cli_matchmeta(cli_ctx *ctx, const char *fname, size_t fsizec, size_t fsizer, int encrypted, unsigned int filepos, int res1);

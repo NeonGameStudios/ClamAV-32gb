@@ -38,7 +38,7 @@
 #endif
 #include <time.h>
 
-#include "elf.h"
+#include "clamav_elf.h"
 #include "clamav.h"
 #include "execs.h"
 #include "matcher.h"

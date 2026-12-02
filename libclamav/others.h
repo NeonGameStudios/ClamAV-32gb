@@ -56,6 +56,7 @@
 #include "crtmgr.h"
 #include "scan_layer.h"
 #include "scan_report.h"
+#include "ram_residency_observer.h"
 
 #include "unrar_iface.h"
 
@@ -63,6 +64,7 @@
  * context definition below is available. Keep the type visible without
  * exposing any fields early. */
 typedef struct cli_ctx_tag cli_ctx;
+struct cli_consumed_ram_profile;
 
 #ifdef HAVE_YARA
 #include "yara_clam.h"
@@ -213,6 +215,7 @@ typedef struct cli_ctx_tag {
     struct cli_dconf *dconf;
     bitset_t *hook_lsig_matches;
     void *cb_ctx;
+    const struct cli_consumed_ram_profile *consumed_ram_profile; /* Borrowed trusted caller attestation, or NULL. */
     cli_events_t *perf;
     struct json_object *metadata_json;            /* Top level metadata JSON object for the whole scan. */
     struct json_object *this_layer_metadata_json; /* Pointer to current metadata JSON object in recursion_stack, varies with recursion depth. For convenience. */
@@ -812,6 +815,9 @@ cl_error_t cli_virus_found_cb(cli_ctx *ctx, const char *virname, bool is_potenti
  * @param attributes    Layer attributes for the thing to be scanned.
  * @return cl_error_t   CL_SUCCESS if successful, else CL_EMAXREC if exceeding the max recursion depth.
  */
+/* PRIVATE: repeats the actual push policy without committing a stack frame.
+ * No reservation/certificate; push independently checks it again. */
+cl_error_t cli_recursion_stack_preflight(cli_ctx *ctx, uint64_t bytes, uint32_t attributes);
 cl_error_t cli_recursion_stack_push(cli_ctx *ctx, cl_fmap_t *map, cli_file_t type, bool is_new_buffer, uint32_t attributes);
 
 /**
@@ -1239,6 +1245,8 @@ cl_error_t cli_scan_account_matcher_work(cli_ctx *ctx, uint64_t bytes);
 cl_error_t cli_scan_reserve_contiguous(cli_ctx *ctx, uint64_t bytes);
 void cli_scan_release_contiguous(cli_ctx *ctx, uint64_t bytes);
 cl_error_t cli_scan_reserve_temporary(cli_ctx *ctx, uint64_t bytes);
+/* Process-wide native proof quarantine; stop work and preserve temporary debt. */
+cl_error_t cli_scan_residency_guard(cli_ctx *ctx);
 void cli_scan_release_temporary(cli_ctx *ctx, uint64_t bytes);
 cl_error_t cli_scan_set_monotonic_deadline(cli_ctx *ctx, uint64_t milliseconds);
 cl_error_t cli_scan_time_remaining_ms(cli_ctx *ctx, uint32_t *remaining_ms);

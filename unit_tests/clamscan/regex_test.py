@@ -4,6 +4,7 @@
 Run clamscan tests.
 """
 
+import json
 import sys
 
 sys.path.append('../unit_tests')
@@ -190,6 +191,107 @@ rule regex
             'ldb_offset_pcre: ldb_pcre_offset_match.UNOFFICIAL FOUND',
             'Infected files: 1',
         ]
+
+    def test_logical_pcre_root_offset_in_structured_report(self):
+        self.step_name('A logical PCRE root detection retains its exact root-input offset')
+
+        testfile = TC.path_tmp / 'logical-pcre-root-offset.sample'
+        testfile.write_bytes(b'\x00\x00CLAMAV-ZIP-LATE-MEMBER-MARKER')
+        database = TC.path_tmp / 'logical-pcre-root-offset.ldb'
+        database.write_text(
+            'Logical.Pcre.Root.Offset;Engine:81-255,Target:0;1;'
+            '434c414d41562d5a;0/CLAMAV-ZIP-LATE-MEMBER-MARKER/\n'
+        )
+        report = TC.path_tmp / 'logical-pcre-root-offset.json'
+        command = '{valgrind} {valgrind_args} {clamscan} --scan-archive=no '
+        command += '--report-json={report} -d {database} {testfile}'
+        output = self.execute_command(command.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, report=report, database=database,
+            testfile=testfile,
+        ))
+
+        assert output.ec == 1
+        result = json.loads(report.read_text(encoding='utf-8'))
+        assert result['completion'] == 'DETECTION_TERMINATED'
+        assert result['last_alert'] == 'Logical.Pcre.Root.Offset.UNOFFICIAL'
+        assert result['last_alert_offset'] == 2
+
+    def test_multi_pcre_logical_alert_does_not_claim_ambiguous_offset(self):
+        self.step_name('A multi-PCRE logical alert does not invent one match offset')
+
+        testfile = TC.path_tmp / 'multi-pcre-root-offset.sample'
+        testfile.write_bytes(b'\x00\x00CLAMAV-ZIP-LATE-MEMBER-MARKER')
+        database = TC.path_tmp / 'multi-pcre-root-offset.ldb'
+        database.write_text(
+            'Logical.Pcre.Ambiguous;Engine:81-255,Target:0;0&1&2;'
+            '434c414d41562d5a;0/CLAMAV/;0/MARKER/\n'
+        )
+        report = TC.path_tmp / 'multi-pcre-root-offset.json'
+        command = '{valgrind} {valgrind_args} {clamscan} --scan-archive=no '
+        command += '--report-json={report} -d {database} {testfile}'
+        output = self.execute_command(command.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, report=report, database=database,
+            testfile=testfile,
+        ))
+
+        assert output.ec == 1
+        result = json.loads(report.read_text(encoding='utf-8'))
+        assert result['completion'] == 'DETECTION_TERMINATED'
+        assert result['last_alert'] == 'Logical.Pcre.Ambiguous.UNOFFICIAL'
+        assert 'last_alert_offset' not in result
+
+    def test_unused_pcre_subsignature_does_not_set_logical_alert_offset(self):
+        self.step_name('A PCRE match on an unsatisfied logical branch does not own its alert')
+
+        testfile = TC.path_tmp / 'unused-pcre-root-offset.sample'
+        testfile.write_bytes(b'\x00\x00CLAMAV-ZIP-LATE-MEMBER-MARKER')
+        database = TC.path_tmp / 'unused-pcre-root-offset.ldb'
+        database.write_text(
+            'Logical.Pcre.Unused;Engine:81-255,Target:0;0|(1&2);'
+            '434c414d41562d5a;0/CLAMAV-ZIP-LATE-MEMBER-MARKER/;'
+            '4e4f542d50524553454e54\n'
+        )
+        report = TC.path_tmp / 'unused-pcre-root-offset.json'
+        command = '{valgrind} {valgrind_args} {clamscan} --scan-archive=no '
+        command += '--report-json={report} -d {database} {testfile}'
+        output = self.execute_command(command.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, report=report, database=database,
+            testfile=testfile,
+        ))
+
+        assert output.ec == 1
+        result = json.loads(report.read_text(encoding='utf-8'))
+        assert result['completion'] == 'DETECTION_TERMINATED'
+        assert result['last_alert'] == 'Logical.Pcre.Unused.UNOFFICIAL'
+        assert 'last_alert_offset' not in result
+
+    def test_compound_pcre_logical_alert_does_not_claim_branch_offset(self):
+        self.step_name('An OR expression with two true branches has no unique alert offset')
+
+        testfile = TC.path_tmp / 'compound-pcre-root-offset.sample'
+        testfile.write_bytes(b'\x00\x00CLAMAV-ZIP-LATE-MEMBER-MARKER')
+        database = TC.path_tmp / 'compound-pcre-root-offset.ldb'
+        database.write_text(
+            'Logical.Pcre.Compound;Engine:81-255,Target:0;0|1;'
+            '434c414d41562d5a;0/CLAMAV-ZIP-LATE-MEMBER-MARKER/\n'
+        )
+        report = TC.path_tmp / 'compound-pcre-root-offset.json'
+        command = '{valgrind} {valgrind_args} {clamscan} --scan-archive=no '
+        command += '--report-json={report} -d {database} {testfile}'
+        output = self.execute_command(command.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, report=report, database=database,
+            testfile=testfile,
+        ))
+
+        assert output.ec == 1
+        result = json.loads(report.read_text(encoding='utf-8'))
+        assert result['completion'] == 'DETECTION_TERMINATED'
+        assert result['last_alert'] == 'Logical.Pcre.Compound.UNOFFICIAL'
+        assert 'last_alert_offset' not in result
 
     def test_pcre_flag(self):
         self.step_name('Test LDB regex rules with case insensitive flag')

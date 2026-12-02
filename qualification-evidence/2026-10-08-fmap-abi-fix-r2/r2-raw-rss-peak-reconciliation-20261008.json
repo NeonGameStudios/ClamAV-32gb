@@ -1,0 +1,139 @@
+{
+  "record_type": "independent raw RSS TSV peak reconciliation",
+  "date": "2026-10-08",
+  "scope": "Offline read-only recomputation from the retained frozen-R2 PCRE detection and continuation RSS TSVs; no scanner workload was run.",
+  "source_manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+  "limits_kib": {
+    "whole_workload_strict_max": 33554432,
+    "pcre_phase_max": 41943040,
+    "post_pcre_exclusive_max": 12582912
+  },
+  "method": "Parsed the raw tab-separated sample files and independently selected maximum rss_kb rows overall, in phase=pcre, and in phase=post-pcre-before-deep-parse. Additionally grouped samples by phase_object_id and sequence, locating each object's final PCRE sample and its later post-PCRE/deep-parse samples. Compared the values and object columns with the retained v5 proof JSON.",
+  "artifacts": {
+    "detection_rss_samples": {
+      "path": "pcre-exact-root-r2-20261008/artifacts/detection-rss-samples.tsv",
+      "sha256": "d9c14d7f3440458e1989f2ec39729b061e1c0b1a0b2f249bbb6f65f267f54125",
+      "sample_count_excluding_header": 2604
+    },
+    "continuation_rss_samples": {
+      "path": "pcre-exact-root-r2-20261008/artifacts/continuation-rss-samples.tsv",
+      "sha256": "0d8f7a269aeb056119779c6107eee0f30ddc8f35f4e2ea1ca0352007be54a7c7",
+      "sample_count_excluding_header": 12232
+    },
+    "v5_proof": {
+      "path": "pcre-exact-root-r2-20261008/provenance/pcre-rss-phase-evidence-v5.json",
+      "sha256": "7aa90ad5e4cd0ec89b34d07d7b284985bdb81c78b67217f878cd0ba30d1d7e91"
+    },
+    "detection_phase_events": {
+      "path": "pcre-exact-root-r2-20261008/provenance/detection.phase",
+      "sha256": "5ff7ea1673237c1debb5e805483872a86b575917ad51382e06e8b1373e927c20"
+    },
+    "continuation_phase_events": {
+      "path": "pcre-exact-root-r2-20261008/provenance/continuation.phase",
+      "sha256": "5f8d8142307f4e5213610ee6d9278986eaed89d4246d38ad4dd650bd0ede6732"
+    }
+  },
+  "detection": {
+    "whole_workload_peak": {
+      "sequence": 2457,
+      "timestamp_ns": 1791451056680715847,
+      "phase": "pcre",
+      "rss_kb": 31731936,
+      "tree_rss_kb": 31731936,
+      "object_id": 0,
+      "recursion_level": 0,
+      "subject_bytes": 34359738368
+    },
+    "pcre_phase_peak_kb": 31731936,
+    "post_pcre_peak": {
+      "sequence": 2601,
+      "timestamp_ns": 1791451137756919797,
+      "phase": "post-pcre-before-deep-parse",
+      "rss_kb": 55076,
+      "object_id": 0,
+      "recursion_level": 0,
+      "subject_bytes": 34359738368
+    },
+    "whole_workload_limit_pass": true,
+    "pcre_phase_limit_pass": true,
+    "post_pcre_limit_pass": true,
+    "object_ordered_post_pcre": {
+      "root_object_id": 0,
+      "last_pcre_sequence": 2600,
+      "post_pcre_peak": {
+        "sequence": 2601,
+        "rss_kb": 55076,
+        "subject_bytes": 34359738368
+      },
+      "deep_parse_peak": {
+        "sequence": 2603,
+        "rss_kb": 55284,
+        "subject_bytes": 34359738368
+      }
+    }
+  },
+  "continuation": {
+    "whole_workload_peak": {
+      "sequence": 12072,
+      "timestamp_ns": 1791453349084454908,
+      "phase": "pcre",
+      "rss_kb": 31686276,
+      "tree_rss_kb": 31686276,
+      "object_id": 0,
+      "recursion_level": 0,
+      "subject_bytes": 34359738368
+    },
+    "pcre_phase_peak_kb": 31686276,
+    "post_pcre_peak": {
+      "sequence": 10106,
+      "timestamp_ns": 1791453071051898985,
+      "phase": "post-pcre-before-deep-parse",
+      "rss_kb": 135072,
+      "object_id": 2,
+      "recursion_level": 2,
+      "subject_bytes": 34359705207
+    },
+    "temporary_peak_bytes": 68719410414,
+    "temporary_budget_bytes": 68719476736,
+    "temporary_headroom_bytes": 66322,
+    "logical_bytes": 68719476384,
+    "logical_budget_bytes": 68719476736,
+    "logical_headroom_bytes": 352,
+    "skipped_operations": 0,
+    "whole_workload_limit_pass": true,
+    "pcre_phase_limit_pass": true,
+    "post_pcre_limit_pass": true,
+    "object_ordered_post_pcre": {
+      "root_object_id": 0,
+      "last_pcre_sequence": 12228,
+      "post_pcre_peak": {
+        "sequence": 12229,
+        "rss_kb": 54660,
+        "subject_bytes": 34359738368
+      },
+      "deep_parse_peak": {
+        "sequence": 12231,
+        "rss_kb": 55072,
+        "subject_bytes": 34359738368
+      },
+      "nested_object_id_1": {
+        "last_pcre_sequence": 5461,
+        "post_pcre_peak_sequence": 5462,
+        "post_pcre_peak_kb": 97632,
+        "deep_parse_peak_sequence": 9741,
+        "deep_parse_peak_kb": 141320
+      },
+      "nested_object_id_2": {
+        "last_pcre_sequence": 10105,
+        "post_pcre_peak_sequence": 10106,
+        "post_pcre_peak_kb": 135072
+      }
+    }
+  },
+  "reconciliation": {
+    "raw_rss_rows_match_v5_peak_values_and_object_ids": true,
+    "current_r2_exact_size_pair_validates_bounded_pager_remedy": true,
+    "historical_r13_continuation_peak_object_resolved": false,
+    "historical_r13_note": "The old 33,779,368-KiB continuation peak remains unbound between root object 0 and the prefix.bin scan contexts (object 1 plus its cli_scanscript PCRE rescan context object 2); this new R2 evidence must not be used to retroactively assign that old sample."
+  }
+}

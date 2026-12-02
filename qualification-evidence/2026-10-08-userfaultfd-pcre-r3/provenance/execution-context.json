@@ -1,0 +1,33 @@
+{
+  "qualification_run_id": "clamav32gb-memory-pcre-userfaultfd-20261008-r3",
+  "scope": "one exact-size root PCRE scan; scan-archive=no; no continuation stage",
+  "container_id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+  "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+  "container_memory_limit_bytes": 51539607552,
+  "container_memory_swap_bytes": 51539607552,
+  "seccomp": {
+    "profile_sha256": "71559f2121aed82810856bd23014389f6eb8fae40596407f71997868614533b7",
+    "default_action": "SCMP_ACT_ERRNO",
+    "no_new_privileges": true,
+    "unconfined": false,
+    "userfaultfd_allow": [
+      {
+        "argument_index": 0,
+        "operator": "SCMP_CMP_EQ",
+        "value": 526337
+      }
+    ]
+  },
+  "source_manifest_sha256": "d67cc5a65efc10093e5521e79891463e62b955677fb7e6911d0809de7511c938",
+  "build_identity_sha256": "eefff7052ec008e86d0de9ebedc5de485dd64ad8ebe9d1a865292dd10a913355",
+  "scanner_sha256": "ac7891ebf5349a1c74f0bc964312dce81fd5496ac29e89d834377f4d3a9679db",
+  "fixture_path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+  "fixture_size_bytes": 34359738368,
+  "fixture_sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+  "database_sha256": "1b79d9b6436004f5e00d728303ece91d57b9232785685990126e1b0778343f0a",
+  "budgets_bytes": {
+    "whole_workload_rss_max": 34359738368,
+    "pcre_phase_rss_max": 42949672960,
+    "post_pcre_rss_strictly_less_than": 12884901888
+  }
+}

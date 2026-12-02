@@ -1,0 +1,1 @@
+{"actor_exit_code": 0, "actor_uid": 65534, "case_name": "clean", "event_id": 1, "fixture": "/run/clamav-fanotify-qualification-20261007T1750Z/clean.txt", "fixture_sha256": "e415b4890593939745d4c44de4f406904d0dc3866319109ba0842a9a28afa186", "observed_action": "allow", "opened": true, "stderr": ""}

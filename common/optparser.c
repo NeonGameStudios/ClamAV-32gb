@@ -171,6 +171,29 @@ const struct clam_option __clam_options[] = {
     {NULL, "debug", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMBC | OPT_CLAMD | OPT_FRESHCLAM | OPT_CLAMSCAN | OPT_SIGTOOL, "", ""},
     {NULL, "gen-json", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN | OPT_SIGTOOL, "", ""},
     {NULL, "report-json", 0, CLOPT_TYPE_STRING, NULL, 0, NULL, FLAG_REQUIRED, OPT_CLAMSCAN | OPT_CLAMDSCAN | OPT_CLAMONACC, "Write one structured scan report JSON object per input file.", "FILE"},
+#ifdef C_LINUX
+    {NULL, "ram-sealed-input", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Require kernel-sealed consumed backing and terminal residency. Value: required.", "required"},
+    {NULL, "ram-allocation-domain-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Inherited host-owned read-only allocation-domain record.", "9"},
+    {NULL, "ram-allocation-domain-sha256", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Expected allocation-domain record SHA256.", "SHA256"},
+    {NULL, "ram-allocation-domain-nonce", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Expected allocation-domain run nonce.", "NONCE"},
+    {NULL, "ram-terminal-residency", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Require native stable-root residency observations around final integrity verification. Value: required.", "required"},
+    {NULL, "ram-stored-view", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Require Stored ZIP members to share the consumed resident archive; no extraction fallback. Value: required.", "required"},
+    {NULL, "ram-consumed-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Explicit private RAM ownership transfer: inherited O_RDWR fd (>2), not a path. Requires all four ram-consumed options and one display name.", "FD"},
+    {NULL, "ram-consumed-bytes", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Exact decimal byte count of the consumed RAM input (1 through 34359738368).", "BYTES"},
+    {NULL, "ram-consumed-sha256", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Expected lowercase whole-input SHA256; independently verified before scanning.", "SHA256"},
+    {NULL, "ram-consumed-ack-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Inherited read pipe (>2): exact CLAMAV_ROI_TAKE_V1 newline then EOF within 10 seconds. Sender must first close its data fd and remove locator.", "FD"},
+    {NULL, "ram-engine-gate-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Experimental engine-first handoff: inherited private Unix sequenced-packet socket (>2); requires ram-engine-gate-nonce and sealed consumed input.", "FD"},
+    {NULL, "ram-engine-gate-nonce", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED, OPT_CLAMSCAN, "Experimental engine-first gate request nonce: 64 lowercase hexadecimal characters.", "HEX"},
+    {NULL, "ram-scan-lease-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Inherited protected exclusive scan-lease lock fd from the trusted RAM coordinator; held through scanner cleanup.", "FD"},
+    {NULL, "ram-scan-lease-dev", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Pinned device number of the trusted scan-lease lock inode.", "DEV"},
+    {NULL, "ram-scan-lease-ino", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Pinned inode number of the trusted scan-lease lock file.", "INO"},
+    /* Preserve occurrences only for early duplicate rejection and failed-report
+     * cleanup in scanmanager. Multiple values never select a backend. */
+    {NULL, "ram-residency", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Explicit consumed-input backend: owned-mincore-v1 only. Requires all consumed-input and initial-userns options; no fallback.", "owned-mincore-v1"},
+    {NULL, "ram-initial-userns-fd", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Inherited host initial-user-namespace fd (>2), distinct from input and ACK. CLI owns it; provenance comes from the trusted host launcher.", "FD"},
+    {NULL, "ram-initial-userns-dev", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Strict decimal namespace device pin independently supplied by the physical-host launcher.", "DEV"},
+    {NULL, "ram-initial-userns-ino", 0, CLOPT_TYPE_STRING, NULL, -1, NULL, FLAG_REQUIRED | FLAG_MULTIPLE, OPT_CLAMSCAN, "Strict positive decimal namespace inode pin independently supplied by the physical-host launcher.", "INO"},
+#endif
     {NULL, "fanotify-evidence", 0, CLOPT_TYPE_STRING, NULL, 0, NULL, FLAG_REQUIRED, OPT_CLAMONACC, "Write real fanotify permission decisions as JSONL.", "FILE"},
     {NULL, "verbose", 'v', CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_FRESHCLAM | OPT_CLAMSCAN | OPT_CLAMDSCAN | OPT_SIGTOOL | OPT_CLAMONACC, "", ""},
     {NULL, "dumpcerts", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMSCAN, "Dump authenticode certificate chain.", ""},
@@ -530,7 +553,7 @@ const struct clam_option __clam_options[] = {
 
     {"ForceToDisk", "force-to-disk", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "This option causes memory or nested map scans to dump the content to disk.\nIf you turn on this option, more data is written to disk and is available\nwhen the leave-temps option is enabled at the cost of more disk writes.", "no"},
 
-    {"MaxScanTime", "max-scantime", 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "This option sets the maximum amount of time a scan may take to complete.\nA scan that exhausts this limit returns a non-clean timeout unless a detection\ntakes precedence. The value of 0 disables the limit.\nWARNING: disabling this limit or setting it too high may allow scanning\nof certain files to lock up the scanning process/threads resulting in a Denial of Service.\nThe value is in milliseconds.", CLI_DEFAULT_MAXSCANTIME_STRING},
+    {"MaxScanTime", "max-scantime", 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, CLI_DEFAULT_TIMELIMIT, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "This option sets the maximum amount of time a scan may take to complete.\nA scan that exhausts this limit returns a non-clean timeout unless a detection\ntakes precedence. The value of 0 disables the limit.\nWARNING: disabling this limit or setting it too high may allow scanning\nof certain files to lock up the scanning process/threads resulting in a Denial of Service.\nThe value is in milliseconds.", CLI_DEFAULT_MAXSCANTIME_STRING},
 
     {"MaxScanSize", "max-scansize", 0, CLOPT_TYPE_SIZE64, MATCH_SIZE, CLI_DEFAULT_MAXSCANSIZE, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "This option sets the maximum amount of data to be scanned for each input file.\nArchives and other containers are recursively extracted and scanned up to this\nvalue.\nThe value of 0 disables the limit.\nWARNING: disabling this limit or setting it too high may result in severe\ndamage.", CLI_DEFAULT_MAXSCANSIZE_STRING},
 
@@ -941,6 +964,20 @@ static int optaddarg(struct optstruct *opts, const char *name, const char *strar
         fprintf(stderr, "ERROR: optaddarg: Unregistered option %s\n", name);
         return -1;
     }
+
+#ifdef C_LINUX
+    /* Ownership arguments cannot silently use the first of repeated values. */
+    if (pt->active && (!strcmp(name, "ram-consumed-fd") ||
+                       !strcmp(name, "ram-consumed-bytes") ||
+                       !strcmp(name, "ram-consumed-sha256") ||
+                       !strcmp(name, "ram-consumed-ack-fd") ||
+                       !strcmp(name, "ram-scan-lease-fd") ||
+                       !strcmp(name, "ram-scan-lease-dev") ||
+                       !strcmp(name, "ram-scan-lease-ino"))) {
+        fprintf(stderr, "ERROR: Repeated consumed-RAM ownership option --%s\n", name);
+        return -1;
+    }
+#endif
 
     if (pt->flags & FLAG_MULTIPLE) {
         if (!pt->active) {
@@ -1497,6 +1534,46 @@ struct optstruct *optparse(const char *cfgfile, int argc, char **argv, int verbo
             }
         }
     }
+
+#ifdef C_LINUX
+    if (toolmask & OPT_CLAMSCAN) {
+        const struct optstruct *consumed_fd = optget(opts, "ram-consumed-fd");
+        const struct optstruct *consumed_bytes = optget(opts, "ram-consumed-bytes");
+        const struct optstruct *consumed_hash = optget(opts, "ram-consumed-sha256");
+        const struct optstruct *consumed_ack = optget(opts, "ram-consumed-ack-fd");
+        const struct optstruct *residency = optget(opts, "ram-residency");
+        const struct optstruct *namespace_fd = optget(opts, "ram-initial-userns-fd");
+        const struct optstruct *namespace_dev = optget(opts, "ram-initial-userns-dev");
+        const struct optstruct *namespace_ino = optget(opts, "ram-initial-userns-ino");
+        if (((consumed_fd && consumed_fd->active) ||
+             (consumed_bytes && consumed_bytes->active) ||
+             (consumed_hash && consumed_hash->active) ||
+             (consumed_ack && consumed_ack->active) ||
+             optget(opts, "ram-stored-view")->active ||
+             optget(opts, "ram-terminal-residency")->active ||
+             optget(opts, "ram-sealed-input")->active ||
+             optget(opts, "ram-allocation-domain-fd")->active ||
+             optget(opts, "ram-allocation-domain-sha256")->active ||
+             optget(opts, "ram-allocation-domain-nonce")->active ||
+             optget(opts, "ram-engine-gate-fd")->active ||
+             optget(opts, "ram-engine-gate-nonce")->active ||
+             optget(opts, "ram-scan-lease-fd")->active ||
+             optget(opts, "ram-scan-lease-dev")->active ||
+             optget(opts, "ram-scan-lease-ino")->active ||
+             (residency && residency->active) ||
+             (namespace_fd && namespace_fd->active) ||
+             (namespace_dev && namespace_dev->active) ||
+             (namespace_ino && namespace_ino->active)) &&
+            (optget(opts, "remove")->active || optget(opts, "move")->active ||
+             optget(opts, "copy")->active)) {
+            /* clamscan calls actsetup before scanmanager: reject before it
+             * can open an action destination. No ownership was accepted. */
+            fprintf(stderr, "ERROR: Consumed RAM input is incompatible with --remove/--move/--copy\n");
+            optfree(opts);
+            return NULL;
+        }
+    }
+#endif
 
     /* optprint(opts); */
 

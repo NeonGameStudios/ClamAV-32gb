@@ -1,0 +1,193 @@
+LibClamAV debug: searching for unrar, LD_LIBRARY_PATH: /evidence/r02-fmap-pager-r2-20261008/release-build/libclamav/.libs
+LibClamAV debug: searching for unrar: /evidence/r02-fmap-pager-r2-20261008/release-build/libclamav/.libs/libclamunrar_iface.so.14.0.0 not found
+LibClamAV debug: searching for unrar: /evidence/r02-fmap-pager-r2-20261008/release-build/libclamav/.libs/libclamunrar_iface.so.14 not found
+LibClamAV debug: searching for unrar: /evidence/r02-fmap-pager-r2-20261008/release-build/libclamav/.libs/libclamunrar_iface.so not found
+LibClamAV debug: searching for unrar: /evidence/r02-fmap-pager-r2-20261008/release-build/libclamav/.libs/libclamunrar_iface..a not found
+LibClamAV debug: searching for unrar, user-searchpath: /usr/local/lib
+LibClamAV debug: searching for unrar: /usr/local/lib/libclamunrar_iface.so.14.0.0 not found
+LibClamAV debug: searching for unrar: /usr/local/lib/libclamunrar_iface.so.14 not found
+LibClamAV debug: searching for unrar: /usr/local/lib/libclamunrar_iface.so not found
+LibClamAV debug: searching for unrar: /usr/local/lib/libclamunrar_iface..a not found
+LibClamAV debug: Cannot dlopen libclamunrar_iface: /usr/local/lib/libclamunrar_iface..a: cannot open shared object file: No such file or directory - unrar support unavailable
+LibClamAV debug: Initialized 1.5.3-largefile-devel engine
+LibClamAV debug: Initializing phishcheck module
+LibClamAV debug: Phishcheck: Compiling regex: ^ *(http|https|ftp:(//)?)?[0-9]{1,3}(\.[0-9]{1,3}){3}[/?:]? *$
+LibClamAV debug: Phishcheck module initialized
+LibClamAV debug: Bytecode initialized in interpreter mode
+LibClamAV debug: clean_cache_init: Requested cache size: 65536. Actual cache size: 65536. Trees: 256. Nodes per tree: 256.
+LibClamAV debug: clean_cache_init: Cache initialized successfully.
+LibClamAV debug: Adding certificate to verifier store: X509 { serial_number: "0493F2B851C5D5BED1", signature_algorithm: sha512WithRSAEncryption, issuer: [organizationalUnitName = "Arbor", organizationName = "Cisco", commonName = "Cisco Software Identity Root CA RSA 4096 SHA512 2099"], subject: [organizationalUnitName = "Arbor", organizationName = "Cisco", commonName = "Cisco Software Identity Root CA RSA 4096 SHA512 2099"], not_before: Jan 24 18:45:25 2024 GMT, not_after: Jan 24 18:45:25 2099 GMT, public_key: PKey { algorithm: "RSA" } }
+LibClamAV debug: Verifier created successfully
+LibClamAV debug: Initializing engine matching structures
+LibClamAV debug: /qualification/clamav-current-c9268d0b-20261006/seccomp-userfaultfd-v010-20261007-r2/artifacts/detection-database.ldb loaded
+LibClamAV debug: Initializing engine matching structures
+LibClamAV debug: Loaded 270 filetype definitions
+LibClamAV debug: Using filter for trie 0
+LibClamAV debug: Matcher[0]: GENERIC: AC sigs: 99 (reloff: 1, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 1 (reloff: 0, absoff: 0) maxpatlen 32 
+LibClamAV debug: Using filter for trie 1
+LibClamAV debug: Matcher[1]: PE: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 
+LibClamAV debug: Matcher[2]: OLE2: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[3]: HTML: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Using filter for trie 4
+LibClamAV debug: Matcher[4]: MAIL: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[5]: GRAPHICS: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[6]: ELF: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Using filter for trie 7
+LibClamAV debug: Matcher[7]: ASCII: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[8]: NOT USED: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[9]: MACH-O: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[10]: PDF: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[11]: FLASH: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[12]: JAVA: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[13]: INTERNAL: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Matcher[14]: OTHER: AC sigs: 0 (reloff: 0, absoff: 0) BM sigs: 0 (reloff: 0, absoff: 0) PCREs: 0 (reloff: 0, absoff: 0) maxpatlen 0 (ac_only mode)
+LibClamAV debug: Dynamic engine configuration settings:
+LibClamAV debug: --------------------------------------
+LibClamAV debug: Module PE: On
+LibClamAV debug:    * Submodule     PARITE:	On
+LibClamAV debug:    * Submodule       KRIZ:	On
+LibClamAV debug:    * Submodule    MAGISTR:	On
+LibClamAV debug:    * Submodule    POLIPOS:	On
+LibClamAV debug:    * Submodule    MD5SECT:	On
+LibClamAV debug:    * Submodule        UPX:	On
+LibClamAV debug:    * Submodule        FSG:	On
+LibClamAV debug:    * Submodule    SWIZZOR:	** Off **
+LibClamAV debug:    * Submodule     PETITE:	On
+LibClamAV debug:    * Submodule     PESPIN:	On
+LibClamAV debug:    * Submodule         YC:	On
+LibClamAV debug:    * Submodule     WWPACK:	On
+LibClamAV debug:    * Submodule     NSPACK:	On
+LibClamAV debug:    * Submodule        MEW:	On
+LibClamAV debug:    * Submodule      UPACK:	On
+LibClamAV debug:    * Submodule     ASPACK:	On
+LibClamAV debug:    * Submodule    CATALOG:	On
+LibClamAV debug:    * Submodule      CERTS:	On
+LibClamAV debug:    * Submodule  MATCHICON:	On
+LibClamAV debug:    * Submodule     IMPTBL:	On
+LibClamAV debug: Module ELF: On
+LibClamAV debug: Module MACHO: On
+LibClamAV debug: Module ARCHIVE: On
+LibClamAV debug:    * Submodule        RAR:	On
+LibClamAV debug:    * Submodule        ZIP:	On
+LibClamAV debug:    * Submodule       GZIP:	On
+LibClamAV debug:    * Submodule       BZIP:	On
+LibClamAV debug:    * Submodule        ARJ:	On
+LibClamAV debug:    * Submodule       SZDD:	On
+LibClamAV debug:    * Submodule        CAB:	On
+LibClamAV debug:    * Submodule        CHM:	On
+LibClamAV debug:    * Submodule       OLE2:	On
+LibClamAV debug:    * Submodule        TAR:	On
+LibClamAV debug:    * Submodule       CPIO:	On
+LibClamAV debug:    * Submodule     BINHEX:	On
+LibClamAV debug:    * Submodule        SIS:	On
+LibClamAV debug:    * Submodule       NSIS:	On
+LibClamAV debug:    * Submodule     AUTOIT:	On
+LibClamAV debug:    * Submodule    ISHIELD:	On
+LibClamAV debug:    * Submodule       7zip:	On
+LibClamAV debug:    * Submodule    ISO9660:	On
+LibClamAV debug:    * Submodule        DMG:	On
+LibClamAV debug:    * Submodule        XAR:	On
+LibClamAV debug:    * Submodule    HFSPLUS:	On
+LibClamAV debug:    * Submodule         XZ:	On
+LibClamAV debug:    * Submodule     PASSWD:	On
+LibClamAV debug:    * Submodule        MBR:	On
+LibClamAV debug:    * Submodule        GPT:	On
+LibClamAV debug:    * Submodule        APM:	On
+LibClamAV debug:    * Submodule        EGG:	On
+LibClamAV debug:    * Submodule        UDF:	On
+LibClamAV debug:    * Submodule        LHA:	On
+LibClamAV debug:    * Submodule        ALZ:	On
+LibClamAV debug: Module DOCUMENT: On
+LibClamAV debug:    * Submodule       HTML:	On
+LibClamAV debug:    * Submodule        RTF:	On
+LibClamAV debug:    * Submodule        PDF:	On
+LibClamAV debug:    * Submodule     SCRIPT:	On
+LibClamAV debug:    * Submodule HTMLSKIPRAW:	On
+LibClamAV debug:    * Submodule     JSNORM:	On
+LibClamAV debug:    * Submodule        SWF:	On
+LibClamAV debug:    * Submodule      OOXML:	On
+LibClamAV debug:    * Submodule      MSPML:	On
+LibClamAV debug:    * Submodule        HWP:	On
+LibClamAV debug:    * Submodule    ONENOTE:	On
+LibClamAV debug: Module MAIL: On
+LibClamAV debug:    * Submodule       MBOX:	On
+LibClamAV debug:    * Submodule       TNEF:	On
+LibClamAV debug: Module OTHER: On
+LibClamAV debug:    * Submodule  UUENCODED:	On
+LibClamAV debug:    * Submodule     SCRENC:	On
+LibClamAV debug:    * Submodule       RIFF:	On
+LibClamAV debug:    * Submodule       JPEG:	On
+LibClamAV debug:    * Submodule    CRYPTFF:	On
+LibClamAV debug:    * Submodule        DLP:	On
+LibClamAV debug:    * Submodule  MYDOOMLOG:	** Off **
+LibClamAV debug:    * Submodule PREFILTERING:	On
+LibClamAV debug:    * Submodule PDFNAMEOBJ:	On
+LibClamAV debug:    * Submodule  PRTNINTXN:	On
+LibClamAV debug:    * Submodule        LZW:	On
+LibClamAV debug:    * Submodule        GIF:	On
+LibClamAV debug:    * Submodule        PNG:	On
+LibClamAV debug:    * Submodule       TIFF:	On
+LibClamAV debug:    * Submodule IMAGE FUZZY HASH:	On
+LibClamAV debug: Module PHISHING On
+LibClamAV debug:    * Submodule     ENGINE:	On
+LibClamAV debug:    * Submodule    ENTCONV:	On
+LibClamAV debug: Module BYTECODE On
+LibClamAV debug:    * Submodule INTERPRETER:	On
+LibClamAV debug:    * Submodule    JIT X86:	On
+LibClamAV debug:    * Submodule    JIT PPC:	On
+LibClamAV debug:    * Submodule    JIT ARM:	** Off **
+LibClamAV debug: Module STATS Off
+LibClamAV debug: Module PCRE On
+LibClamAV debug:    * Submodule    SUPPORT:	On
+LibClamAV debug:    * Submodule    OPTIONS:	On
+LibClamAV debug:    * Submodule     GLOBAL:	On
+LibClamAV debug: pool memory used: 10.062 MB
+LibClamAV debug: No bytecodes loaded, not running builtin test
+LibClamAV debug: Checking realpath of /qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip
+LibClamAV debug: largefile_pcre_phase: phase=scan-start object_id=0 recursion_level=0 subject_bytes=34359738368 subject_released=0
+LibClamAV debug: Recognized ZIP file
+LibClamAV debug: fmap_get_hash: calculated sha2-256 hash: 450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a
+LibClamAV debug: clean_cache_check: 450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a is negative
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: cli_magic_scan: Performing raw scan to pattern match and/or detect embedded files
+LibClamAV debug: scanraw: embedded type recognition disabled or not applicable for type CL_TYPE_ZIP 
+LibClamAV debug: matcher_run: performing regex matching on full map after window at 34359738064+304 (map length 34359738368)
+LibClamAV debug: largefile_pcre_phase: phase=subject-map-start object_id=0 recursion_level=0 subject_bytes=34359738368 subject_released=0
+LibClamAV debug: largefile_pcre_phase: phase=before-pcre object_id=0 recursion_level=0 subject_bytes=34359738368 subject_released=0
+LibClamAV debug: largefile_pcre_phase: phase=pcre object_id=0 recursion_level=0 subject_bytes=34359738368 subject_released=0
+LibClamAV debug: 
+LibClamAV debug: cli_pcre_report: PCRE2 Execution Report:
+LibClamAV debug: cli_pcre_report: running regex /CLAMAV-ZIP-LATE-MEMBER-MARKER/ returns 1
+LibClamAV debug: cli_pcre_report:  0: 434c414d41562d5a49502d4c4154452d4d454d4245522d4d41524b4552
+LibClamAV debug: cli_pcre_report: no named substrings
+LibClamAV debug: cli_pcre_report: PCRE Execution Report End
+LibClamAV debug: 
+LibClamAV debug: cli_pcre_scanbuf: located regex match @ 34359738091
+LibClamAV debug: largefile_pcre_phase: phase=post-pcre-before-deep-parse object_id=0 recursion_level=0 subject_bytes=34359738368 subject_released=1
+LibClamAV debug: FP SIGNATURE: 450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a:34359738368:PcreZipTail32G.UNOFFICIAL  # Name: r12-v4-zip-exact-20261003-450fa681-disk-input.zip, Type: CL_TYPE_ZIP
+/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip: PcreZipTail32G.UNOFFICIAL FOUND
+LibClamAV debug: append_virus: Strong indicator 'PcreZipTail32G.UNOFFICIAL' added to evidence
+LibClamAV debug: hashtab: Freeing hashset, elements: 0, capacity: 0
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: largefile_pcre_phase: phase=deep-parse object_id=0 recursion_level=0 subject_bytes=0 subject_released=1
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with: No viruses detected
+LibClamAV debug: cli_magic_scan: returning 0  at line 10838
+/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip FileHash: 450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a (sha2-256)
+LibClamAV debug: Cleaning up phishcheck
+LibClamAV debug: Freeing phishcheck struct
+LibClamAV debug: Phishcheck cleaned up
+
+----------- SCAN SUMMARY -----------
+Known viruses: 1
+Engine version: 1.5.3-largefile-devel
+Scanned directories: 0
+Scanned files: 1
+Infected files: 1
+Data scanned: 32.01 GiB
+Data read: 32.00 GiB (ratio 1.00:1)
+Time: 386.676 sec (6 m 26 s)
+Start Date: 2026:10:08 09:12:31
+End Date:   2026:10:08 09:18:58

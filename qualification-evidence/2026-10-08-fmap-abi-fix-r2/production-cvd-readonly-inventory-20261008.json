@@ -1,0 +1,48 @@
+{
+  "record_type": "clamav32gb-production-cvd-readonly-inventory",
+  "recorded_at_utc": "2026-10-08T12:12:50Z",
+  "host": "sonic1",
+  "login_profile": "sonic1-camera-key",
+  "container": {
+    "id": "16fbcf7bb885516e711aa59b475d62b4f7460e9045b6de131de5e8daf17f7c5d",
+    "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "state": "running",
+    "qualification_mount_read_only": true,
+    "evidence_mount_read_write": true
+  },
+  "search": {
+    "command": "find /var/lib/clamav /home/clamdev/.clamav /evidence /qualification -maxdepth 5 -type f ( -name '*.cvd' -o -name '*.cld' ) -print",
+    "exit_code": 1,
+    "standard_database_directories": {
+      "/var/lib/clamav": "absent",
+      "/home/clamdev/.clamav": "absent"
+    },
+    "observed_candidates": "Only .cvd files under archived source unit_tests/input/bytecode_sigs/bytecode.cvd and unit_tests/input/freshclam_testfiles/test-*.cvd paths were listed.",
+    "search_limitations": [
+      "Search was depth-limited to 5.",
+      "The qualification-volume lost+found directory returned Permission denied.",
+      "This does not prove that no production CVD exists elsewhere on the host or at a deeper path."
+    ],
+    "local_preserved_snapshot_search": {
+      "scope": [
+        "qualification-evidence",
+        "qualification-handoff-2026-10-08-fmap-abi-fix-r2-candidate"
+      ],
+      "command": "find <scope> -type f ( -iname '*.cvd' -o -iname '*.cld' ) -print",
+      "exit_code": 0,
+      "observed_candidates": [
+        "unit_tests/input/bytecode_sigs/bytecode.cvd",
+        "unit_tests/input/freshclam_testfiles/test-1.cvd through test-6.cvd"
+      ],
+      "result": "Only archived upstream/unit-test CVD fixtures were present in the preserved local candidate and evidence snapshot; no production CVD or CLD was found in that scope."
+    }
+  },
+  "result": "No authorized production CVD was found in the searched paths; test-fixture CVDs are not production signature evidence.",
+  "safety": {
+    "database_download_or_update": false,
+    "scanner_workload_started": false,
+    "file_written_or_deleted_on_sonic1": false,
+    "container_restarted_or_recreated": false,
+    "usage_reset_used": false
+  }
+}

@@ -9,6 +9,9 @@ import unittest
 from unittest import mock
 
 import largefile_acceptance_cases as cases
+import largefile_acceptance_resources as resources
+import largefile_library_direct_case_producer as library_producer
+import largefile_case_bundle as case_bundle
 
 
 class AcceptanceCaseTests(unittest.TestCase):
@@ -89,6 +92,83 @@ class AcceptanceCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a JSON object"):
             cases.load_json_object("[]", "report")
 
+    def test_positional_offset_artifacts_are_type_strict(self):
+        row = {
+            "kind": "matcher", "id": "pcre", "case_id": "matcher:pcre:exact-tail",
+            "alert_signature": "Test.Offset", "alert_offset_scope": "root-input",
+            "alert_offset_source": "structured-report", "alert_offset_evidence": "report.jsonl",
+        }
+        report = {"completion": "DETECTION_TERMINATED", "last_alert": "Test.Offset"}
+        for offset in (0, 7, 2**32 + 7):
+            row["alert_offset"] = str(offset)
+            report["last_alert_offset"] = offset
+            (self.root / "report.jsonl").write_text(json.dumps(report) + "\n")
+            cases.verify_alert_offset_artifact(row, self.root, 2)
+            for malformed in (None, False, True, float(offset), str(offset), [], {}):
+                with self.subTest(offset=offset, malformed=malformed):
+                    report["last_alert_offset"] = malformed
+                    (self.root / "report.jsonl").write_text(json.dumps(report) + "\n")
+                    with self.assertRaises(ValueError):
+                        cases.verify_alert_offset_artifact(row, self.root, 2)
+        row.update({"alert_offset_scope": "nested-member", "alert_offset_source": "matcher-debug-log",
+                    "alert_offset_evidence": "scan.log"})
+        for offset in (0, 7, 2**32 + 7):
+            row["alert_offset"] = str(offset)
+            (self.root / "scan.log").write_text(f"signature Test.Offset matched at {offset}\n")
+            cases.verify_alert_offset_artifact(row, self.root, 2)
+            for token in (f"{offset}.0", f"-{offset}", f"{offset}9"):
+                (self.root / "scan.log").write_text(f"signature Test.Offset matched at {token}\n")
+                with self.subTest(token=token), self.assertRaises(ValueError):
+                    cases.verify_alert_offset_artifact(row, self.root, 2)
+        for malformed in ("-", "-1", "7.0", "+7", "７", "7 "):
+            row["alert_offset"] = malformed
+            (self.root / "scan.log").write_text(f"signature Test.Offset matched at {malformed}\n")
+            with self.subTest(offset=malformed), self.assertRaises(ValueError):
+                cases.verify_alert_offset_artifact(row, self.root, 2)
+
+    def test_fuzzy_schema_requires_whole_object_and_rejects_positional_relabeling(self):
+        row = {field: "0" for field in cases.RECORD_HEADER}
+        row.update({
+            "kind": "matcher", "id": "fuzzy-image", "case_id": "matcher:fuzzy-image:required-behavior",
+            "source_manifest_sha256": "a" * 64, "build_identity_sha256": "b" * 64,
+            "config_sha256": "c" * 64, "platform": "Linux-x86_64", "fixture_role": "matching-image",
+            "fixture_sha256": "d" * 64, "oracle_sha256": "e" * 64, "database_sha256": "f" * 64,
+            "exit_code": "1", "verdict": "DETECTED", "completion": "DETECTION_TERMINATED",
+            "reason": "whole image", "alert_signature": "logo.png.good.UNOFFICIAL", "alert_offset": "-",
+            "alert_offset_scope": "whole-object", "alert_offset_source": "fuzzy-image-hash",
+            "alert_offset_evidence": "report.jsonl", "sanitizer": "development",
+            "resource_phase": "rss<=33554432;temporary<=68719476736",
+            "health": "pass", "cleanup": "pass", "artifacts": "report.jsonl",
+        })
+        records = self.root / "fuzzy.tsv"
+        mapping = [{"kind": "matcher", "id": "fuzzy-image", "required_case_ids": row["case_id"]}]
+
+        def verify():
+            with records.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=cases.RECORD_HEADER, delimiter="\t")
+                writer.writeheader()
+                writer.writerow(row)
+            return cases.validate_records(records, mapping)
+
+        self.assertEqual(verify(), 1)  # Schema only; no qualification evidence.
+        row.update({"exit_code": "0", "verdict": "CLEAN", "completion": "COMPLETE",
+                    "alert_signature": "-", "alert_offset_scope": "none", "alert_offset_source": "none",
+                    "alert_offset_evidence": "-"})
+        with self.assertRaises(ValueError):
+            verify()
+        row.update({"exit_code": "1", "verdict": "DETECTED", "completion": "DETECTION_TERMINATED",
+                    "alert_signature": "logo.png.good.UNOFFICIAL", "alert_offset_scope": "whole-object",
+                    "alert_offset_source": "fuzzy-image-hash", "alert_offset_evidence": "report.jsonl"})
+        for scope, source in (("root-input", "structured-report"), ("nested-member", "matcher-debug-log")):
+            row.update({"alert_offset": "0", "alert_offset_scope": scope, "alert_offset_source": source})
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                verify()
+        row.update({"alert_offset": "-", "alert_offset_scope": "whole-object",
+                    "alert_offset_source": "fuzzy-image-hash", "id": "pcre", "case_id": "matcher:pcre:exact-tail"})
+        mapping[0].update({"id": "pcre", "required_case_ids": row["case_id"]})
+        with self.assertRaises(ValueError):
+            verify()
+
     def test_service_fixture_rehash_rejects_path_replacement(self):
         fixture = self.root / "fixture.bin"
         fixture.write_bytes(b"fixture bytes\n")
@@ -100,22 +180,30 @@ class AcceptanceCaseTests(unittest.TestCase):
             "first_hole": None,
         }
         real_stat = os.stat
-        nofollow_calls = 0
+        real_open = os.open
+        fixture_opened = False
+
+        def opening_fixture(path, *args, **kwargs):
+            nonlocal fixture_opened
+            descriptor = real_open(path, *args, **kwargs)
+            if Path(path) == fixture:
+                fixture_opened = True
+            return descriptor
 
         def replaced_path(path, *args, **kwargs):
-            nonlocal nofollow_calls
             result = real_stat(path, *args, **kwargs)
-            if Path(path) == fixture and kwargs.get("follow_symlinks") is False:
-                nofollow_calls += 1
-                if nofollow_calls == 1:
-                    return result
+            # pathlib may or may not use no-follow stat for is_symlink()
+            # across Python versions. Replace only the path identity observed
+            # after the verifier opens and hashes the original descriptor.
+            if fixture_opened and Path(path) == fixture and kwargs.get("follow_symlinks") is False:
                 fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_blocks")
                 values = {field: getattr(result, field) for field in fields}
                 values["st_ino"] += 1
                 return SimpleNamespace(**values)
             return result
 
-        with mock.patch.object(cases.os, "stat", side_effect=replaced_path):
+        with mock.patch.object(cases.os, "open", side_effect=opening_fixture), \
+             mock.patch.object(cases.os, "stat", side_effect=replaced_path):
             with self.assertRaisesRegex(ValueError, "changed during verification"):
                 cases.verify_service_fixture(identity, identity["sha256"], "service-fixture")
 
@@ -288,6 +376,19 @@ class AcceptanceCaseTests(unittest.TestCase):
         report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "contradicts"):
             verify()
+        for malformed in (7.0, "7", False, None):
+            report["last_alert_offset"] = malformed
+            report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+            with self.subTest(offset=malformed), self.assertRaises(ValueError):
+                verify()
+        report["last_alert_offset"] = 7
+        report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+        for malformed in (7.0, "7", False, None):
+            oracle["alert_offset"] = malformed
+            write_oracle()
+            with self.subTest(oracle_offset=malformed), self.assertRaises(ValueError):
+                verify()
+        oracle["alert_offset"] = 7
 
         mapping[0]["required_case_ids"] = "clamscan:file:limit-edge"
         row.update({
@@ -321,6 +422,306 @@ class AcceptanceCaseTests(unittest.TestCase):
         row["reason"] = "Heuristics.Limits.Exceeded.MaxScanSize"
         with self.assertRaisesRegex(ValueError, "unsupported limit reason"):
             verify()
+
+    def test_library_direct_input_binds_api_report_and_rejects_relabeling(self):
+        for api, mode, suffix in (
+            ("path", "clean", "clean-edge"),
+            ("fd", "detect", "detection-edge"),
+            ("fmap", "limit", "limit-edge"),
+        ):
+            with self.subTest(api=api, mode=mode):
+                root = (self.root / f"library-{api}").resolve()
+                provenance = root / "provenance"
+                provenance.mkdir(parents=True)
+                (root / "tmp").mkdir()
+                fixture = root / "input.bin"
+                fixture.write_bytes(b"library fixture marker\n")
+                info = fixture.stat()
+                edge = info.st_size - (mode == "limit")
+                fixture_hash = cases.sha256(fixture)
+                identity = {
+                    "input": str(fixture), "size": info.st_size,
+                    "sha256": fixture_hash, "allocated_bytes": info.st_blocks * 512,
+                    "first_hole": None,
+                    "device": info.st_dev, "inode": info.st_ino,
+                    "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns,
+                }
+                input_record = json.dumps({
+                    "version": 1, "inputs": {"library-raw": identity},
+                }, sort_keys=True) + "\n"
+                before = provenance / "inputs-before.json"
+                after = provenance / "inputs-after.json"
+                before.write_text(input_record, encoding="utf-8")
+                after.write_text(input_record, encoding="utf-8")
+                (provenance / "source-content.sha256").write_text("canonical source\n", encoding="utf-8")
+                (provenance / "source-manifest.txt").write_text("canonical source\n", encoding="utf-8")
+                (provenance / "config.json").write_text("{}\n", encoding="utf-8")
+                probe = provenance / "probe-binary"
+                probe.write_bytes(b"synthetic probe\n")
+                database = provenance / "database.ndb"
+                database.write_text("Synthetic.One:0:*:ffffffff\n", encoding="utf-8")
+                hashes = {
+                    "canonical": cases.sha256(provenance / "source-content.sha256"),
+                    "source": cases.sha256(provenance / "source-manifest.txt"),
+                    "build": cases.sha256(probe),
+                    "config": cases.sha256(provenance / "config.json"),
+                    "database": cases.sha256(database),
+                }
+                case_id = f"library:{api}:{suffix}"
+                completion = {
+                    "clean": "COMPLETE", "detect": "DETECTION_TERMINATED",
+                    "limit": "LIMIT_INCOMPLETE",
+                }[mode]
+                exit_code = {"clean": "0", "detect": "1", "limit": "2"}[mode]
+                status = {"clean": 0, "detect": 1, "limit": 24}[mode]
+                verdict = {"clean": 0, "detect": 2, "limit": 0}[mode]
+                alert = "Synthetic.Library.UNOFFICIAL" if mode == "detect" else "-"
+                offset = 8 if mode == "detect" else None
+                scope = "root-input" if mode == "detect" else "none"
+                oracle = {
+                    "version": 1, "case_id": case_id, "api": api, "mode": mode,
+                    "input": str(fixture), "fixture_role": "library-raw", "size": info.st_size,
+                    "sha256": fixture_hash, "completion": completion,
+                    "case_exit_code": int(exit_code),
+                    "alert_signature": alert, "alert_offset": offset,
+                    "alert_offset_scope": scope,
+                    "source_manifest_sha256": hashes["canonical"],
+                    "config_sha256": hashes["config"],
+                    "database_sha256": hashes["database"],
+                    "probe_binary_sha256": hashes["build"],
+                }
+                if mode == "limit":
+                    oracle["reason"] = "Heuristics.Limits.Exceeded.MaxFileSize"
+                oracle_path = provenance / "oracle.json"
+                oracle_path.write_text(json.dumps(oracle) + "\n", encoding="utf-8")
+                report = {
+                    "version": 1, "target": str(fixture), "root_size": info.st_size,
+                    "status": status, "verdict": verdict, "completion": completion,
+                    "max_file_size": edge, "max_scan_size": 2 * edge,
+                    "max_matcher_work": 8 * edge, "max_contiguous_size": edge,
+                    "max_pcre_file_size": edge, "max_temporary_size": 2 * edge,
+                    "max_scan_time": 14_400_000,
+                    "logical_bytes": 0 if mode == "limit" else info.st_size,
+                    "matcher_bytes": 0 if mode == "limit" else info.st_size,
+                    "contiguous_bytes": 0, "temporary_bytes": 0,
+                    "files_scanned": 0 if mode == "limit" else 1,
+                    "max_recursion_depth": 0, "elapsed_ms": 1,
+                    "parser_operations": 0 if mode == "limit" else 1,
+                    "detector_operations": 0 if mode == "limit" else 1,
+                    "skipped_operations": 1 if mode == "limit" else 0,
+                    "last_alert": alert if mode == "detect" else None,
+                    "last_alert_offset": offset,
+                }
+                if mode == "limit":
+                    report["reason"] = "Heuristics.Limits.Exceeded.MaxFileSize"
+                report_path = root / "scan-report.jsonl"
+                report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+                (provenance / "probe-result.txt").write_text(
+                    f"api={api}\tmode={mode}\tstatus={status}\tverdict={verdict}\t"
+                    f"scanned={0 if mode == 'limit' else info.st_size}\t"
+                    f"signatures=1\talert={alert}\n", encoding="utf-8",
+                )
+                command = {
+                    "version": 1, "exit_code": 0, "input_stable": True,
+                    "oracle_sha256": cases.sha256(oracle_path),
+                    "certsdir": "/workspace/source/certs",
+                    "probe_argv": [str(probe), api, mode, str(fixture),
+                                   str(database), "/workspace/source/certs",
+                                   str(root / "tmp"), str(report_path)],
+                }
+                (provenance / "run.json").write_text(
+                    json.dumps(command) + "\n", encoding="utf-8",
+                )
+                resource = {field: "0" for field in resources.RESOURCE_HEADER}
+                resource.update({
+                    "kind": "library", "id": api, "case_id": case_id,
+                    "source_manifest_sha256": hashes["canonical"],
+                    "build_identity_sha256": hashes["build"],
+                    "config_sha256": hashes["config"],
+                    "platform": "Linux-x86_64", "sample_source": "procfs-process-tree",
+                    "sample_count": "1", "rss_peak_kb": "100", "pss_peak_kb": "90",
+                    "vas_peak_kb": "200", "oom_cgroup_count": "1",
+                    "oom_cgroup_digest": "a" * 64,
+                    "pcre_rss_peak_kb": "-", "post_pcre_rss_peak_kb": "-",
+                })
+                resource_path = provenance / "acceptance-case-resources.tsv"
+                with resource_path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=resources.RESOURCE_HEADER,
+                                            delimiter="\t", lineterminator="\n")
+                    writer.writeheader()
+                    writer.writerow(resource)
+                trace_path = provenance / "samples.tsv"
+                trace = (
+                    "\t".join(cases.LIBRARY_TRACE_HEADER) + "\n"
+                    "1\t123\tworkload\t90\t100\t1\t7\t7\t-\t-\t-\n"
+                )
+                trace_path.write_text(trace, encoding="utf-8")
+                artifacts = (
+                    "provenance/source-content.sha256", "provenance/source-manifest.txt",
+                    "provenance/config.json", "provenance/database.ndb",
+                    "provenance/probe-binary", "provenance/oracle.json",
+                    "provenance/run.json", "provenance/probe-result.txt",
+                    "provenance/inputs-before.json", "provenance/inputs-after.json",
+                    "provenance/acceptance-case-resources.tsv", "provenance/samples.tsv",
+                    "scan-report.jsonl",
+                )
+                row = {field: "0" for field in cases.RECORD_HEADER}
+                row.update({
+                    "kind": "library", "id": api, "case_id": case_id,
+                    "source_manifest_sha256": hashes["source"],
+                    "build_identity_sha256": hashes["build"],
+                    "config_sha256": hashes["config"],
+                    "platform": "Linux-x86_64", "fixture_role": "library-raw",
+                    "fixture_sha256": fixture_hash,
+                    "oracle_sha256": cases.sha256(oracle_path),
+                    "database_sha256": hashes["database"],
+                    "exit_code": exit_code,
+                    "verdict": {"clean": "CLEAN", "detect": "DETECTED",
+                                "limit": "INCOMPLETE"}[mode],
+                    "completion": completion,
+                    "reason": ("Heuristics.Limits.Exceeded.MaxFileSize"
+                               if mode == "limit" else "case outcome"),
+                    "alert_signature": alert,
+                    "alert_offset": str(offset) if offset is not None else "-",
+                    "alert_offset_scope": scope,
+                    "alert_offset_source": "structured-report" if offset is not None else "none",
+                    "alert_offset_evidence": "scan-report.jsonl" if offset is not None else "-",
+                    "logical_bytes": str(report["logical_bytes"]),
+                    "matcher_bytes": str(report["matcher_bytes"]),
+                    "contiguous_bytes": "0", "temporary_bytes": "0",
+                    "files_scanned": str(report["files_scanned"]),
+                    "max_recursion_depth": "0", "elapsed_ms": "1",
+                    "parser_operations": str(report["parser_operations"]),
+                    "detector_operations": str(report["detector_operations"]),
+                    "skipped_operations": str(report["skipped_operations"]),
+                    "sanitizer": "release",
+                    "resource_phase": (
+                        "rss<=33554432;temporary<=68719476736;"
+                        f"resource-records={cases.sha256(resource_path)}"
+                    ),
+                    "health": "pass", "cleanup": "pass",
+                    "artifacts": ",".join(artifacts),
+                })
+                records = root / "records.tsv"
+                mapping = [{"kind": "library", "id": api, "required_case_ids": case_id}]
+
+                def validate(test_edge=True):
+                    with records.open("w", newline="", encoding="utf-8") as stream:
+                        writer = csv.DictWriter(stream, fieldnames=cases.RECORD_HEADER,
+                                                delimiter="\t", lineterminator="\n")
+                        writer.writeheader()
+                        writer.writerow(row)
+                    configured_edge = edge if test_edge else cases.LIBRARY_EDGE_BYTES
+                    with mock.patch.object(cases, "LIBRARY_EDGE_BYTES", configured_edge):
+                        return cases.validate_records(records, mapping, evidence_root=root)
+
+                self.assertEqual(validate(), 1)
+                self.assertEqual(resources.validate(records, root), 1)
+                manifest = root / "manifest.tsv"
+                mapping_path = root / "map.tsv"
+                with manifest.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+                    writer.writerow(cases.MANIFEST_HEADER)
+                    writer.writerow(["library", api, "pending", "libclamav/clamav.h", "work"])
+                cases.write_map(manifest, mapping_path)
+                destination = provenance / "acceptance-cases.tsv"
+                with self.assertRaisesRegex(ValueError, "unapproved source"):
+                    library_producer.produce(
+                        root, manifest, mapping_path, "b" * 64, hashes["build"], "release",
+                    )
+                self.assertFalse(destination.exists())
+                trace_path.write_text(trace.replace("\t100\t", "\t101\t"), encoding="utf-8")
+                with mock.patch.object(cases, "LIBRARY_EDGE_BYTES", edge), \
+                     self.assertRaisesRegex(ValueError, "RSS peak differs"):
+                    library_producer.produce(
+                        root, manifest, mapping_path, hashes["canonical"],
+                        hashes["build"], "release",
+                    )
+                self.assertFalse(destination.exists())
+                trace_path.write_text(trace, encoding="utf-8")
+                with mock.patch.object(cases, "LIBRARY_EDGE_BYTES", edge):
+                    self.assertEqual(
+                        library_producer.produce(
+                            root, manifest, mapping_path, hashes["canonical"],
+                            hashes["build"], "release",
+                        ), destination,
+                    )
+                self.assertEqual(resources.validate(destination, root), 1)
+                with destination.open(newline="", encoding="utf-8") as stream:
+                    produced_row = next(csv.DictReader(stream, delimiter="\t"))
+                self.assertIn("rss<33554432", produced_row["resource_phase"].split(";"))
+                published_hash = cases.sha256(destination)
+                bundled = self.root / f"bundled-library-{api}"
+                with mock.patch.object(cases, "LIBRARY_EDGE_BYTES", edge):
+                    self.assertEqual(
+                        case_bundle.assemble(bundled, [root], mapping), bundled,
+                    )
+                    self.assertEqual(cases.validate_records(
+                        bundled / "provenance/acceptance-cases.tsv", mapping,
+                        evidence_root=bundled,
+                    ), 1)
+                self.assertEqual(resources.validate(
+                    bundled / "provenance/acceptance-cases.tsv", bundled,
+                ), 1)
+                self.assertFalse((bundled / "cases/0001/input.bin").exists())
+                self.assertEqual(
+                    cases.sha256(bundled / "cases/0001/provenance/acceptance-cases.tsv"),
+                    published_hash,
+                )
+                with self.assertRaisesRegex(ValueError, "refusing overwrite"):
+                    library_producer.produce(
+                        root, manifest, mapping_path, hashes["canonical"],
+                        hashes["build"], "release",
+                    )
+                self.assertEqual(cases.sha256(destination), published_hash)
+                trace_path.write_text(trace.replace("\t100\t", "\t101\t"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "RSS peak differs"):
+                    validate()
+                trace_path.write_text(trace.replace("\tworkload\t", "\tpcre\t"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unexpectedly entered PCRE"):
+                    validate()
+                trace_path.write_text(trace, encoding="utf-8")
+                (provenance / "source-manifest.txt").write_text("wrong source\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "oracle contradicts"):
+                    validate()
+                (provenance / "source-manifest.txt").write_text("canonical source\n", encoding="utf-8")
+                self.assertEqual(validate(), 1)
+                command["probe_argv"][1] = "path" if api != "path" else "fd"
+                (provenance / "run.json").write_text(
+                    json.dumps(command) + "\n", encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "did not bind the selected API"):
+                    validate()
+                command["probe_argv"][1] = api
+                (provenance / "run.json").write_text(
+                    json.dumps(command) + "\n", encoding="utf-8",
+                )
+                self.assertEqual(validate(), 1)
+                with self.assertRaisesRegex(ValueError, "exact edge size"):
+                    validate(test_edge=False)
+                row["sanitizer"] = "development"
+                with self.assertRaisesRegex(ValueError, "exact edge size"):
+                    validate(test_edge=False)
+                row["sanitizer"] = "release"
+                report["target"] = "/different-object"
+                report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "wrong input/outcome/limits"):
+                    validate()
+                report["target"] = str(fixture)
+                report_path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+                altered_identity = dict(identity, inode=identity["inode"] + 1)
+                altered_record = json.dumps({
+                    "version": 1, "inputs": {"library-raw": altered_identity},
+                }, sort_keys=True) + "\n"
+                before.write_text(altered_record, encoding="utf-8")
+                after.write_text(altered_record, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "inode metadata differs"):
+                    validate()
+                before.write_text(input_record, encoding="utf-8")
+                after.write_text(input_record, encoding="utf-8")
+                after.write_text('{}\n', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "changed during qualification"):
+                    validate()
 
     def test_record_outcome_and_case_binding_are_fail_closed(self):
         records = self.root / "records.tsv"
@@ -385,8 +786,15 @@ class AcceptanceCaseTests(unittest.TestCase):
             cases.parse_resource_phases(valid, 2),
             {"rss", "pcre", "post-pcre", "temporary"},
         )
+        # New cases declare the strict RSS ceiling; legacy declarations remain
+        # parseable but must still pass the independent resource-row validator.
+        self.assertEqual(
+            cases.parse_resource_phases("rss<33554432;temporary<=68719476736", 2),
+            {"rss", "temporary"},
+        )
         for phase, token in (
             ("rss", "rss<=33554433"),
+            ("rss", "rss<33554433"),
             ("pcre", "pcre<=41943041"),
             ("post-pcre", "post-pcre<=12582912"),
             ("temporary", "temporary<=68719476737"),
@@ -397,6 +805,8 @@ class AcceptanceCaseTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "invalid measured resource phase"):
             cases.parse_resource_phases("post-pcre<12582912M", 2)
+        with self.assertRaisesRegex(ValueError, "repeats resource phase rss"):
+            cases.parse_resource_phases("rss<33554432;rss<=33554432", 2)
 
     def test_case_suffix_rejects_contradictory_completion(self):
         records = self.root / "records.tsv"
@@ -804,6 +1214,13 @@ class AcceptanceCaseTests(unittest.TestCase):
                         "verdict": "CLEAN",
                         "completion": "COMPLETE",
                     })
+                    if (kind, identifier) == ("matcher", "fuzzy-image"):
+                        row.update({
+                            "exit_code": "1", "verdict": "DETECTED", "completion": "DETECTION_TERMINATED",
+                            "alert_signature": "logo.png.good.UNOFFICIAL", "alert_offset": "-",
+                            "alert_offset_scope": "whole-object", "alert_offset_source": "fuzzy-image-hash",
+                            "alert_offset_evidence": "logs/r09.txt",
+                        })
                 rows.append(row)
         with records.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=cases.RECORD_HEADER,

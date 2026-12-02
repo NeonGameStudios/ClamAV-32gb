@@ -25,19 +25,21 @@ esac
 if command -v sha256sum >/dev/null 2>&1; then
     hash_file()
     {
-        sha256sum "$1" | awk '{ print $1 }'
+        digest=$(sha256sum "$1") || return $?
+        printf '%s\n' "${digest%% *}"
     }
 else
     hash_file()
     {
-        shasum -a 256 "$1" | awk '{ print $1 }'
+        digest=$(shasum -a 256 "$1") || return $?
+        printf '%s\n' "${digest%% *}"
     }
 fi
 
 mkdir -p "$(dirname "$output")"
 output=$(CDPATH= cd -- "$(dirname "$output")" && pwd)/$(basename "$output")
 temporary="$output.tmp.$$"
-trap 'rm -f "$temporary"' EXIT HUP INT TERM
+trap 'rm -f "$temporary" "$temporary.unsorted" "$temporary.list"' EXIT HUP INT TERM
 
 is_git_checkout=no
 if command -v git >/dev/null 2>&1 &&
@@ -51,7 +53,8 @@ if [ "$is_git_checkout" = yes ]; then
     # the content identity would let a build use code the evidence manifest
     # never named. The output and its temporary file are the only local files
     # excluded here; generated dashboards remain narrowly excluded below.
-    git -C "$root" ls-files --cached --others --exclude-standard | while IFS= read -r relative; do
+    git -C "$root" ls-files --cached --others --exclude-standard > "$temporary.list" || exit 1
+    while IFS= read -r relative; do
         [ -n "$relative" ] || continue
         # Generated status dashboards, the coordinator's task ledger, and
         # bounded task receipts are external run metadata. Keeping them out of
@@ -64,20 +67,25 @@ if [ "$is_git_checkout" = yes ]; then
             32gb-current-snapshot.md|docs/largefile-task-ledger.md|docs/largefile-task-receipts/*|pcre-scale-development-*/*|provenance/*|evidence/*|largefile-evidence-*/*)
                 continue
                 ;;
-            __pycache__/*|*/__pycache__/*|*/.pytest_cache/*|.pytest_cache/*|*.pyc|*.pyo)
+            __pycache__/*|*/__pycache__/*|*/.pytest_cache/*|.pytest_cache/*|*.pyc|*.pyo|*.tar.gz|libnull.a)
                 # Python preflight helpers may materialize bytecode in the
                 # audited tree.  It is generated from the source and can
                 # embed an extraction-specific path, so it must not alter
-                # the immutable source identity.
+                # the immutable source identity. Archived transport packages
+                # and libnull.a are likewise excluded by the Git-less path;
+                # keep both manifest modes on the same file set.
                 continue
                 ;;
         esac
         file="$root/$relative"
         [ "$file" = "$output" ] && continue
         [ "$file" = "$temporary" ] && continue
+        [ "$file" = "$temporary.list" ] && continue
+        [ "$file" = "$temporary.unsorted" ] && continue
         [ -f "$file" ] || continue
-        printf '%s  %s\n' "$(hash_file "$file")" "$relative"
-    done
+        digest=$(hash_file "$file") || exit 1
+        printf '%s  %s\n' "$digest" "$relative"
+    done < "$temporary.list" > "$temporary.unsorted" || exit 1
 else
     # The fallback is for source snapshots without .git.  Exclude generated
     # build/dependency payloads, retained development fixtures, and the large
@@ -101,13 +109,20 @@ else
         -not -name '*.pyo' \
         -not -name '*.tar.gz' \
         -not -name 'libnull.a' \
-        -print | LC_ALL=C sort | while IFS= read -r file; do
+        -print > "$temporary.list" || exit 1
+    while IFS= read -r file; do
             [ "$file" = "$output" ] && continue
             [ "$file" = "$temporary" ] && continue
+            [ "$file" = "$temporary.list" ] && continue
+            [ "$file" = "$temporary.unsorted" ] && continue
             relative=${file#"$root"/}
-            printf '%s  %s\n' "$(hash_file "$file")" "$relative"
-        done
-fi | LC_ALL=C sort > "$temporary"
+            digest=$(hash_file "$file") || exit 1
+            printf '%s  %s\n' "$digest" "$relative"
+    done < "$temporary.list" > "$temporary.unsorted" || exit 1
+fi
+
+LC_ALL=C sort "$temporary.unsorted" > "$temporary"
+rm -f "$temporary.unsorted" "$temporary.list"
 
 mv "$temporary" "$output"
 trap - EXIT HUP INT TERM

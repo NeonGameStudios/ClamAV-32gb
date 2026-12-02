@@ -288,6 +288,15 @@ pub enum SignatureError {
 
     #[error("Digital-signature footer is outside the file bounds")]
     FooterOutOfBounds,
+
+    #[error("Digital-signature footer delimiter is missing")]
+    MissingDelimiter,
+
+    #[error("CDIFF file changed while reading or hashing its digital signature")]
+    SourceChanged,
+
+    #[error("Unable to reserve digital-signature storage: {0}")]
+    AllocationFailed(#[from] std::collections::TryReserveError),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -559,10 +568,10 @@ pub fn script2cdiff(script_file_name: &str, builder: &str, server: &str) -> Resu
 
     // Calculate SHA2-256 to get the signature without materializing the
     // generated diff in a second unbounded buffer.
-    let mut hash_file = File::open(&cdiff_file_name)
-        .map_err(|e| Error::FileRead(cdiff_file_name.to_owned(), e))?;
-    let sha2_256 = hash_reader(&mut hash_file)
-        .map_err(|e| Error::FileRead(cdiff_file_name.to_owned(), e))?;
+    let mut hash_file =
+        File::open(&cdiff_file_name).map_err(|e| Error::FileRead(cdiff_file_name.to_owned(), e))?;
+    let sha2_256 =
+        hash_reader(&mut hash_file).map_err(|e| Error::FileRead(cdiff_file_name.to_owned(), e))?;
 
     let dsig = unsafe {
         let server = CString::new(server)?;
@@ -683,7 +692,8 @@ pub fn cdiff_apply(
         ApplyMode::Script => None,
         ApplyMode::Cdiff => {
             // Get file length
-            let file_len = usize::try_from(file.metadata()?.len())
+            let signature_source = file.metadata()?;
+            let file_len = usize::try_from(signature_source.len())
                 .map_err(|_| Error::Signature(SignatureError::FooterOutOfBounds))?;
 
             // Check if there is an external digital signature
@@ -714,18 +724,16 @@ pub fn cdiff_apply(
 
             if !verified {
                 // try to verify the internal (legacy) digital signature
-                let dsig = read_dsig(&mut file)?;
+                let (dsig, footer_offset) = read_dsig(&mut file, file_len)?;
                 debug!("cdiff_apply: final dsig length is {}", dsig.len());
                 if is_debug_enabled() {
                     print_file_data(dsig.clone(), dsig.len());
                 }
 
-                let footer_offset = signature_footer_offset(file_len, dsig.len())
-                    .map_err(Error::Signature)?;
-
                 // The SHA is calculated from the contents of the beginning of the file
                 // up until the ':' before the dsig at the end of the file.
                 let sha2_256 = get_hash(&mut file, footer_offset)?;
+                verify_signature_source(&file, &signature_source, file_len)?;
 
                 debug!("cdiff_apply: sha2-256: {}", hex::encode(sha2_256));
 
@@ -906,8 +914,7 @@ fn cmd_move(ctx: &mut Context, move_op: MoveOp) -> Result<(), InputError> {
         .map_err(|e| {
             InputError::ProcessingString(format!(
                 "Failed to create temp file beside source file {:?} for MOVE command: {}",
-                &move_op.src,
-                e
+                &move_op.src, e
             ))
         })?;
     let mut tmp_file = tmp_named_file.as_file();
@@ -1025,8 +1032,7 @@ fn cmd_close(ctx: &mut Context) -> Result<(), InputError> {
             .map_err(|e| {
                 InputError::ProcessingString(format!(
                     "Failed to create temp file beside database file {:?} for CLOSE command: {}",
-                    &open_db,
-                    e
+                    &open_db, e
                 ))
             })?;
         let tmp_file = tmp_named_file.as_file();
@@ -1128,7 +1134,8 @@ fn cmd_close(ctx: &mut Context) -> Result<(), InputError> {
             tmp_file.into_inner().map_err(|e| {
                 InputError::ProcessingString(format!(
                     "Failed to flush temporary file {:?} for CLOSE command: {}",
-                    tmp_named_file.path(), e
+                    tmp_named_file.path(),
+                    e
                 ))
             })?;
             let (_, path) = tmp_named_file.into_parts();
@@ -1230,21 +1237,18 @@ fn process_line(ctx: &mut Context, line: &[u8]) -> Result<(), InputError> {
             )
         }
         b"DEL" => {
-            let del_op = DelOp::new(
-                remainder.ok_or(InputError::MissingParameter("DEL", "remainder"))?,
-            )?;
+            let del_op =
+                DelOp::new(remainder.ok_or(InputError::MissingParameter("DEL", "remainder"))?)?;
             cmd_del(ctx, del_op)
         }
         b"XCHG" => {
-            let xchg_op = XchgOp::new(
-                remainder.ok_or(InputError::MissingParameter("XCHG", "remainder"))?,
-            )?;
+            let xchg_op =
+                XchgOp::new(remainder.ok_or(InputError::MissingParameter("XCHG", "remainder"))?)?;
             cmd_xchg(ctx, xchg_op)
         }
         b"MOVE" => {
-            let move_op = MoveOp::new(
-                remainder.ok_or(InputError::MissingParameter("MOVE", "remainder"))?,
-            )?;
+            let move_op =
+                MoveOp::new(remainder.ok_or(InputError::MissingParameter("MOVE", "remainder"))?)?;
             cmd_move(ctx, move_op)
         }
         b"CLOSE" => cmd_close(ctx),
@@ -1289,9 +1293,7 @@ where
             if bytes_to_take > CDIFF_MAX_LINE_SIZE
                 || linebuf.len() > CDIFF_MAX_LINE_SIZE - bytes_to_take
             {
-                return Err(Error::Header(HeaderError::LineTooLong(
-                    CDIFF_MAX_LINE_SIZE,
-                )));
+                return Err(Error::Header(HeaderError::LineTooLong(CDIFF_MAX_LINE_SIZE)));
             }
 
             let next_size = decompressed_bytes
@@ -1347,34 +1349,82 @@ where
     Ok(())
 }
 
-/// Find the signature at the end of the file, prefixed by ':'
-fn read_dsig(file: &mut File) -> Result<Vec<u8>, SignatureError> {
-    // Verify file length
-    if file.metadata()?.len() < SIG_SIZE as u64 {
+/// Reject a changing verification view; this is not a filesystem snapshot.
+fn verify_signature_source(
+    file: &File,
+    before: &fs::Metadata,
+    expected_len: usize,
+) -> Result<(), SignatureError> {
+    let after = file.metadata()?;
+    let expected_len =
+        u64::try_from(expected_len).map_err(|_| SignatureError::FooterOutOfBounds)?;
+    if before.len() != expected_len
+        || after.len() != expected_len
+        || before.modified()? != after.modified()?
+    {
+        return Err(SignatureError::SourceChanged);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.mode() != after.mode()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err(SignatureError::SourceChanged);
+        }
+    }
+    Ok(())
+}
+
+/// Read at most the fixed tail and one delimiter byte, never a growing EOF.
+fn read_dsig_tail<R: Read + Seek>(
+    reader: &mut R,
+    expected_len: usize,
+) -> Result<(Vec<u8>, usize), SignatureError> {
+    if expected_len < SIG_SIZE {
         return Err(SignatureError::TooSmall);
     }
+    let tail_start =
+        u64::try_from(expected_len - SIG_SIZE).map_err(|_| SignatureError::FooterOutOfBounds)?;
+    reader.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = [0u8; SIG_SIZE];
+    reader.read_exact(&mut tail)?;
 
-    // Seek to the dsig_offset
-    file.seek(SeekFrom::End(-(SIG_SIZE as i64)))?;
-
-    // Read from dsig_offset to EOF
-    let mut dsig: Vec<u8> = vec![];
-    file.read_to_end(&mut dsig)?;
-    debug!("read_dsig: dsig length is {}", dsig.len());
-
-    // Find the signature
-    let offset: usize = SIG_SIZE + 1;
-
-    // Read in reverse until the delimiter ':' is found
-    if let Some(dsig) = dsig.rsplit(|v| *v == b':').next() {
-        if dsig.len() > SIG_SIZE {
-            Err(SignatureError::TooLarge)
-        } else {
-            Ok(dsig.to_vec())
-        }
+    let signature = if let Some(delimiter) = tail.iter().rposition(|byte| *byte == b':') {
+        &tail[delimiter + 1..]
     } else {
-        Ok(dsig[offset..].to_vec())
-    }
+        // A valid full-width signature places its ':' just before the fixed
+        // tail. Checking that byte also rejects truncated oversized footers
+        // and the old delimiter-free fallback without narrowing valid inputs.
+        let footer_offset = signature_footer_offset(expected_len, SIG_SIZE)?;
+        reader.seek(SeekFrom::Start(
+            u64::try_from(footer_offset).map_err(|_| SignatureError::FooterOutOfBounds)?,
+        ))?;
+        let mut delimiter = [0u8; 1];
+        reader.read_exact(&mut delimiter)?;
+        if delimiter[0] != b':' {
+            return Err(SignatureError::MissingDelimiter);
+        }
+        &tail[..]
+    };
+    let footer_offset = signature_footer_offset(expected_len, signature.len())?;
+    let mut dsig = Vec::new();
+    dsig.try_reserve_exact(signature.len())?;
+    dsig.extend_from_slice(signature);
+    debug!("read_dsig: bounded signature length is {}", dsig.len());
+    Ok((dsig, footer_offset))
+}
+
+/// Bind tail extraction and its footer offset to the caller's observed size.
+fn read_dsig(file: &mut File, expected_len: usize) -> Result<(Vec<u8>, usize), SignatureError> {
+    let before = file.metadata()?;
+    verify_signature_source(file, &before, expected_len)?;
+    let result = read_dsig_tail(file, expected_len)?;
+    verify_signature_source(file, &before, expected_len)?;
+    Ok(result)
 }
 
 // Returns the parsed, uncompressed file size from the header, as well
@@ -1856,6 +1906,258 @@ mod tests {
         let (size, offset) = read_size(file.as_file_mut()).expect("parse cdiff header");
         assert_eq!(size, 0);
         assert_eq!(offset, b"ClamAV-Diff:1:0:".len());
+    }
+
+    fn signature_file(signature: &[u8]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary signature file");
+        file.write_all(&[b'b'; SIG_SIZE * 2]).expect("write body");
+        file.write_all(b":").expect("write footer delimiter");
+        file.write_all(signature).expect("write signature");
+        file
+    }
+
+    #[test]
+    fn read_dsig_accepts_short_signature_and_exact_footer_offset() {
+        let mut file = signature_file(b"abc");
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        let (signature, offset) = read_dsig(file.as_file_mut(), len).unwrap();
+        assert_eq!(signature, b"abc");
+        assert_eq!(offset, SIG_SIZE * 2);
+    }
+
+    #[test]
+    fn read_dsig_accepts_delimiter_at_start_of_tail() {
+        let mut file = signature_file(&[b's'; SIG_SIZE - 1]);
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        let (signature, offset) = read_dsig(file.as_file_mut(), len).unwrap();
+        assert_eq!(signature, [b's'; SIG_SIZE - 1]);
+        assert_eq!(offset, SIG_SIZE * 2);
+    }
+
+    #[test]
+    fn read_dsig_accepts_full_width_signature_with_previous_delimiter() {
+        let mut file = signature_file(&[b's'; SIG_SIZE]);
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        let (signature, offset) = read_dsig(file.as_file_mut(), len).unwrap();
+        assert_eq!(signature, [b's'; SIG_SIZE]);
+        assert_eq!(offset, SIG_SIZE * 2);
+    }
+
+    #[test]
+    fn read_dsig_uses_rightmost_delimiter() {
+        let mut file = signature_file(b"before:last");
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        let (signature, offset) = read_dsig(file.as_file_mut(), len).unwrap();
+        assert_eq!(signature, b"last");
+        assert_eq!(offset, SIG_SIZE * 2 + 1 + b"before".len());
+    }
+
+    #[test]
+    fn read_dsig_preserves_empty_signature_for_crypto_rejection() {
+        let mut file = signature_file(b"");
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        let (signature, offset) = read_dsig(file.as_file_mut(), len).unwrap();
+        assert!(signature.is_empty());
+        assert_eq!(offset, SIG_SIZE * 2);
+    }
+
+    #[test]
+    fn read_dsig_rejects_missing_delimiter() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[b's'; SIG_SIZE * 2]).unwrap();
+        assert!(matches!(
+            read_dsig(file.as_file_mut(), SIG_SIZE * 2),
+            Err(SignatureError::MissingDelimiter)
+        ));
+    }
+
+    #[test]
+    fn cdiff_apply_legacy_fallback_rejects_missing_delimiter() {
+        let source = std::env::var_os("SOURCE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".."));
+        let verifier = Verifier::new(&source.join("unit_tests/input/signing/verify"))
+            .expect("load existing public test certificates");
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[b's'; SIG_SIZE * 2]).unwrap();
+        assert!(matches!(
+            cdiff_apply(file.path(), &verifier, ApplyMode::Cdiff),
+            Err(Error::Signature(SignatureError::MissingDelimiter))
+        ));
+    }
+
+    #[test]
+    fn read_dsig_rejects_oversized_undelimited_signature() {
+        let mut file = signature_file(&[b's'; SIG_SIZE + 1]);
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        assert!(matches!(
+            read_dsig(file.as_file_mut(), len),
+            Err(SignatureError::MissingDelimiter)
+        ));
+    }
+
+    #[test]
+    fn read_dsig_rejects_short_file_and_out_of_bounds_full_tail() {
+        let mut short = tempfile::NamedTempFile::new().unwrap();
+        short.write_all(&[b's'; SIG_SIZE - 1]).unwrap();
+        assert!(matches!(
+            read_dsig(short.as_file_mut(), SIG_SIZE - 1),
+            Err(SignatureError::TooSmall)
+        ));
+        let mut exact = tempfile::NamedTempFile::new().unwrap();
+        exact.write_all(&[b's'; SIG_SIZE]).unwrap();
+        assert!(matches!(
+            read_dsig(exact.as_file_mut(), SIG_SIZE),
+            Err(SignatureError::FooterOutOfBounds)
+        ));
+    }
+
+    #[test]
+    fn read_dsig_rejects_append_after_expected_size_was_captured() {
+        let mut file = signature_file(b"abc");
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        file.write_all(b"new bytes").unwrap();
+        assert!(matches!(
+            read_dsig(file.as_file_mut(), len),
+            Err(SignatureError::SourceChanged)
+        ));
+    }
+
+    #[test]
+    fn read_dsig_rejects_truncate_after_expected_size_was_captured() {
+        let mut file = signature_file(b"abc");
+        let len = file.as_file().metadata().unwrap().len() as usize;
+        file.as_file().set_len((len - 1) as u64).unwrap();
+        assert!(matches!(
+            read_dsig(file.as_file_mut(), len),
+            Err(SignatureError::SourceChanged)
+        ));
+    }
+
+    #[test]
+    fn signature_source_rejects_same_length_metadata_change() {
+        let mut file = signature_file(b"abc");
+        let before = file.as_file().metadata().unwrap();
+        let changed_time = before.modified().unwrap() + std::time::Duration::from_secs(2);
+        file.as_file_mut().set_modified(changed_time).unwrap();
+        assert!(matches!(
+            verify_signature_source(file.as_file(), &before, before.len() as usize),
+            Err(SignatureError::SourceChanged)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signature_source_rejects_permission_change_without_mtime_change() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = signature_file(b"abc");
+        let before = file.as_file().metadata().unwrap();
+        let changed_mode = before.permissions().mode() ^ 0o040;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(changed_mode))
+            .unwrap();
+        let after = file.as_file().metadata().unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_ne!(before.mode(), after.mode());
+        assert!(matches!(
+            verify_signature_source(file.as_file(), &before, before.len() as usize),
+            Err(SignatureError::SourceChanged)
+        ));
+    }
+
+    #[test]
+    fn read_dsig_tail_propagates_short_read() {
+        let mut reader = std::io::Cursor::new([b's'; SIG_SIZE - 1]);
+        assert!(matches!(read_dsig_tail(&mut reader, SIG_SIZE),
+            Err(SignatureError::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn read_dsig_tail_handles_small_reads_without_reading_past_window() {
+        struct SmallReads(std::io::Cursor<Vec<u8>>);
+        impl Read for SmallReads {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let length = out.len().min(3);
+                self.0.read(&mut out[..length])
+            }
+        }
+        impl Seek for SmallReads {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(position)
+            }
+        }
+        let mut bytes = vec![b'b'; SIG_SIZE * 2];
+        bytes.extend_from_slice(b":abc");
+        let len = bytes.len();
+        let mut reader = SmallReads(std::io::Cursor::new(bytes));
+        let (signature, offset) = read_dsig_tail(&mut reader, len).unwrap();
+        assert_eq!(signature, b"abc");
+        assert_eq!(offset, SIG_SIZE * 2);
+    }
+
+    #[test]
+    fn read_dsig_tail_is_bounded_even_when_reader_never_reaches_eof() {
+        struct EndlessReader {
+            position: u64,
+            total: usize,
+            max_request: usize,
+        }
+        impl Read for EndlessReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.max_request = self.max_request.max(out.len());
+                out.fill(b's');
+                if self.position == 0 && !out.is_empty() {
+                    out[0] = b':';
+                }
+                self.position += out.len() as u64;
+                self.total += out.len();
+                Ok(out.len())
+            }
+        }
+        impl Seek for EndlessReader {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                if let SeekFrom::Start(at) = position {
+                    self.position = at;
+                    Ok(at)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "moving EOF seek forbidden",
+                    ))
+                }
+            }
+        }
+        let mut reader = EndlessReader {
+            position: 0,
+            total: 0,
+            max_request: 0,
+        };
+        let (signature, offset) = read_dsig_tail(&mut reader, SIG_SIZE + 1).unwrap();
+        assert_eq!(signature, [b's'; SIG_SIZE]);
+        assert_eq!(offset, 0);
+        assert_eq!(reader.total, SIG_SIZE + 1);
+        assert_eq!(reader.max_request, SIG_SIZE);
+    }
+
+    #[test]
+    fn read_dsig_tail_propagates_io_error() {
+        struct ErrorReader;
+        impl Read for ErrorReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected read failure",
+                ))
+            }
+        }
+        impl Seek for ErrorReader {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        assert!(matches!(read_dsig_tail(&mut ErrorReader, SIG_SIZE),
+            Err(SignatureError::IoError(error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]

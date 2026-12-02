@@ -1024,6 +1024,10 @@ int clamd_largefile_admission_check(
         set_reason(reason, reason_size, "MaxScanSize=0 disables the certified 64 GiB logical scan budget");
         return 0;
     }
+    if (max_scan_size > CLI_MAX_LOGICAL_SCAN_SIZE) {
+        set_reason(reason, reason_size, "MaxScanSize exceeds the certified 64 GiB daemon logical scan budget");
+        return 0;
+    }
 
     /* Ordinary ClamAV configurations retain their historical startup path.
      * The admission contract applies when a caller actually enables the

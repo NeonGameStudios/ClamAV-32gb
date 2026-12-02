@@ -1,0 +1,10 @@
+{
+  "case_name": "limit",
+  "clamonacc_event_id": 1,
+  "completion": "LIMIT_INCOMPLETE",
+  "event_id": 1,
+  "fixture_sha256": "d349a508c76fad12956a99adc3346b607f2309a4e6f546872d04345ba781088c",
+  "mode": "prevention",
+  "permission_response": "FAN_DENY",
+  "scan_exit_code": 2
+}

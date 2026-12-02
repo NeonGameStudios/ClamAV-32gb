@@ -526,10 +526,11 @@ def embedded_object_parts(kind):
     return page + b"/Payload (", b") >>"
 
 
-def object_stream_layout(kind, decoded_size, malformed):
+def object_stream_layout(kind, decoded_size, malformed, include_marker=True):
     prefix, suffix = embedded_object_parts(kind)
+    marker = MARKER if include_marker else b""
     if malformed:
-        first_object = prefix + MARKER + suffix
+        first_object = prefix + marker + suffix
         second_offset = len(first_object) + 1
         index = f"5 0 7 {second_offset} 8 999 ".encode("ascii")
         body = first_object + b" " + b"<< /Payload (second-object) >>"
@@ -538,11 +539,11 @@ def object_stream_layout(kind, decoded_size, malformed):
         return index, body, 0, b"", b"", 3
 
     index = b"5 0 "
-    minimum = len(index) + len(prefix) + len(MARKER) + len(suffix)
+    minimum = len(index) + len(prefix) + len(marker) + len(suffix)
     target = minimum if decoded_size is None else decoded_size
     if target < minimum:
         raise ValueError(f"--decoded-size must be at least {minimum}")
-    return index, prefix, target - minimum, MARKER, suffix, 1
+    return index, prefix, target - minimum, marker, suffix, 1
 
 
 def decoded_chunks(layout):
@@ -599,6 +600,7 @@ def build_fixture(
     kind="javascript",
     decoded_size=None,
     malformed=False,
+    include_marker=True,
     encryption="none",
     fault="none",
 ):
@@ -632,7 +634,7 @@ def build_fixture(
         raise ValueError(f"unsupported fault: {fault}")
     if fault != "none" and (encryption != "aesv2-r4" or malformed):
         raise ValueError("encryption faults require a valid AESV2-R4 fixture")
-    layout = object_stream_layout(kind, decoded_size, malformed)
+    layout = object_stream_layout(kind, decoded_size, malformed, include_marker)
     first = len(layout[0])
     actual_decoded_size = sum(len(chunk) for chunk in decoded_chunks(layout))
     object_count = layout[-1]
@@ -907,7 +909,8 @@ def build_fixture(
                 "first": first,
                 "kind": kind,
                 "malformed": int(malformed),
-                "marker": MARKER.decode("ascii"),
+                "marker": MARKER.decode("ascii") if include_marker else "",
+                "marker_present": int(include_marker),
                 "object_count": object_count,
                 "sha256": writer.digest.hexdigest(),
                 "stream_offset": stream_offset,
@@ -953,6 +956,7 @@ def main():
     parser.add_argument("--kind", choices=("javascript", "opaque"), default="javascript")
     parser.add_argument("--decoded-size", type=int)
     parser.add_argument("--malformed", action="store_true")
+    parser.add_argument("--no-marker", action="store_true")
     parser.add_argument(
         "--fault",
         choices=(
@@ -990,6 +994,7 @@ def main():
         kind=args.kind,
         decoded_size=args.decoded_size,
         malformed=args.malformed,
+        include_marker=not args.no_marker,
         encryption=args.encryption,
         fault=args.fault,
     )

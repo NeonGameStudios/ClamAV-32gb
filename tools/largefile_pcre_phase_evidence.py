@@ -22,12 +22,16 @@ import largefile_acceptance_cases as acceptance_cases
 import largefile_acceptance_resources as acceptance_resources
 
 HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+MCP_SSH_JOB_RE = re.compile(r"job_[0-9a-f]{32}\Z")
 PCRE_RSS_BUDGET_KB = 41943040
+WHOLE_WORKLOAD_RSS_BUDGET_KB = 33554432
 POST_PCRE_RSS_BUDGET_KB = 12582912
 EXACT_SIZE_BYTES = 32 * 1024 * 1024 * 1024
 DETECTION_PHASES = ("before-pcre", "pcre", "post-pcre-before-deep-parse")
 CONTINUATION_PHASES = DETECTION_PHASES + ("deep-parse",)
-TRACE_PHASES = CONTINUATION_PHASES + ("complete",)
+DETECTION_SAMPLE_PHASES = ("workload",) + DETECTION_PHASES
+CONTINUATION_SAMPLE_PHASES = ("workload",) + CONTINUATION_PHASES
+TRACE_PHASES = ("workload",) + CONTINUATION_PHASES + ("complete",)
 IDENTITY_FIELDS = ("source_manifest", "build_identity")
 RUNTIME_MARKER_RE = re.compile(
     r"(?:LibClamAV debug: )?largefile_pcre_phase: phase=(?P<phase>[^ ]+) "
@@ -102,7 +106,9 @@ def validate_identity(root: Path, identity: object, expected_source: str) -> Non
 
 
 def validate_artifacts(root: Path, artifacts: object) -> dict[str, tuple[Path, str]]:
-    required_roles = {"fixture", "scanner-binary"}
+    required_roles = {"fixture", "scanner-binary", "execution-context",
+                      "execution-context-original", "detection-container-id",
+                      "continuation-container-id"}
     for run in ("detection", "continuation"):
         required_roles.update({f"{run}-config", f"{run}-database",
                                f"{run}-rss-samples", f"{run}-scan-report",
@@ -158,7 +164,7 @@ def validate_fixture(path: Path) -> None:
 
 
 def validate_runtime_markers(process_log: Path, phases: tuple[str, ...],
-                             run: str) -> None:
+                             run: str) -> tuple[int, int, int]:
     lines = process_log.read_text(encoding="utf-8").splitlines()
     grouped: dict[tuple[int, int], list[tuple[int, str, int | None, bool]]] = {}
     for index, line in enumerate(lines):
@@ -174,31 +180,21 @@ def validate_runtime_markers(process_log: Path, phases: tuple[str, ...],
         ))
 
     require(grouped, "PCRE process log lacks object-bound runtime markers")
-    for events in grouped.values():
-        selected: list[tuple[int, str, int | None, bool]] = []
-        previous_position = -1
-        for phase in phases:
-            candidate = next(
-                (event for event in events
-                 if event[0] > previous_position and event[1] == phase),
-                None,
-            )
-            if candidate is None:
-                selected = []
-                break
-            selected.append(candidate)
-            previous_position = candidate[0]
-        if len(selected) == len(phases):
+    for key, events in grouped.items():
+        # Keep the selected phases bound to this object's identity. A repeated
+        # or out-of-order required phase cannot be hidden by subsequence search.
+        selected = [event for event in events if event[1] in phases]
+        if [event[1] for event in selected] == list(phases):
             before, pcre, post = selected[:3]
             subject_bytes = [event[2] for event in (before, pcre, post)]
             valid = (subject_bytes == [EXACT_SIZE_BYTES] * 3 and
                      not before[3] and not pcre[3] and post[3])
             if run == "continuation":
                 valid = valid and selected[3][3]
-            if valid:
-                return
+            if valid and key[1] == 0:
+                return key[0], key[1], EXACT_SIZE_BYTES
 
-    require(False, f"PCRE {run} process log lacks a valid object-bound runtime marker sequence or markers are out of order")
+    require(False, f"PCRE {run} process log lacks an exact-size root-object runtime marker sequence or markers are out of order")
 
 
 def validate_match_offset(process_log: Path, subject: dict) -> None:
@@ -250,7 +246,8 @@ def validate_continuation(continuation: object, subject: dict) -> None:
 
 SAMPLE_HEADER = (
     "sequence", "timestamp_ns", "phase", "rss_kb", "tree_rss_kb",
-    "process_count", "root_pid", "sampled_pids",
+    "process_count", "root_pid", "sampled_pids", "phase_object_id",
+    "phase_recursion_level", "phase_subject_bytes",
 )
 
 
@@ -261,19 +258,23 @@ def decimal(value: str, label: str, minimum: int = 0) -> int:
     return result
 
 
-def validate_one_samples(path: Path, phases: tuple[str, ...], run: str) -> dict[str, int]:
+def validate_one_samples(path: Path, phases: tuple[str, ...], run: str,
+                         identity: tuple[int, int, int]) -> dict[str, object]:
     with path.open("r", encoding="utf-8", newline="") as stream:
         rows = list(csv.reader(stream, delimiter="\t"))
     require(bool(rows) and tuple(rows[0]) == SAMPLE_HEADER,
             f"PCRE {run} raw RSS trace has the wrong header")
     require(len(rows) > 1, f"PCRE {run} proof has no RSS samples")
-    seen_phases: set[str] = set()
+    seen_root_phases: set[str] = set()
+    object_phase_index: dict[tuple[int, int], int] = {}
     previous_sequence = 0
     previous_timestamp = 0
-    previous_phase_index = 0
     root_pid = 0
+    whole_peak: tuple[int, int, str, tuple[int, int, int] | None] = (0, 0, "", None)
     peaks = {"rss_peak_kb": 0, "pcre_rss_peak_kb": 0,
-             "post_pcre_rss_peak_kb": 0}
+             "post_pcre_rss_peak_kb": 0,
+             "exact_root_pcre_tree_rss_peak_kb": 0,
+             "exact_root_post_pcre_tree_rss_peak_kb": 0}
     for fields in rows[1:]:
         require(len(fields) == len(SAMPLE_HEADER),
                 f"PCRE {run} raw RSS trace has a malformed row")
@@ -287,9 +288,38 @@ def validate_one_samples(path: Path, phases: tuple[str, ...], run: str) -> dict[
         phase = sample.get("phase")
         require(phase in TRACE_PHASES,
                 "PCRE RSS sample has an unknown phase")
-        phase_index = TRACE_PHASES.index(phase)
-        require(phase_index >= previous_phase_index,
-                "PCRE RSS sample phases are out of order")
+        identity_fields = (sample["phase_object_id"],
+                           sample["phase_recursion_level"],
+                           sample["phase_subject_bytes"])
+        has_identity = all(value != "-" for value in identity_fields)
+        require(has_identity or all(value == "-" for value in identity_fields),
+                f"PCRE {run} RSS sample has a partial phase object identity")
+        observed_identity = (
+            tuple(decimal(value, "phase object identity") for value in identity_fields)
+            if has_identity else None
+        )
+        if phase in {"before-pcre", "pcre", "post-pcre-before-deep-parse"}:
+            require(observed_identity is not None,
+                    f"PCRE {run} {phase} RSS sample lacks object identity")
+        if phase == "complete":
+            require(observed_identity is None,
+                    f"PCRE {run} completion sample unexpectedly carries object identity")
+        if observed_identity is not None:
+            require(observed_identity[0] >= 0 and observed_identity[1] >= 0 and
+                    observed_identity[2] > 0,
+                    f"PCRE {run} RSS sample has an invalid object identity")
+            key = observed_identity[:2]
+            phase_index = TRACE_PHASES.index(phase)
+            previous_index = object_phase_index.get(key, -1)
+            require(phase_index >= previous_index,
+                    f"PCRE RSS sample phase regressed for object_id={key[0]} "
+                    f"recursion_level={key[1]}")
+            object_phase_index[key] = phase_index
+            if observed_identity == identity:
+                seen_root_phases.add(phase)
+        else:
+            require(phase in {"workload", "complete"},
+                    f"PCRE {run} {phase} RSS sample is not bound to an object")
         rss = decimal(sample["rss_kb"], "RSS")
         tree_rss = decimal(sample["tree_rss_kb"], "tree RSS")
         require(tree_rss >= rss,
@@ -306,38 +336,142 @@ def validate_one_samples(path: Path, phases: tuple[str, ...], run: str) -> dict[
         require(sample_root == root_pid,
                 "PCRE process-tree root PID changes within one run")
         peaks["rss_peak_kb"] = max(peaks["rss_peak_kb"], tree_rss)
+        if tree_rss > whole_peak[0]:
+            whole_peak = (tree_rss, sequence, phase, observed_identity)
         if phase == "pcre":
             peaks["pcre_rss_peak_kb"] = max(peaks["pcre_rss_peak_kb"], tree_rss)
             require(tree_rss <= PCRE_RSS_BUDGET_KB,
                     "PCRE phase tree RSS exceeds the 40 GiB budget")
+            if observed_identity == identity:
+                peaks["exact_root_pcre_tree_rss_peak_kb"] = max(
+                    peaks["exact_root_pcre_tree_rss_peak_kb"], tree_rss)
         if phase == "post-pcre-before-deep-parse":
             peaks["post_pcre_rss_peak_kb"] = max(
                 peaks["post_pcre_rss_peak_kb"], tree_rss)
             require(tree_rss < POST_PCRE_RSS_BUDGET_KB,
                     "post-PCRE tree RSS does not fall below the 12 GiB budget")
-        seen_phases.add(phase)
+            if observed_identity == identity:
+                peaks["exact_root_post_pcre_tree_rss_peak_kb"] = max(
+                    peaks["exact_root_post_pcre_tree_rss_peak_kb"], tree_rss)
         previous_sequence = sequence
         previous_timestamp = timestamp
-        previous_phase_index = phase_index
-    require(set(phases) <= seen_phases,
-            f"PCRE {run} RSS samples do not cover every required phase")
-    return {**peaks, "root_pid": root_pid, "sample_count": len(rows) - 1,
-            "first_timestamp_ns": decimal(rows[1][1], "first timestamp", 1),
-            "last_timestamp_ns": previous_timestamp}
+    require(set(phases) <= seen_root_phases,
+            f"PCRE {run} exact-size root RSS samples do not cover every required phase")
+    peak_kb, peak_sequence, peak_phase, peak_identity = whole_peak
+    require(peaks["exact_root_pcre_tree_rss_peak_kb"] <= PCRE_RSS_BUDGET_KB,
+            f"PCRE {run} exact-size root tree RSS exceeds the 40 GiB budget")
+    require(peaks["exact_root_post_pcre_tree_rss_peak_kb"] < POST_PCRE_RSS_BUDGET_KB,
+            f"PCRE {run} exact-size root post-PCRE tree RSS does not fall below 12 GiB")
+    if peak_kb >= WHOLE_WORKLOAD_RSS_BUDGET_KB:
+        object_detail = (
+            "unattributed" if peak_identity is None else
+            f"object_id={peak_identity[0]} recursion_level={peak_identity[1]} "
+            f"subject_bytes={peak_identity[2]}"
+        )
+        fail(f"PCRE whole-workload tree RSS exceeds the strict 32 GiB budget: "
+             f"peak_kb={peak_kb} sequence={peak_sequence} phase={peak_phase} "
+             f"{object_detail}")
+    return {
+        **peaks,
+        "whole_workload_peak_sequence": peak_sequence,
+        "whole_workload_peak_phase": peak_phase,
+        "whole_workload_peak_identity": peak_identity,
+        "root_pid": root_pid,
+        "sample_count": len(rows) - 1,
+        "first_timestamp_ns": decimal(rows[1][1], "first timestamp", 1),
+        "last_timestamp_ns": previous_timestamp,
+    }
 
 
-def validate_samples(artifacts: dict[str, tuple[Path, str]]) -> dict[str, dict[str, int]]:
+def validate_samples(artifacts: dict[str, tuple[Path, str]],
+                     identities: dict[str, tuple[int, int, int]]) -> dict[str, dict[str, object]]:
     results = {}
-    for run, phases in (("detection", DETECTION_PHASES),
-                        ("continuation", CONTINUATION_PHASES)):
+    for run, phases in (("detection", DETECTION_SAMPLE_PHASES),
+                        ("continuation", CONTINUATION_SAMPLE_PHASES)):
         results[run] = validate_one_samples(
-            artifacts[f"{run}-rss-samples"][0], phases, run)
-    require(results["detection"]["root_pid"] != results["continuation"]["root_pid"],
-            "PCRE detection and continuation must be distinct processes")
+            artifacts[f"{run}-rss-samples"][0], phases, run, identities[run])
     require(results["detection"]["last_timestamp_ns"] <
             results["continuation"]["first_timestamp_ns"],
             "PCRE detection and continuation trace times overlap")
     return results
+
+
+def validate_execution_context(
+        artifacts: dict[str, tuple[Path, str]],
+        samples: dict[str, dict[str, object]]) -> None:
+    path = artifacts["execution-context"][0]
+    context = acceptance_cases.load_json(
+        path.read_text(encoding="utf-8"), "PCRE execution context")
+    require(isinstance(context, dict) and context.get("record_type") ==
+            "clamav32gb-pcre-execution-context-reconciliation",
+            "PCRE execution context has an unsupported record type")
+    require(context.get("source_execution_context_sha256") ==
+            artifacts["execution-context-original"][1],
+            "PCRE reconciled execution context does not bind the original record")
+    source_context = acceptance_cases.load_json(
+        artifacts["execution-context-original"][0].read_text(encoding="utf-8"),
+        "original PCRE execution context")
+    require(isinstance(source_context, dict) and
+            source_context.get("record_type") ==
+            "clamav32gb-pcre-execution-context",
+            "PCRE original execution context has an unsupported record type")
+    source_runs = source_context.get("runs")
+    runs = context.get("runs")
+    require(isinstance(source_runs, dict) and isinstance(runs, dict),
+            "PCRE execution context lacks run identities")
+
+    job_ids: dict[str, str] = {}
+    process_ids: dict[str, tuple[str, int]] = {}
+    for run in ("detection", "continuation"):
+        record = runs.get(run)
+        require(isinstance(record, dict),
+                f"PCRE execution context lacks {run} identity")
+        job_id = record.get("mcp_ssh_job_id")
+        require(isinstance(job_id, str) and MCP_SSH_JOB_RE.fullmatch(job_id),
+                f"PCRE {run} execution context has an invalid MCP-SSH job ID")
+        container_id = record.get("container_id")
+        require(isinstance(container_id, str) and HASH_RE.fullmatch(container_id),
+                f"PCRE {run} execution context has an invalid container ID")
+        namespace_mode = record.get("pid_namespace_mode")
+        namespace_identity = record.get("pid_namespace_identity")
+        require(namespace_mode in {"private", "shared"},
+                f"PCRE {run} execution context has an invalid PID namespace mode")
+        require(isinstance(namespace_identity, str) and namespace_identity,
+                f"PCRE {run} execution context lacks a PID namespace identity")
+        source_record = source_runs.get(run)
+        require(isinstance(source_record, dict),
+                f"PCRE original execution context lacks {run} identity")
+        source_container_id = source_record.get("container_id")
+        require(isinstance(source_container_id, str) and
+                re.fullmatch(r"[0-9a-f]{32,64}", source_container_id),
+                f"PCRE original {run} execution context has an invalid container ID")
+        require(source_record.get("mcp_ssh_job_id") == job_id and
+                source_record.get("root_pid") == record.get("root_pid") and
+                source_record.get("pid_namespace_mode") == namespace_mode,
+                f"PCRE {run} reconciliation changes the original job, PID, or namespace mode")
+        source_namespace_identity = source_record.get("pid_namespace_identity")
+        require(source_namespace_identity ==
+                (f"private-container:{source_container_id}"
+                 if namespace_mode == "private" else namespace_identity),
+                f"PCRE {run} original PID namespace identity is inconsistent")
+        sidecar = artifacts[f"{run}-container-id"][0].read_text(
+            encoding="utf-8").strip()
+        require(sidecar == container_id,
+                f"PCRE {run} container ID differs from its preserved ID sidecar")
+        if namespace_mode == "private":
+            require(namespace_identity == f"private-container:{container_id}",
+                    f"PCRE {run} private PID namespace identity does not bind to its container")
+
+        root_pid = integer(record.get("root_pid"), f"{run} execution root PID", 1)
+        require(root_pid == samples[run]["root_pid"],
+                f"PCRE {run} execution context root PID differs from raw samples")
+        job_ids[run] = job_id
+        process_ids[run] = (namespace_identity, root_pid)
+
+    require(job_ids["detection"] != job_ids["continuation"],
+            "PCRE detection and continuation execution job IDs must be distinct")
+    require(process_ids["detection"] != process_ids["continuation"],
+            "PCRE detection and continuation have the same PID namespace and root PID")
 
 
 def validate_configs(artifacts: dict[str, tuple[Path, str]],
@@ -387,8 +521,8 @@ def validate_resource_rows(artifacts: dict[str, tuple[Path, str]],
                            samples: dict[str, dict[str, int]],
                            source_hash: str, build_hash: str,
                            platform: str) -> None:
-    for run, case in (("detection", "full-subject-tail"),
-                      ("continuation", "full-subject-release")):
+    for run, case in (("detection", "matcher:pcre:full-subject-tail"),
+                      ("continuation", "matcher:pcre:full-subject-release")):
         rows = acceptance_resources.read_resources(
             artifacts[f"{run}-resource-row"][0])
         require(len(rows) == 1, f"PCRE {run} resource sidecar is not one row")
@@ -411,14 +545,81 @@ def validate_resource_rows(artifacts: dict[str, tuple[Path, str]],
                     f"PCRE {run} resource {field} differs from raw RSS trace")
 
 
-def validate_phase_events(artifacts: dict[str, tuple[Path, str]]) -> None:
+def validate_phase_events(artifacts: dict[str, tuple[Path, str]],
+                          identities: dict[str, tuple[int, int, int]]) -> None:
     for run in ("detection", "continuation"):
-        events = artifacts[f"{run}-phase-events"][0].read_text(
+        lines = artifacts[f"{run}-phase-events"][0].read_text(
             encoding="utf-8").splitlines()
-        allowed = (["pcre-start", "post-pcre", "complete"],
-                   ["pcre-start", "post-pcre", "deep-parse", "complete"])
-        require(events in (allowed if run == "detection" else allowed[1:]),
-                f"PCRE {run} phase rendezvous is missing or out of order")
+        expected_identity = identities[run]
+        root_key = expected_identity[:2]
+        states: dict[tuple[int, int], tuple[str, int]] = {}
+        root_events: list[str] = []
+        complete_seen = False
+        for line in lines:
+            fields = line.split("\t")
+            event = fields[0]
+            if event == "complete":
+                require(line == "complete" and not complete_seen,
+                        f"PCRE {run} completion event has an invalid format")
+                complete_seen = True
+                continue
+            require(not complete_seen,
+                    f"PCRE {run} phase rendezvous has an event after completion")
+            require(event in {"scan-start", "subject-map-start", "pcre-start",
+                              "post-pcre", "deep-parse"} and len(fields) == 4,
+                    f"PCRE {run} {event} event lacks object identity")
+            observed_identity = tuple(
+                decimal(value, "phase-event object identity") for value in fields[1:])
+            require(observed_identity[0] >= 0 and observed_identity[1] >= 0 and
+                    (observed_identity[2] > 0 if event != "deep-parse" else
+                     observed_identity[2] >= 0),
+                    f"PCRE {run} {event} event has an invalid object identity")
+            key = observed_identity[:2]
+            previous = states.get(key)
+            size = observed_identity[2]
+            if event == "scan-start":
+                require(not previous or previous[0] not in {"subject-map-start", "pcre-start"},
+                        f"PCRE {run} scan restarts an active object before release")
+                states[key] = (event, size)
+            elif event == "subject-map-start":
+                require(not previous or previous[0] not in {"subject-map-start", "pcre-start"},
+                        f"PCRE {run} subject map restarts an active object")
+                states[key] = (event, size)
+            elif event == "pcre-start":
+                require(previous is not None and previous[0] == "subject-map-start" and
+                        previous[1] == size,
+                        f"PCRE {run} PCRE event lacks a matching subject map")
+                states[key] = (event, size)
+            elif event == "post-pcre":
+                require(previous is not None and previous[0] == "pcre-start" and
+                        previous[1] == size,
+                        f"PCRE {run} release event lacks a matching PCRE phase")
+                states[key] = (event, size)
+            else:
+                require(size == 0 or previous is None or previous[1] in {0, size},
+                        f"PCRE {run} deep-parse event conflicts with the subject identity")
+                require(previous is None or previous[0] != "pcre-start",
+                        f"PCRE {run} deep parsing begins before PCRE subject release")
+                states[key] = (event, size or (previous[1] if previous else 0))
+            if key == root_key:
+                if event == "deep-parse":
+                    require(size == 0,
+                            f"PCRE {run} root deep-parse event has an invalid subject size")
+                else:
+                    require(size == expected_identity[2],
+                            f"PCRE {run} root event is not bound to the exact-size object")
+                root_events.append(event)
+
+        require(complete_seen, f"PCRE {run} phase rendezvous lacks completion")
+        base = ["scan-start", "subject-map-start", "pcre-start", "post-pcre"]
+        if run == "continuation":
+            expected_root_events = base + ["deep-parse"]
+        else:
+            expected_root_events = base
+            if root_events == base + ["deep-parse"]:
+                expected_root_events.append("deep-parse")
+        require(root_events == expected_root_events,
+                f"PCRE {run} exact-size root phase rendezvous is missing or out of order")
 
 
 def validate_reports(subject: dict, continuation: dict,
@@ -457,7 +658,10 @@ def validate_transition(transition: object) -> None:
             "PCRE phase markers are not identified as runtime events")
 
 
-def validate(proof_path: Path, evidence_root: Path | None = None) -> dict:
+def validate_with_summary(
+        proof_path: Path,
+        evidence_root: Path | None = None,
+) -> tuple[dict, dict[str, tuple[int, int, int]], dict[str, dict[str, object]]]:
     proof_candidate = Path(proof_path)
     root = (evidence_root or proof_candidate.parent.parent).resolve()
     require(proof_candidate.is_file() and not proof_candidate.is_symlink(),
@@ -467,10 +671,10 @@ def validate(proof_path: Path, evidence_root: Path | None = None) -> dict:
         "PCRE phase evidence proof",
     )
     require(isinstance(document, dict), "PCRE phase evidence proof is not an object")
-    require(document.get("proof_format_version") == 2 and
+    require(document.get("proof_format_version") == 5 and
             document.get("evidence_type") == "pcre-rss-phases" and
             document.get("qualification_result") == "pass",
-            "PCRE phase evidence proof format is invalid")
+            "PCRE phase evidence proof format is invalid or lacks strict whole-workload, object-bound RSS and namespace-bound process data (v5 required)")
     require(document.get("capability_kind") == "matcher" and
             document.get("capability_id") == "pcre",
             "PCRE phase evidence is not bound to matcher:pcre")
@@ -481,6 +685,7 @@ def validate(proof_path: Path, evidence_root: Path | None = None) -> dict:
             "PCRE phase evidence platform is not Linux")
     budgets = document.get("budgets")
     require(isinstance(budgets, dict) and
+            budgets.get("rss_budget_kb") == WHOLE_WORKLOAD_RSS_BUDGET_KB and
             budgets.get("pcre_rss_budget_kb") == PCRE_RSS_BUDGET_KB and
             budgets.get("post_pcre_rss_budget_kb") == POST_PCRE_RSS_BUDGET_KB,
             "PCRE phase evidence budgets do not match PLAN.md")
@@ -496,16 +701,25 @@ def validate(proof_path: Path, evidence_root: Path | None = None) -> dict:
     validate_continuation(continuation, subject)
     configs = validate_configs(artifacts, identity, source_hash)
     validate_reports(subject, continuation, artifacts, configs)
-    samples = validate_samples(artifacts)
+    identities = {
+        run: validate_runtime_markers(artifacts[f"{run}-process-log"][0], phases, run)
+        for run, phases in (("detection", DETECTION_PHASES),
+                            ("continuation", CONTINUATION_PHASES))
+    }
+    samples = validate_samples(artifacts, identities)
+    validate_execution_context(artifacts, samples)
     validate_resource_rows(artifacts, samples, source_hash,
                            identity["build_identity"]["sha256"],
                            document["platform"])
-    validate_phase_events(artifacts)
+    validate_phase_events(artifacts, identities)
     validate_transition(document.get("transition"))
-    for run, phases in (("detection", DETECTION_PHASES),
-                        ("continuation", CONTINUATION_PHASES)):
-        validate_runtime_markers(artifacts[f"{run}-process-log"][0], phases, run)
     validate_match_offset(artifacts["detection-process-log"][0], subject)
+    return document, identities, samples
+
+
+def validate(proof_path: Path, evidence_root: Path | None = None) -> dict:
+    """Validate a PCRE proof while preserving the original document return value."""
+    document, _, _ = validate_with_summary(proof_path, evidence_root)
     return document
 
 
@@ -515,10 +729,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evidence-root", type=Path)
     args = parser.parse_args(argv)
     try:
-        validate(args.proof, args.evidence_root)
+        _, identities, samples = validate_with_summary(args.proof, args.evidence_root)
     except (OSError, ValueError, TypeError) as error:
         print(f"large-file PCRE phase evidence failed: {error}", file=sys.stderr)
         return 1
+    for run in ("detection", "continuation"):
+        peak_identity = samples[run]["whole_workload_peak_identity"]
+        if peak_identity is None:
+            peak_description = "object_identity=unattributed"
+        else:
+            object_id, recursion_level, subject_bytes = peak_identity
+            peak_description = (
+                f"object_id={object_id} recursion_level={recursion_level} "
+                f"subject_bytes={subject_bytes}"
+            )
+        root_object_id, root_recursion_level, root_subject_bytes = identities[run]
+        print(
+            f"{run} whole-workload peak: "
+            f"{samples[run]['rss_peak_kb']} KiB "
+            f"sequence={samples[run]['whole_workload_peak_sequence']} "
+            f"phase={samples[run]['whole_workload_peak_phase']} "
+            f"{peak_description}"
+        )
+        print(
+            f"{run} exact-size root phase tree RSS peaks: "
+            f"PCRE={samples[run]['exact_root_pcre_tree_rss_peak_kb']} KiB; "
+            f"post-PCRE={samples[run]['exact_root_post_pcre_tree_rss_peak_kb']} KiB; "
+            f"object_id={root_object_id} recursion_level={root_recursion_level} "
+            f"subject_bytes={root_subject_bytes}"
+        )
     print("large-file PCRE phase evidence passed")
     return 0
 

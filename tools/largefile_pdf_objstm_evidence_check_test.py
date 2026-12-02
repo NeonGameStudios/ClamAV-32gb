@@ -11,6 +11,24 @@ import largefile_pdf_objstm_evidence_check as checker
 
 
 class PdfEvidenceSchemaTests(unittest.TestCase):
+    def test_incomplete_reasons_are_case_specific(self):
+        self.assertEqual(
+            checker.expected_incomplete_reason("password-rc4", "password"),
+            "PDF object-stream parsing did not complete",
+        )
+        self.assertEqual(
+            checker.expected_incomplete_reason("fault-bad-cfm", "unsupported"),
+            "PDF encrypted stream uses unsupported encryption or has no usable key",
+        )
+        self.assertEqual(
+            checker.expected_incomplete_reason("fault-truncated-ciphertext", "malformed"),
+            "PDF AES stream has an invalid IV or ciphertext length",
+        )
+        self.assertEqual(
+            checker.expected_incomplete_reason("fault-bad-padding", "malformed"),
+            "PDF AES stream has invalid PKCS#7 padding",
+        )
+
     def assert_rejected(self, body, message):
         with tempfile.TemporaryDirectory(prefix="pdf-evidence-schema-") as directory:
             path = Path(directory) / "manifest.tsv"

@@ -1,0 +1,2274 @@
+Start testing: Oct 11 15:15 UTC
+----------------------------------------------------------
+1/32 Testing: largefile_onaccess_threadpool
+1/32 Test: largefile_onaccess_threadpool
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_onas_threadpool"
+Directory: /workspace/source/unit_tests
+"largefile_onaccess_threadpool" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+thpool_init(): Number of threads must be positive
+thpool_init(): Number of threads must be positive
+thread_init(): Could not create thread
+<end of output>
+Test time =   0.06 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_onaccess_threadpool" end time: Oct 11 15:15 UTC
+"largefile_onaccess_threadpool" time elapsed: 00:00:00
+----------------------------------------------------------
+
+2/32 Testing: largefile_onaccess_config_admission
+2/32 Test: largefile_onaccess_config_admission
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_onaccess_config_admission_test.sh" "/workspace/builds/c-asan-ubsan/clamonacc/clamonacc"
+Directory: /workspace/source/unit_tests
+"largefile_onaccess_config_admission" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.25 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_onaccess_config_admission" end time: Oct 11 15:15 UTC
+"largefile_onaccess_config_admission" time elapsed: 00:00:00
+----------------------------------------------------------
+
+3/32 Testing: largefile_clamd_threadpool
+3/32 Test: largefile_clamd_threadpool
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_clamd_threadpool"
+Directory: /workspace/source/unit_tests
+"largefile_clamd_threadpool" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+ERROR: pthread_create failed; dispatch rejected
+ERROR: pthread_create failed; dispatch rejected
+<end of output>
+Test time =   0.06 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_clamd_threadpool" end time: Oct 11 15:15 UTC
+"largefile_clamd_threadpool" time elapsed: 00:00:00
+----------------------------------------------------------
+
+4/32 Testing: largefile_clamd_writen
+4/32 Test: largefile_clamd_writen
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_clamd_writen"
+Directory: /workspace/source/unit_tests
+"largefile_clamd_writen" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+ERROR: add_fd: Memory allocation failed for command buffer
+ERROR: realloc_polldata: Memory allocation failed for poll_data
+<end of output>
+Test time =   0.09 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_clamd_writen" end time: Oct 11 15:15 UTC
+"largefile_clamd_writen" time elapsed: 00:00:00
+----------------------------------------------------------
+
+5/32 Testing: largefile_milter_connpool
+5/32 Test: largefile_milter_connpool
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_milter_connpool"
+Directory: /workspace/source/unit_tests
+"largefile_milter_connpool" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+ERROR: Failed to start the connection-pool monitor thread
+<end of output>
+Test time =   0.09 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_milter_connpool" end time: Oct 11 15:15 UTC
+"largefile_milter_connpool" time elapsed: 00:00:00
+----------------------------------------------------------
+
+6/32 Testing: largefile_milter_skipauth
+6/32 Test: largefile_milter_skipauth
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_milter_skipauth"
+Directory: /workspace/source/unit_tests
+"largefile_milter_skipauth" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+ERROR: Failed to compile regex '[' in allow list file
+<end of output>
+Test time =   0.13 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_milter_skipauth" end time: Oct 11 15:15 UTC
+"largefile_milter_skipauth" time elapsed: 00:00:00
+----------------------------------------------------------
+
+7/32 Testing: libclamav
+7/32 Test: libclamav
+Command: "/usr/bin/pytest" "-v" "libclamav_test.py"
+Directory: /workspace/source/unit_tests
+"libclamav" start time: Oct 11 15:15 UTC
+Output:
+----------------------------------------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-7.2.1, pluggy-1.0.0+repack -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /workspace/source/unit_tests
+collecting ... collected 1 item
+
+libclamav_test.py::TC::test_libclamav_00_unit_test PASSED                [100%]
+
+=============================== warnings summary ===============================
+../../../usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433
+  /usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/nodeids
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../../../usr/lib/python3/dist-packages/_pytest/stepwise.py:56
+  /usr/lib/python3/dist-packages/_pytest/stepwise.py:56: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/stepwise
+    session.config.cache.set(STEPWISE_CACHE_DIR, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 1 passed, 2 warnings in 145.42s (0:02:25) ===================
+<end of output>
+Test time = 146.18 sec
+----------------------------------------------------------
+Test Passed.
+"libclamav" end time: Oct 11 15:17 UTC
+"libclamav" time elapsed: 00:02:26
+----------------------------------------------------------
+
+8/32 Testing: largefile_poc_fail_closed
+8/32 Test: largefile_poc_fail_closed
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_poc_fail_closed_test.sh"
+Directory: /workspace/source
+"largefile_poc_fail_closed" start time: Oct 11 15:17 UTC
+Output:
+----------------------------------------------------------
+largefile_poc.sh positive/fail-closed regression passed
+<end of output>
+Test time =   0.36 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_poc_fail_closed" end time: Oct 11 15:17 UTC
+"largefile_poc_fail_closed" time elapsed: 00:00:00
+----------------------------------------------------------
+
+9/32 Testing: largefile_source_guards
+9/32 Test: largefile_source_guards
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_source_guards.sh"
+Directory: /workspace/source
+"largefile_source_guards" start time: Oct 11 15:17 UTC
+Output:
+----------------------------------------------------------
+large-file capability manifest passed (604 entries)
+large-file release readiness tests passed
+test_allowlisted_id_does_not_exclude_required_kind (__main__.SnapshotTests.test_allowlisted_id_does_not_exclude_required_kind) ... ok
+test_commit_after_generation_does_not_stale_dashboard (__main__.SnapshotTests.test_commit_after_generation_does_not_stale_dashboard)
+Tracked status text must not self-invalidate when Git HEAD advances. ... ok
+test_external_provenance_records_revision_without_polluting_dashboard (__main__.SnapshotTests.test_external_provenance_records_revision_without_polluting_dashboard) ... ok
+test_freshness_check_and_output (__main__.SnapshotTests.test_freshness_check_and_output) ... ok
+test_gate_failure_is_not_rendered_as_a_status (__main__.SnapshotTests.test_gate_failure_is_not_rendered_as_a_status) ... ok
+test_generated_metadata_is_not_source_manifest_identity (__main__.SnapshotTests.test_generated_metadata_is_not_source_manifest_identity)
+Promotion metadata must not create a source-manifest fixed point. ... ok
+test_gitless_manifest_excludes_retained_development_payloads (__main__.SnapshotTests.test_gitless_manifest_excludes_retained_development_payloads)
+A Git-less delivery must not bind retained fixture payloads. ... ok
+test_gitless_revision_uses_content_manifest (__main__.SnapshotTests.test_gitless_revision_uses_content_manifest) ... ok
+test_invalid_header_rejected (__main__.SnapshotTests.test_invalid_header_rejected) ... ok
+test_malformed_manifest_rejected (__main__.SnapshotTests.test_malformed_manifest_rejected) ... ok
+test_mixed_statuses_use_shared_semantics (__main__.SnapshotTests.test_mixed_statuses_use_shared_semantics) ... ok
+test_provenance_changes_make_generation_fail (__main__.SnapshotTests.test_provenance_changes_make_generation_fail) ... ok
+test_short_deterministic_render_distinguishes_enabled_parsers (__main__.SnapshotTests.test_short_deterministic_render_distinguishes_enabled_parsers) ... ok
+test_status_count_reader_rejects_wrong_row_width (__main__.SnapshotTests.test_status_count_reader_rejects_wrong_row_width) ... ok
+test_unknown_deliberate_exclusion_rejected (__main__.SnapshotTests.test_unknown_deliberate_exclusion_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.317s
+
+OK
+test_empty_field_is_rejected (__main__.PdfEvidenceSchemaTests.test_empty_field_is_rejected) ... ok
+test_extra_column_is_rejected (__main__.PdfEvidenceSchemaTests.test_extra_column_is_rejected) ... ok
+test_malformed_quoting_is_rejected (__main__.PdfEvidenceSchemaTests.test_malformed_quoting_is_rejected) ... ok
+test_missing_column_is_rejected (__main__.PdfEvidenceSchemaTests.test_missing_column_is_rejected) ... ok
+test_symlinked_manifest_path_is_rejected (__main__.PdfEvidenceSchemaTests.test_symlinked_manifest_path_is_rejected) ... ok
+test_valid_row_is_preserved (__main__.PdfEvidenceSchemaTests.test_valid_row_is_preserved) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.003s
+
+OK
+test_all_generated_case_suffixes_have_completion_contracts (__main__.AcceptanceCaseTests.test_all_generated_case_suffixes_have_completion_contracts) ... ok
+test_case_suffix_rejects_contradictory_completion (__main__.AcceptanceCaseTests.test_case_suffix_rejects_contradictory_completion) ... ok
+test_direct_file_identity_binds_external_fixture_report_and_log (__main__.AcceptanceCaseTests.test_direct_file_identity_binds_external_fixture_report_and_log) ... ok
+test_generic_complete_case_rejects_noncomplete_outcome (__main__.AcceptanceCaseTests.test_generic_complete_case_rejects_noncomplete_outcome) ... ok
+test_measured_resource_budgets_are_canonical_and_fail_closed (__main__.AcceptanceCaseTests.test_measured_resource_budgets_are_canonical_and_fail_closed) ... ok
+test_missing_capability_is_rejected (__main__.AcceptanceCaseTests.test_missing_capability_is_rejected) ... ok
+test_on_access_permission_requires_fail_closed_cases (__main__.AcceptanceCaseTests.test_on_access_permission_requires_fail_closed_cases) ... ok
+test_r09_focus_cases_can_be_required_as_one_binding_gate (__main__.AcceptanceCaseTests.test_r09_focus_cases_can_be_required_as_one_binding_gate) ... ok
+test_record_outcome_and_case_binding_are_fail_closed (__main__.AcceptanceCaseTests.test_record_outcome_and_case_binding_are_fail_closed) ... ok
+test_record_schema_accepts_empty_incomplete_file (__main__.AcceptanceCaseTests.test_record_schema_accepts_empty_incomplete_file) ... ok
+test_record_schema_rejects_rows_with_wrong_column_count (__main__.AcceptanceCaseTests.test_record_schema_rejects_rows_with_wrong_column_count) ... ok
+test_reviewed_map_covers_every_capability (__main__.AcceptanceCaseTests.test_reviewed_map_covers_every_capability) ... ok
+test_service_fixture_binding_requires_retained_identity_evidence (__main__.AcceptanceCaseTests.test_service_fixture_binding_requires_retained_identity_evidence) ... ok
+test_service_fixture_rehash_rejects_path_replacement (__main__.AcceptanceCaseTests.test_service_fixture_rehash_rejects_path_replacement) ... ok
+test_standalone_fixture_binding_requires_retained_artifact (__main__.AcceptanceCaseTests.test_standalone_fixture_binding_requires_retained_artifact) ... ok
+test_structured_json_rejects_duplicate_keys (__main__.AcceptanceCaseTests.test_structured_json_rejects_duplicate_keys) ... ok
+test_tsv_reader_rejects_malformed_quoting (__main__.AcceptanceCaseTests.test_tsv_reader_rejects_malformed_quoting) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.089s
+
+OK
+large-file acceptance record schema passed (14 records)
+test_bundle_builder_copies_only_retained_case_artifacts (__main__.CaseRootsTests.test_bundle_builder_copies_only_retained_case_artifacts) ... ok
+test_bundle_builder_rejects_mixed_source_before_copying (__main__.CaseRootsTests.test_bundle_builder_rejects_mixed_source_before_copying) ... ok
+test_bundle_builder_rejects_oversized_artifact_without_output (__main__.CaseRootsTests.test_bundle_builder_rejects_oversized_artifact_without_output) ... ok
+test_final_source_hash_rejects_a_mixed_candidate_bundle (__main__.CaseRootsTests.test_final_source_hash_rejects_a_mixed_candidate_bundle) ... ok
+test_map_must_cover_every_case (__main__.CaseRootsTests.test_map_must_cover_every_case) ... ok
+test_map_rejects_duplicate_and_escaped_roots (__main__.CaseRootsTests.test_map_rejects_duplicate_and_escaped_roots) ... ok
+test_map_rejects_symlinked_directory_and_manifest (__main__.CaseRootsTests.test_map_rejects_symlinked_directory_and_manifest) ... ok
+test_missing_case_private_sidecar_fails (__main__.CaseRootsTests.test_missing_case_private_sidecar_fails) ... ok
+test_service_fixture_role_is_scoped_to_each_case_directory (__main__.CaseRootsTests.test_service_fixture_role_is_scoped_to_each_case_directory) ... ok
+test_sidecar_and_artifact_substitution_fail (__main__.CaseRootsTests.test_sidecar_and_artifact_substitution_fail) ... ok
+test_swapped_case_directories_cannot_borrow_other_oracle (__main__.CaseRootsTests.test_swapped_case_directories_cannot_borrow_other_oracle) ... ok
+test_two_case_roots_validate_with_separate_resource_hashes (__main__.CaseRootsTests.test_two_case_roots_validate_with_separate_resource_hashes) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.082s
+
+OK
+test_cli_requires_explicit_full_write_acknowledgment (__main__.MaterializedLimitFixtureTests.test_cli_requires_explicit_full_write_acknowledgment) ... usage: largefile_materialized_limit_fixture_test.py [-h]
+                                                    [--acknowledge-full-write]
+                                                    destination
+largefile_materialized_limit_fixture_test.py: error: the fixed 32-GiB-plus-one write requires --acknowledge-full-write
+ok
+test_existing_destination_is_never_replaced (__main__.MaterializedLimitFixtureTests.test_existing_destination_is_never_replaced) ... ok
+test_pinned_digest_accepts_independently_constructed_pattern (__main__.MaterializedLimitFixtureTests.test_pinned_digest_accepts_independently_constructed_pattern) ... ok
+test_pinned_digest_mismatch_never_publishes_destination (__main__.MaterializedLimitFixtureTests.test_pinned_digest_mismatch_never_publishes_destination) ... ok
+test_preflight_refuses_insufficient_disk_without_a_partial (__main__.MaterializedLimitFixtureTests.test_preflight_refuses_insufficient_disk_without_a_partial) ... ok
+test_small_streamed_fixture_is_full_allocated_and_hashed (__main__.MaterializedLimitFixtureTests.test_small_streamed_fixture_is_full_allocated_and_hashed) ... ok
+test_write_failure_removes_only_its_new_partial (__main__.MaterializedLimitFixtureTests.test_write_failure_removes_only_its_new_partial) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.035s
+
+OK
+.scanner command could not start: [Errno 2] No such file or directory: 'nonexistent-scanner-command-zz'
+.......
+----------------------------------------------------------------------
+Ran 8 tests in 0.170s
+
+OK
+.......
+----------------------------------------------------------------------
+Ran 7 tests in 0.340s
+
+OK
+test_duplicate_service_input_json_keys_are_rejected (__main__.AcceptanceCaseProducerTests.test_duplicate_service_input_json_keys_are_rejected) ... ok
+test_producer_binds_independent_resource_sidecar_when_requested (__main__.AcceptanceCaseProducerTests.test_producer_binds_independent_resource_sidecar_when_requested) ... ok
+test_producer_binds_real_report_and_hashes (__main__.AcceptanceCaseProducerTests.test_producer_binds_real_report_and_hashes) ... ok
+test_report_transport_success_binds_embedded_detection_exit (__main__.AcceptanceCaseProducerTests.test_report_transport_success_binds_embedded_detection_exit) ... ok
+test_service_input_after_identity_is_required_and_unchanged (__main__.AcceptanceCaseProducerTests.test_service_input_after_identity_is_required_and_unchanged) ... ok
+test_symlinked_workload_paths_are_rejected_before_any_file_is_read (__main__.AcceptanceCaseProducerTests.test_symlinked_workload_paths_are_rejected_before_any_file_is_read) ... ok
+test_unknown_workload_label_is_rejected (__main__.AcceptanceCaseProducerTests.test_unknown_workload_label_is_rejected) ... ok
+test_unmapped_workload_is_not_relabelled (__main__.AcceptanceCaseProducerTests.test_unmapped_workload_is_not_relabelled) ... ok
+test_workload_matrix_rejects_special_kind_before_report_read (__main__.AcceptanceCaseProducerTests.test_workload_matrix_rejects_special_kind_before_report_read) ... ok
+test_workload_paths_are_admitted_before_any_file_is_read (__main__.AcceptanceCaseProducerTests.test_workload_paths_are_admitted_before_any_file_is_read) ... ok
+test_workload_schema_rejects_rows_with_wrong_column_count (__main__.AcceptanceCaseProducerTests.test_workload_schema_rejects_rows_with_wrong_column_count) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.043s
+
+OK
+test_development_records_identify_the_unsanitized_build (__main__.RuntimeAcceptanceCaseProducerTests.test_development_records_identify_the_unsanitized_build) ... ok
+test_duplicate_poc_file_rows_are_rejected (__main__.RuntimeAcceptanceCaseProducerTests.test_duplicate_poc_file_rows_are_rejected) ... ok
+test_oracle_schema_rejects_rows_with_wrong_column_count (__main__.RuntimeAcceptanceCaseProducerTests.test_oracle_schema_rejects_rows_with_wrong_column_count) ... ok
+test_runtime_limit_report_cannot_be_relabelled (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_limit_report_cannot_be_relabelled) ... ok
+test_runtime_producer_binds_independent_resource_sidecar_when_requested (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_producer_binds_independent_resource_sidecar_when_requested) ... ok
+test_runtime_records_bind_reports_and_poc (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_records_bind_reports_and_poc) ... ok
+test_stdin_limit_report_may_bind_exact_staged_prefix (__main__.RuntimeAcceptanceCaseProducerTests.test_stdin_limit_report_may_bind_exact_staged_prefix) ... ok
+test_symlinked_oracle_path_is_rejected_before_reading (__main__.RuntimeAcceptanceCaseProducerTests.test_symlinked_oracle_path_is_rejected_before_reading) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.110s
+
+OK
+test_actor_exit_must_bind_open_observation (__main__.FanotifyEvidenceTests.test_actor_exit_must_bind_open_observation) ... ok
+test_actor_result_must_bind_observed_action (__main__.FanotifyEvidenceTests.test_actor_result_must_bind_observed_action) ... ok
+test_clean_case_cannot_deny (__main__.FanotifyEvidenceTests.test_clean_case_cannot_deny) ... ok
+test_cleanup_is_mandatory (__main__.FanotifyEvidenceTests.test_cleanup_is_mandatory) ... ok
+test_duplicate_json_keys_are_rejected (__main__.FanotifyEvidenceTests.test_duplicate_json_keys_are_rejected) ... ok
+test_identity_tampering_is_rejected (__main__.FanotifyEvidenceTests.test_identity_tampering_is_rejected) ... ok
+test_kernel_event_must_bind_clamav_permission_response (__main__.FanotifyEvidenceTests.test_kernel_event_must_bind_clamav_permission_response) ... ok
+test_kernel_event_requires_one_target_event (__main__.FanotifyEvidenceTests.test_kernel_event_requires_one_target_event) ... ok
+test_missing_failure_case_is_rejected (__main__.FanotifyEvidenceTests.test_missing_failure_case_is_rejected) ... ok
+test_monitoring_only_cannot_claim_permission_response (__main__.FanotifyEvidenceTests.test_monitoring_only_cannot_claim_permission_response) ... ok
+test_monitoring_scan_report_must_be_structured_and_case_bound (__main__.FanotifyEvidenceTests.test_monitoring_scan_report_must_be_structured_and_case_bound) ... ok
+test_non_linux_proof_is_rejected (__main__.FanotifyEvidenceTests.test_non_linux_proof_is_rejected) ... ok
+test_plain_event_text_is_not_kernel_event_evidence (__main__.FanotifyEvidenceTests.test_plain_event_text_is_not_kernel_event_evidence) ... ok
+test_raw_event_header_must_match_structured_fields (__main__.FanotifyEvidenceTests.test_raw_event_header_must_match_structured_fields) ... ok
+test_retained_event_artifact_tampering_is_rejected (__main__.FanotifyEvidenceTests.test_retained_event_artifact_tampering_is_rejected) ... ok
+test_scan_report_must_be_structured (__main__.FanotifyEvidenceTests.test_scan_report_must_be_structured) ... ok
+test_scan_report_must_bind_case_and_outcome (__main__.FanotifyEvidenceTests.test_scan_report_must_bind_case_and_outcome) ... ok
+test_scan_report_must_bind_permission_event_id (__main__.FanotifyEvidenceTests.test_scan_report_must_bind_permission_event_id) ... ok
+test_timeout_contract_matches_public_cl_timeout_mapping (__main__.FanotifyEvidenceTests.test_timeout_contract_matches_public_cl_timeout_mapping) ... ok
+test_unknown_case_is_rejected (__main__.FanotifyEvidenceTests.test_unknown_case_is_rejected) ... ok
+test_valid_complete_contract (__main__.FanotifyEvidenceTests.test_valid_complete_contract) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.131s
+
+OK
+test_mask_names_require_permission_bit (__main__.FanotifyCaptureTests.test_mask_names_require_permission_bit) ... ok
+test_mountinfo_decodes_private_mount (__main__.FanotifyCaptureTests.test_mountinfo_decodes_private_mount) ... ok
+test_mountinfo_marks_shared_mount_non_private (__main__.FanotifyCaptureTests.test_mountinfo_marks_shared_mount_non_private) ... ok
+test_parse_one_permission_event_retains_raw_metadata (__main__.FanotifyCaptureTests.test_parse_one_permission_event_retains_raw_metadata) ... ok
+test_parse_rejects_event_length_outside_read (__main__.FanotifyCaptureTests.test_parse_rejects_event_length_outside_read) ... ok
+test_parse_rejects_truncated_event (__main__.FanotifyCaptureTests.test_parse_rejects_truncated_event) ... ok
+test_permission_response_targets_event_fd_on_fanotify_channel (__main__.FanotifyCaptureTests.test_permission_response_targets_event_fd_on_fanotify_channel) ... ok
+test_target_binding_requires_actor_pid_for_same_path (__main__.FanotifyCaptureTests.test_target_binding_requires_actor_pid_for_same_path) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK
+test_ambiguous_permission_match_is_rejected (__main__.FanotifyCaseBinderTests.test_ambiguous_permission_match_is_rejected) ... ok
+test_binds_real_inputs_and_revalidates_outputs (__main__.FanotifyCaseBinderTests.test_binds_real_inputs_and_revalidates_outputs) ... ok
+test_case_bound_raw_report_identity_is_not_overwritten (__main__.FanotifyCaseBinderTests.test_case_bound_raw_report_identity_is_not_overwritten) ... ok
+test_failed_permission_write_is_not_qualified (__main__.FanotifyCaseBinderTests.test_failed_permission_write_is_not_qualified) ... ok
+test_report_must_bind_clamonacc_event_id (__main__.FanotifyCaseBinderTests.test_report_must_bind_clamonacc_event_id) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.016s
+
+OK
+...........
+----------------------------------------------------------------------
+Ran 11 tests in 0.013s
+
+OK
+test_artifact_tampering_is_rejected (__main__.PcrePhaseEvidenceTests.test_artifact_tampering_is_rejected) ... ok
+test_build_cache_must_bind_manifest_identity (__main__.PcrePhaseEvidenceTests.test_build_cache_must_bind_manifest_identity) ... ok
+test_detection_deep_marker_cannot_replace_continuation (__main__.PcrePhaseEvidenceTests.test_detection_deep_marker_cannot_replace_continuation) ... ok
+test_detection_may_emit_deep_marker_after_allmatch (__main__.PcrePhaseEvidenceTests.test_detection_may_emit_deep_marker_after_allmatch) ... ok
+test_duplicate_json_keys_are_rejected (__main__.PcrePhaseEvidenceTests.test_duplicate_json_keys_are_rejected) ... ok
+test_equal_root_pid_in_same_namespace_is_rejected (__main__.PcrePhaseEvidenceTests.test_equal_root_pid_in_same_namespace_is_rejected) ... ok
+test_equal_root_pid_is_valid_in_distinct_private_namespaces (__main__.PcrePhaseEvidenceTests.test_equal_root_pid_is_valid_in_distinct_private_namespaces) ... ok
+test_exact_tail_proof_is_required (__main__.PcrePhaseEvidenceTests.test_exact_tail_proof_is_required) ... ok
+test_execution_context_artifact_is_required (__main__.PcrePhaseEvidenceTests.test_execution_context_artifact_is_required) ... ok
+test_execution_context_container_id_must_match_sidecar (__main__.PcrePhaseEvidenceTests.test_execution_context_container_id_must_match_sidecar) ... ok
+test_execution_context_record_type_is_required (__main__.PcrePhaseEvidenceTests.test_execution_context_record_type_is_required) ... ok
+test_execution_context_root_pid_must_match_raw_samples (__main__.PcrePhaseEvidenceTests.test_execution_context_root_pid_must_match_raw_samples) ... ok
+test_execution_job_ids_must_be_distinct (__main__.PcrePhaseEvidenceTests.test_execution_job_ids_must_be_distinct) ... ok
+test_external_absolute_fixture_is_accepted (__main__.PcrePhaseEvidenceTests.test_external_absolute_fixture_is_accepted) ... ok
+test_fixture_hash_mismatch_is_rejected (__main__.PcrePhaseEvidenceTests.test_fixture_hash_mismatch_is_rejected) ... ok
+test_match_offset_mismatch_is_rejected (__main__.PcrePhaseEvidenceTests.test_match_offset_mismatch_is_rejected) ... ok
+test_missing_continuation_is_rejected (__main__.PcrePhaseEvidenceTests.test_missing_continuation_is_rejected) ... ok
+test_missing_object_identity_is_rejected (__main__.PcrePhaseEvidenceTests.test_missing_object_identity_is_rejected) ... ok
+test_missing_phase_is_rejected (__main__.PcrePhaseEvidenceTests.test_missing_phase_is_rejected) ... ok
+test_nested_object_samples_interleave_with_exact_root (__main__.PcrePhaseEvidenceTests.test_nested_object_samples_interleave_with_exact_root) ... ok
+test_nested_object_whole_workload_peak_is_attributed (__main__.PcrePhaseEvidenceTests.test_nested_object_whole_workload_peak_is_attributed) ... ok
+test_nested_phase_events_interleave_with_exact_root (__main__.PcrePhaseEvidenceTests.test_nested_phase_events_interleave_with_exact_root) ... ok
+test_old_format_is_rejected (__main__.PcrePhaseEvidenceTests.test_old_format_is_rejected) ... ok
+test_out_of_order_samples_are_rejected (__main__.PcrePhaseEvidenceTests.test_out_of_order_samples_are_rejected) ... ok
+test_pcre_ceiling_is_enforced (__main__.PcrePhaseEvidenceTests.test_pcre_ceiling_is_enforced) ... ok
+test_pcre_rss_sample_must_match_exact_root_identity (__main__.PcrePhaseEvidenceTests.test_pcre_rss_sample_must_match_exact_root_identity) ... ok
+test_phase_rendezvous_must_bind_exact_root_identity (__main__.PcrePhaseEvidenceTests.test_phase_rendezvous_must_bind_exact_root_identity) ... ok
+test_phase_rendezvous_must_order_deep_parse (__main__.PcrePhaseEvidenceTests.test_phase_rendezvous_must_order_deep_parse) ... ok
+test_post_pcre_headroom_is_enforced (__main__.PcrePhaseEvidenceTests.test_post_pcre_headroom_is_enforced) ... ok
+test_raw_debug_prefix_is_accepted (__main__.PcrePhaseEvidenceTests.test_raw_debug_prefix_is_accepted) ... ok
+test_reconciled_id_can_correct_malformed_source_id_via_sidecar (__main__.PcrePhaseEvidenceTests.test_reconciled_id_can_correct_malformed_source_id_via_sidecar) ... ok
+test_resource_case_id_must_be_fully_qualified (__main__.PcrePhaseEvidenceTests.test_resource_case_id_must_be_fully_qualified) ... ok
+test_resource_sample_count_must_match_raw_trace (__main__.PcrePhaseEvidenceTests.test_resource_sample_count_must_match_raw_trace) ... ok
+test_retained_samples_mismatch_is_rejected (__main__.PcrePhaseEvidenceTests.test_retained_samples_mismatch_is_rejected) ... ok
+test_runtime_marker_is_required (__main__.PcrePhaseEvidenceTests.test_runtime_marker_is_required) ... ok
+test_runtime_marker_order_is_required (__main__.PcrePhaseEvidenceTests.test_runtime_marker_order_is_required) ... ok
+test_same_database_is_rejected (__main__.PcrePhaseEvidenceTests.test_same_database_is_rejected) ... ok
+test_sample_phase_regression_is_rejected (__main__.PcrePhaseEvidenceTests.test_sample_phase_regression_is_rejected) ... ok
+test_sample_pid_set_must_include_root (__main__.PcrePhaseEvidenceTests.test_sample_pid_set_must_include_root) ... ok
+test_sample_root_must_be_stable (__main__.PcrePhaseEvidenceTests.test_sample_root_must_be_stable) ... ok
+test_scan_report_mismatch_is_rejected (__main__.PcrePhaseEvidenceTests.test_scan_report_mismatch_is_rejected) ... ok
+test_scanner_binary_must_match_config (__main__.PcrePhaseEvidenceTests.test_scanner_binary_must_match_config) ... ok
+test_sparse_fixture_is_rejected (__main__.PcrePhaseEvidenceTests.test_sparse_fixture_is_rejected) ... ok
+test_strict_whole_workload_ceiling_is_enforced_in_every_phase (__main__.PcrePhaseEvidenceTests.test_strict_whole_workload_ceiling_is_enforced_in_every_phase) ... ok
+test_subject_release_transition_is_required (__main__.PcrePhaseEvidenceTests.test_subject_release_transition_is_required) ... ok
+test_unrelated_object_cannot_supply_deep_parse (__main__.PcrePhaseEvidenceTests.test_unrelated_object_cannot_supply_deep_parse) ... ok
+test_v4_proof_without_namespace_bound_process_identity_is_rejected (__main__.PcrePhaseEvidenceTests.test_v4_proof_without_namespace_bound_process_identity_is_rejected) ... ok
+test_valid_complete_contract (__main__.PcrePhaseEvidenceTests.test_valid_complete_contract) ... ok
+test_zero_is_a_valid_root_object_id (__main__.PcrePhaseEvidenceTests.test_zero_is_a_valid_root_object_id) ... ok
+
+----------------------------------------------------------------------
+Ran 49 tests in 0.383s
+
+OK
+test_client_record_uses_client_capability_binding (__main__.DevelopmentServiceCaptureTests.test_client_record_uses_client_capability_binding) ... ok
+test_cvd_cert_directory_defaults_to_repository_test_ca (__main__.DevelopmentServiceCaptureTests.test_cvd_cert_directory_defaults_to_repository_test_ca) ... ok
+test_cvd_cert_directory_rejects_missing_or_symlinked_path (__main__.DevelopmentServiceCaptureTests.test_cvd_cert_directory_rejects_missing_or_symlinked_path) ... ok
+test_path_absent_observes_stale_socket_or_pidfile (__main__.DevelopmentServiceCaptureTests.test_path_absent_observes_stale_socket_or_pidfile) ... ok
+test_private_service_socket_path_rejects_truncation_before_start (__main__.DevelopmentServiceCaptureTests.test_private_service_socket_path_rejects_truncation_before_start) ... ok
+test_report_modes_have_distinct_capability_bindings (__main__.DevelopmentServiceCaptureTests.test_report_modes_have_distinct_capability_bindings) ... ok
+test_report_record_uses_embedded_detection_outcome (__main__.DevelopmentServiceCaptureTests.test_report_record_uses_embedded_detection_outcome) ... ok
+test_service_input_identity_is_versioned_and_hash_bound (__main__.DevelopmentServiceCaptureTests.test_service_input_identity_is_versioned_and_hash_bound) ... ok
+test_service_lifecycle_artifact_binds_health_and_cleanup (__main__.DevelopmentServiceCaptureTests.test_service_lifecycle_artifact_binds_health_and_cleanup) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.009s
+
+OK
+test_fildes_request_passes_descriptor (__main__.LegacyClamdProtocolTests.test_fildes_request_passes_descriptor) ... ok
+test_instream_request_has_terminating_zero_chunk (__main__.LegacyClamdProtocolTests.test_instream_request_has_terminating_zero_chunk) ... ok
+test_path_request_has_exact_legacy_wire (__main__.LegacyClamdProtocolTests.test_path_request_has_exact_legacy_wire) ... ok
+test_process_status_follows_bound_oracle (__main__.LegacyClamdProtocolTests.test_process_status_follows_bound_oracle) ... ok
+test_receive_reply_normalizes_z_protocol_nul (__main__.LegacyClamdProtocolTests.test_receive_reply_normalizes_z_protocol_nul) ... ok
+test_receive_reply_stops_after_complete_line (__main__.LegacyClamdProtocolTests.test_receive_reply_stops_after_complete_line) ... ok
+test_reply_validation_is_outcome_specific (__main__.LegacyClamdProtocolTests.test_reply_validation_is_outcome_specific) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.004s
+
+OK
+test_extra_manifest_row_is_rejected (__main__.BoundaryCorpusTests.test_extra_manifest_row_is_rejected) ... ok
+test_malformed_manifest_quoting_is_rejected (__main__.BoundaryCorpusTests.test_malformed_manifest_quoting_is_rejected) ... ok
+test_manifest_tampering_is_rejected (__main__.BoundaryCorpusTests.test_manifest_tampering_is_rejected) ... ok
+test_marker_tampering_is_rejected (__main__.BoundaryCorpusTests.test_marker_tampering_is_rejected) ... ok
+test_valid_manifest_size_and_marker_pass (__main__.BoundaryCorpusTests.test_valid_manifest_size_and_marker_pass) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.004s
+
+OK
+large-file acceptance case map passed (604 capabilities)
+large-file acceptance record schema passed (0 records)
+large-file source guards passed
+<end of output>
+Test time =  32.64 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_source_guards" end time: Oct 11 15:18 UTC
+"largefile_source_guards" time elapsed: 00:00:32
+----------------------------------------------------------
+
+10/32 Testing: largefile_runtime_evidence_check
+10/32 Test: largefile_runtime_evidence_check
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_runtime_evidence_check_test.sh"
+Directory: /workspace/source
+"largefile_runtime_evidence_check" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+large-file runtime evidence verified: /workspace/builds/tmp/clamav-largefile-evidence.zNiSsV/evidence
+large-file runtime evidence verifier regression passed
+<end of output>
+Test time =  12.13 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_runtime_evidence_check" end time: Oct 11 15:18 UTC
+"largefile_runtime_evidence_check" time elapsed: 00:00:12
+----------------------------------------------------------
+
+11/32 Testing: largefile_service_evidence_check
+11/32 Test: largefile_service_evidence_check
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_service_evidence_check_test.sh"
+Directory: /workspace/source
+"largefile_service_evidence_check" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_actual_size_must_match_oracle (__main__.InputPolicyTests.test_actual_size_must_match_oracle) ... ok
+test_allocation_missing_invalid_or_short_fails_before_hole_query (__main__.InputPolicyTests.test_allocation_missing_invalid_or_short_fails_before_hole_query) ... ok
+test_before_after_provenance_tampering (__main__.InputPolicyTests.test_before_after_provenance_tampering) ... ok
+test_clamdscan_mode_combinations_are_report_bindings (__main__.InputPolicyTests.test_clamdscan_mode_combinations_are_report_bindings) ... ok
+test_hash_mismatch (__main__.InputPolicyTests.test_hash_mismatch) ... ok
+test_input_preflight_rejects_unknown_file_type_before_inputs (__main__.InputPolicyTests.test_input_preflight_rejects_unknown_file_type_before_inputs) ... ok
+test_interior_hole_rejected_even_with_sufficient_blocks (__main__.InputPolicyTests.test_interior_hole_rejected_even_with_sufficient_blocks) ... ok
+test_invalid_role_rejected (__main__.InputPolicyTests.test_invalid_role_rejected) ... ok
+test_legacy_edge_workloads_are_not_report_bindings (__main__.InputPolicyTests.test_legacy_edge_workloads_are_not_report_bindings) ... ok
+test_legacy_verifier_rejects_status_that_disagrees_with_oracle (__main__.InputPolicyTests.test_legacy_verifier_rejects_status_that_disagrees_with_oracle) ... ok
+test_malformed_tsv_quoting_is_rejected (__main__.InputPolicyTests.test_malformed_tsv_quoting_is_rejected) ... ok
+test_matching_but_forged_provenance_rechecked_against_input (__main__.InputPolicyTests.test_matching_but_forged_provenance_rechecked_against_input) ... ok
+test_matching_provenance_and_missing_phases (__main__.InputPolicyTests.test_matching_provenance_and_missing_phases) ... ok
+test_materialized_must_be_nonempty (__main__.InputPolicyTests.test_materialized_must_be_nonempty) ... ok
+test_missing_hole_api_fails_closed (__main__.InputPolicyTests.test_missing_hole_api_fails_closed) ... ok
+test_nonregular_descriptor_rejected_before_hashing (__main__.InputPolicyTests.test_nonregular_descriptor_rejected_before_hashing) ... ok
+test_oracle_rejects_file_type_not_emitted_by_candidate (__main__.InputPolicyTests.test_oracle_rejects_file_type_not_emitted_by_candidate) ... ok
+test_oracle_requires_exact_edge (__main__.InputPolicyTests.test_oracle_requires_exact_edge) ... ok
+test_path_replaced_after_open_rejected (__main__.InputPolicyTests.test_path_replaced_after_open_rejected) ... ok
+test_provenance_duplicate_json_keys_are_rejected (__main__.InputPolicyTests.test_provenance_duplicate_json_keys_are_rejected) ... ok
+test_provenance_schema (__main__.InputPolicyTests.test_provenance_schema) ... ok
+test_real_sparse_materialized_file_rejected_before_hashing (__main__.InputPolicyTests.test_real_sparse_materialized_file_rejected_before_hashing) ... ok
+test_real_written_materialized_file (__main__.InputPolicyTests.test_real_written_materialized_file) ... ok
+test_same_descriptor_mutation_rejected (__main__.InputPolicyTests.test_same_descriptor_mutation_rejected) ... ok
+test_symlinked_service_evidence_path_is_rejected (__main__.InputPolicyTests.test_symlinked_service_evidence_path_is_rejected) ... ok
+test_tsv_empty_field_is_rejected_at_ingress (__main__.InputPolicyTests.test_tsv_empty_field_is_rejected_at_ingress) ... ok
+test_tsv_row_width_is_rejected_at_ingress (__main__.InputPolicyTests.test_tsv_row_width_is_rejected_at_ingress) ... ok
+test_unmodified_cli_rejects_tiny_edge_before_scanning (__main__.InputPolicyTests.test_unmodified_cli_rejects_tiny_edge_before_scanning) ... ok
+test_unmodified_evidence_cli_rejects_tiny_edge (__main__.InputPolicyTests.test_unmodified_evidence_cli_rejects_tiny_edge) ... ok
+test_unsupported_hole_query_fails_closed (__main__.InputPolicyTests.test_unsupported_hole_query_fails_closed) ... ok
+test_valid_exact_edge_with_test_local_filesystem_metadata (__main__.InputPolicyTests.test_valid_exact_edge_with_test_local_filesystem_metadata)
+Exercise real binding/hash logic while mocking only giant-file metadata. ... ok
+
+----------------------------------------------------------------------
+Ran 31 tests in 0.275s
+
+OK
+test_clean_log_requires_an_explicit_ok_outcome (__main__.ResultChecks.test_clean_log_requires_an_explicit_ok_outcome) ... ok
+test_complete_result_cannot_have_skipped_operations (__main__.ResultChecks.test_complete_result_cannot_have_skipped_operations) ... ok
+test_debug_offset_belongs_to_exact_signature_and_number (__main__.ResultChecks.test_debug_offset_belongs_to_exact_signature_and_number) ... ok
+test_detection_precedence_keeps_earlier_skipped_operations (__main__.ResultChecks.test_detection_precedence_keeps_earlier_skipped_operations) ... ok
+test_detection_report_requires_actual_nonclean_verdict (__main__.ResultChecks.test_detection_report_requires_actual_nonclean_verdict) ... ok
+test_direct_report_protocol_binds_logical_budget (__main__.ResultChecks.test_direct_report_protocol_binds_logical_budget) ... ok
+test_exact_signature_field_formats (__main__.ResultChecks.test_exact_signature_field_formats) ... ok
+test_explicit_unofficial_suffix_cannot_be_duplicated (__main__.ResultChecks.test_explicit_unofficial_suffix_cannot_be_duplicated) ... ok
+test_limit_log_requires_an_explicit_size_limit_outcome (__main__.ResultChecks.test_limit_log_requires_an_explicit_size_limit_outcome) ... ok
+test_oracle_cannot_repeat_a_contradiction_to_make_it_valid (__main__.ResultChecks.test_oracle_cannot_repeat_a_contradiction_to_make_it_valid) ... ok
+test_signature_regex_characters_are_literal (__main__.ResultChecks.test_signature_regex_characters_are_literal) ... ok
+test_signature_substrings_and_unrelated_lines_do_not_count (__main__.ResultChecks.test_signature_substrings_and_unrelated_lines_do_not_count) ... ok
+test_typed_report_log_allows_empty_no_summary_log (__main__.ResultChecks.test_typed_report_log_allows_empty_no_summary_log) ... ok
+test_typed_report_log_allows_signature_before_found (__main__.ResultChecks.test_typed_report_log_allows_signature_before_found) ... ok
+test_typed_report_log_can_use_bare_found_after_report_binding (__main__.ResultChecks.test_typed_report_log_can_use_bare_found_after_report_binding) ... ok
+test_typed_report_log_does_not_replace_exact_report_binding (__main__.ResultChecks.test_typed_report_log_does_not_replace_exact_report_binding) ... ok
+test_typed_report_log_rejects_contradictory_outcome_lines (__main__.ResultChecks.test_typed_report_log_rejects_contradictory_outcome_lines) ... ok
+test_typed_report_log_rejects_unrelated_found_text (__main__.ResultChecks.test_typed_report_log_rejects_unrelated_found_text) ... ok
+test_typed_report_log_requires_clean_outcome_line (__main__.ResultChecks.test_typed_report_log_requires_clean_outcome_line) ... ok
+test_valid_outcomes_remain_accepted (__main__.ResultChecks.test_valid_outcomes_remain_accepted) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.016s
+
+OK
+test_bad_report_still_gets_health_check_and_cleanup (__main__.OversizeTests.test_bad_report_still_gets_health_check_and_cleanup) ... ok
+test_both_alert_modes_bind_to_their_expected_completion (__main__.OversizeTests.test_both_alert_modes_bind_to_their_expected_completion) ... ok
+test_both_size_rejection_contracts (__main__.OversizeTests.test_both_size_rejection_contracts) ... ok
+test_cleanup_after_protocol_failure (__main__.OversizeTests.test_cleanup_after_protocol_failure) ... ok
+test_cli_combine_rejects_duplicate_json_keys (__main__.OversizeTests.test_cli_combine_rejects_duplicate_json_keys) ... ok
+test_cli_combines_alert_on_and_off_evidence (__main__.OversizeTests.test_cli_combines_alert_on_and_off_evidence) ... ok
+test_cli_has_no_fixture_size_override (__main__.OversizeTests.test_cli_has_no_fixture_size_override) ... ALERT_MODE must be 'off' or 'on'
+ok
+test_cli_publishes_validated_json (__main__.OversizeTests.test_cli_publishes_validated_json) ... ok
+test_fixed_production_boundary (__main__.OversizeTests.test_fixed_production_boundary) ... ok
+test_incomplete_cannot_carry_alert (__main__.OversizeTests.test_incomplete_cannot_carry_alert) ... ok
+test_invalid_timeout (__main__.OversizeTests.test_invalid_timeout) ... ok
+test_probe_binds_alert_mode (__main__.OversizeTests.test_probe_binds_alert_mode) ... ok
+test_probe_passes_real_exact_size_descriptor_and_removes_fixture (__main__.OversizeTests.test_probe_passes_real_exact_size_descriptor_and_removes_fixture) ... ok
+test_reject_bad_report_fields (__main__.OversizeTests.test_reject_bad_report_fields) ... ok
+test_reject_evidence_without_health_cleanup_or_separate_purpose (__main__.OversizeTests.test_reject_evidence_without_health_cleanup_or_separate_purpose) ... ok
+test_reject_materialized_or_unmeasured_allocation (__main__.OversizeTests.test_reject_materialized_or_unmeasured_allocation) ... ok
+test_reject_missing_admission_counters (__main__.OversizeTests.test_reject_missing_admission_counters) ... ok
+test_reject_missing_or_altered_fixture_metadata (__main__.OversizeTests.test_reject_missing_or_altered_fixture_metadata) ... ok
+test_reject_numeric_strings_bools_and_negatives (__main__.OversizeTests.test_reject_numeric_strings_bools_and_negatives) ... ok
+test_reject_other_limits_errors_and_generic_found (__main__.OversizeTests.test_reject_other_limits_errors_and_generic_found) ... ok
+test_saved_evidence_does_not_need_retained_fixture (__main__.OversizeTests.test_saved_evidence_does_not_need_retained_fixture) ... ok
+test_shared_wire_frame_decoder_with_fragmented_response (__main__.OversizeTests.test_shared_wire_frame_decoder_with_fragmented_response) ... ok
+test_status_constant_matches_public_header (__main__.OversizeTests.test_status_constant_matches_public_header) ... ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 0.022s
+
+OK
+service runtime evidence verifier regression passed
+<end of output>
+Test time =  12.97 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_service_evidence_check" end time: Oct 11 15:18 UTC
+"largefile_service_evidence_check" time elapsed: 00:00:12
+----------------------------------------------------------
+
+12/32 Testing: largefile_acceptance_case_schema
+12/32 Test: largefile_acceptance_case_schema
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_acceptance_cases_test.py"
+Directory: /workspace/source
+"largefile_acceptance_case_schema" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_all_generated_case_suffixes_have_completion_contracts (__main__.AcceptanceCaseTests.test_all_generated_case_suffixes_have_completion_contracts) ... ok
+test_case_suffix_rejects_contradictory_completion (__main__.AcceptanceCaseTests.test_case_suffix_rejects_contradictory_completion) ... ok
+test_direct_file_identity_binds_external_fixture_report_and_log (__main__.AcceptanceCaseTests.test_direct_file_identity_binds_external_fixture_report_and_log) ... ok
+test_generic_complete_case_rejects_noncomplete_outcome (__main__.AcceptanceCaseTests.test_generic_complete_case_rejects_noncomplete_outcome) ... ok
+test_measured_resource_budgets_are_canonical_and_fail_closed (__main__.AcceptanceCaseTests.test_measured_resource_budgets_are_canonical_and_fail_closed) ... ok
+test_missing_capability_is_rejected (__main__.AcceptanceCaseTests.test_missing_capability_is_rejected) ... ok
+test_on_access_permission_requires_fail_closed_cases (__main__.AcceptanceCaseTests.test_on_access_permission_requires_fail_closed_cases) ... ok
+test_r09_focus_cases_can_be_required_as_one_binding_gate (__main__.AcceptanceCaseTests.test_r09_focus_cases_can_be_required_as_one_binding_gate) ... ok
+test_record_outcome_and_case_binding_are_fail_closed (__main__.AcceptanceCaseTests.test_record_outcome_and_case_binding_are_fail_closed) ... ok
+test_record_schema_accepts_empty_incomplete_file (__main__.AcceptanceCaseTests.test_record_schema_accepts_empty_incomplete_file) ... ok
+test_record_schema_rejects_rows_with_wrong_column_count (__main__.AcceptanceCaseTests.test_record_schema_rejects_rows_with_wrong_column_count) ... ok
+test_reviewed_map_covers_every_capability (__main__.AcceptanceCaseTests.test_reviewed_map_covers_every_capability) ... ok
+test_service_fixture_binding_requires_retained_identity_evidence (__main__.AcceptanceCaseTests.test_service_fixture_binding_requires_retained_identity_evidence) ... ok
+test_service_fixture_rehash_rejects_path_replacement (__main__.AcceptanceCaseTests.test_service_fixture_rehash_rejects_path_replacement) ... ok
+test_standalone_fixture_binding_requires_retained_artifact (__main__.AcceptanceCaseTests.test_standalone_fixture_binding_requires_retained_artifact) ... ok
+test_structured_json_rejects_duplicate_keys (__main__.AcceptanceCaseTests.test_structured_json_rejects_duplicate_keys) ... ok
+test_tsv_reader_rejects_malformed_quoting (__main__.AcceptanceCaseTests.test_tsv_reader_rejects_malformed_quoting) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.088s
+
+OK
+large-file acceptance record schema passed (14 records)
+<end of output>
+Test time =   0.23 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_acceptance_case_schema" end time: Oct 11 15:18 UTC
+"largefile_acceptance_case_schema" time elapsed: 00:00:00
+----------------------------------------------------------
+
+13/32 Testing: largefile_binary_literal_oracle
+13/32 Test: largefile_binary_literal_oracle
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_binary_literal_oracle_test.py"
+Directory: /workspace/source
+"largefile_binary_literal_oracle" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+........
+----------------------------------------------------------------------
+Ran 8 tests in 0.005s
+
+OK
+<end of output>
+Test time =   0.12 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_binary_literal_oracle" end time: Oct 11 15:18 UTC
+"largefile_binary_literal_oracle" time elapsed: 00:00:00
+----------------------------------------------------------
+
+14/32 Testing: largefile_acceptance_case_resources
+14/32 Test: largefile_acceptance_case_resources
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_acceptance_resources_test.py"
+Directory: /workspace/source
+"largefile_acceptance_case_resources" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_bind_rejects_duplicate_acceptance_case_rows (__main__.AcceptanceResourceTests.test_bind_rejects_duplicate_acceptance_case_rows) ... ok
+test_bind_then_validate (__main__.AcceptanceResourceTests.test_bind_then_validate) ... ok
+test_non_pcre_case_cannot_claim_phase_peaks (__main__.AcceptanceResourceTests.test_non_pcre_case_cannot_claim_phase_peaks) ... ok
+test_oom_is_rejected (__main__.AcceptanceResourceTests.test_oom_is_rejected) ... ok
+test_pcre_case_requires_phase_peaks (__main__.AcceptanceResourceTests.test_pcre_case_requires_phase_peaks) ... ok
+test_pcre_phase_retains_separate_40_gib_ceiling (__main__.AcceptanceResourceTests.test_pcre_phase_retains_separate_40_gib_ceiling) ... ok
+test_pss_and_vas_relationships_are_rejected (__main__.AcceptanceResourceTests.test_pss_and_vas_relationships_are_rejected) ... ok
+test_swap_is_rejected (__main__.AcceptanceResourceTests.test_swap_is_rejected) ... ok
+test_whole_workload_rss_is_strictly_limited_to_32_gib (__main__.AcceptanceResourceTests.test_whole_workload_rss_is_strictly_limited_to_32_gib) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.012s
+
+OK
+<end of output>
+Test time =   0.08 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_acceptance_case_resources" end time: Oct 11 15:18 UTC
+"largefile_acceptance_case_resources" time elapsed: 00:00:00
+----------------------------------------------------------
+
+15/32 Testing: largefile_acceptance_resource_capture
+15/32 Test: largefile_acceptance_resource_capture
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_acceptance_resource_capture_test.py"
+Directory: /workspace/source
+"largefile_acceptance_resource_capture" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_append_phase_event_rejects_symlink (__main__.AcceptanceResourceCaptureTests.test_append_phase_event_rejects_symlink) ... ok
+test_append_phase_event_writes_terminal_event (__main__.AcceptanceResourceCaptureTests.test_append_phase_event_writes_terminal_event) ... ok
+test_complete_is_retained_without_fabricating_deep_parse (__main__.AcceptanceResourceCaptureTests.test_complete_is_retained_without_fabricating_deep_parse) ... ok
+test_deep_parse_event_identity_uses_its_own_subject_map (__main__.AcceptanceResourceCaptureTests.test_deep_parse_event_identity_uses_its_own_subject_map) ... ok
+test_disappeared_root_requires_confirmed_child_exit (__main__.AcceptanceResourceCaptureTests.test_disappeared_root_requires_confirmed_child_exit) ... ok
+test_live_sampler_failure_is_fail_closed (__main__.AcceptanceResourceCaptureTests.test_live_sampler_failure_is_fail_closed) ... ok
+test_metric_sample_retains_procfs_pid_set (__main__.AcceptanceResourceCaptureTests.test_metric_sample_retains_procfs_pid_set) ... ok
+test_path_under_rejects_escape (__main__.AcceptanceResourceCaptureTests.test_path_under_rejects_escape) ... ok
+test_phase_protocol_preserves_zero_root_object_identity (__main__.AcceptanceResourceCaptureTests.test_phase_protocol_preserves_zero_root_object_identity) ... ok
+test_phase_protocol_rejects_symlink_replacement (__main__.AcceptanceResourceCaptureTests.test_phase_protocol_rejects_symlink_replacement) ... ok
+test_phase_protocol_tracks_only_ordered_events (__main__.AcceptanceResourceCaptureTests.test_phase_protocol_tracks_only_ordered_events) ... ok
+test_phase_watcher_retains_fast_boundary_events (__main__.AcceptanceResourceCaptureTests.test_phase_watcher_retains_fast_boundary_events) ... ok
+test_post_pcre_boundary_waits_for_headroom (__main__.AcceptanceResourceCaptureTests.test_post_pcre_boundary_waits_for_headroom) ... ok
+test_process_log_rejects_symlink (__main__.AcceptanceResourceCaptureTests.test_process_log_rejects_symlink) ... ok
+test_sample_log_rejects_symlink (__main__.AcceptanceResourceCaptureTests.test_sample_log_rejects_symlink) ... ok
+test_sample_row_retries_when_phase_changes_during_metric_capture (__main__.AcceptanceResourceCaptureTests.test_sample_row_retries_when_phase_changes_during_metric_capture) ... ok
+test_sample_trace_is_timestamped_and_root_bounded (__main__.AcceptanceResourceCaptureTests.test_sample_trace_is_timestamped_and_root_bounded) ... ok
+test_sample_trace_rejects_pid_count_or_root_mismatch (__main__.AcceptanceResourceCaptureTests.test_sample_trace_rejects_pid_count_or_root_mismatch) ... ok
+test_sampler_classifies_only_selected_root_disappearance (__main__.AcceptanceResourceCaptureTests.test_sampler_classifies_only_selected_root_disappearance) ... ok
+test_temporary_size_deduplicates_hardlink_owner_but_not_copy (__main__.AcceptanceResourceCaptureTests.test_temporary_size_deduplicates_hardlink_owner_but_not_copy) ... ok
+test_temporary_size_does_not_retry_other_filesystem_errors (__main__.AcceptanceResourceCaptureTests.test_temporary_size_does_not_retry_other_filesystem_errors) ... ok
+test_temporary_size_fails_closed_on_persistent_churn (__main__.AcceptanceResourceCaptureTests.test_temporary_size_fails_closed_on_persistent_churn) ... ok
+test_temporary_size_is_recursive_and_rejects_symlink (__main__.AcceptanceResourceCaptureTests.test_temporary_size_is_recursive_and_rejects_symlink) ... ok
+test_temporary_size_restarts_after_vanishing_entry (__main__.AcceptanceResourceCaptureTests.test_temporary_size_restarts_after_vanishing_entry) ... ok
+test_transitional_post_pcre_sample_counts_as_pcre (__main__.AcceptanceResourceCaptureTests.test_transitional_post_pcre_sample_counts_as_pcre) ... ok
+
+----------------------------------------------------------------------
+Ran 25 tests in 0.553s
+
+OK
+captured acceptance resources for matcher:pcre:matcher:pcre:full-subject-phase-watch (16 samples; command exit 0)
+<end of output>
+Test time =   0.70 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_acceptance_resource_capture" end time: Oct 11 15:18 UTC
+"largefile_acceptance_resource_capture" time elapsed: 00:00:00
+----------------------------------------------------------
+
+16/32 Testing: largefile_acceptance_case_producer
+16/32 Test: largefile_acceptance_case_producer
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_acceptance_case_producer_test.py"
+Directory: /workspace/source
+"largefile_acceptance_case_producer" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_duplicate_service_input_json_keys_are_rejected (__main__.AcceptanceCaseProducerTests.test_duplicate_service_input_json_keys_are_rejected) ... ok
+test_producer_binds_independent_resource_sidecar_when_requested (__main__.AcceptanceCaseProducerTests.test_producer_binds_independent_resource_sidecar_when_requested) ... ok
+test_producer_binds_real_report_and_hashes (__main__.AcceptanceCaseProducerTests.test_producer_binds_real_report_and_hashes) ... ok
+test_report_transport_success_binds_embedded_detection_exit (__main__.AcceptanceCaseProducerTests.test_report_transport_success_binds_embedded_detection_exit) ... ok
+test_service_input_after_identity_is_required_and_unchanged (__main__.AcceptanceCaseProducerTests.test_service_input_after_identity_is_required_and_unchanged) ... ok
+test_symlinked_workload_paths_are_rejected_before_any_file_is_read (__main__.AcceptanceCaseProducerTests.test_symlinked_workload_paths_are_rejected_before_any_file_is_read) ... ok
+test_unknown_workload_label_is_rejected (__main__.AcceptanceCaseProducerTests.test_unknown_workload_label_is_rejected) ... ok
+test_unmapped_workload_is_not_relabelled (__main__.AcceptanceCaseProducerTests.test_unmapped_workload_is_not_relabelled) ... ok
+test_workload_matrix_rejects_special_kind_before_report_read (__main__.AcceptanceCaseProducerTests.test_workload_matrix_rejects_special_kind_before_report_read) ... ok
+test_workload_paths_are_admitted_before_any_file_is_read (__main__.AcceptanceCaseProducerTests.test_workload_paths_are_admitted_before_any_file_is_read) ... ok
+test_workload_schema_rejects_rows_with_wrong_column_count (__main__.AcceptanceCaseProducerTests.test_workload_schema_rejects_rows_with_wrong_column_count) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.043s
+
+OK
+<end of output>
+Test time =   0.17 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_acceptance_case_producer" end time: Oct 11 15:18 UTC
+"largefile_acceptance_case_producer" time elapsed: 00:00:00
+----------------------------------------------------------
+
+17/32 Testing: largefile_runtime_acceptance_case_producer
+17/32 Test: largefile_runtime_acceptance_case_producer
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_runtime_acceptance_case_producer_test.py"
+Directory: /workspace/source
+"largefile_runtime_acceptance_case_producer" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_development_records_identify_the_unsanitized_build (__main__.RuntimeAcceptanceCaseProducerTests.test_development_records_identify_the_unsanitized_build) ... ok
+test_duplicate_poc_file_rows_are_rejected (__main__.RuntimeAcceptanceCaseProducerTests.test_duplicate_poc_file_rows_are_rejected) ... ok
+test_oracle_schema_rejects_rows_with_wrong_column_count (__main__.RuntimeAcceptanceCaseProducerTests.test_oracle_schema_rejects_rows_with_wrong_column_count) ... ok
+test_runtime_limit_report_cannot_be_relabelled (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_limit_report_cannot_be_relabelled) ... ok
+test_runtime_producer_binds_independent_resource_sidecar_when_requested (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_producer_binds_independent_resource_sidecar_when_requested) ... ok
+test_runtime_records_bind_reports_and_poc (__main__.RuntimeAcceptanceCaseProducerTests.test_runtime_records_bind_reports_and_poc) ... ok
+test_stdin_limit_report_may_bind_exact_staged_prefix (__main__.RuntimeAcceptanceCaseProducerTests.test_stdin_limit_report_may_bind_exact_staged_prefix) ... ok
+test_symlinked_oracle_path_is_rejected_before_reading (__main__.RuntimeAcceptanceCaseProducerTests.test_symlinked_oracle_path_is_rejected_before_reading) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.110s
+
+OK
+<end of output>
+Test time =   0.25 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_runtime_acceptance_case_producer" end time: Oct 11 15:18 UTC
+"largefile_runtime_acceptance_case_producer" time elapsed: 00:00:00
+----------------------------------------------------------
+
+18/32 Testing: largefile_development_acceptance_capture
+18/32 Test: largefile_development_acceptance_capture
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_development_acceptance_capture_test.py"
+Directory: /workspace/source
+"largefile_development_acceptance_capture" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_capture_writes_real_bound_records_and_retained_artifacts (__main__.DevelopmentAcceptanceCaptureTests.test_capture_writes_real_bound_records_and_retained_artifacts) ... ok
+test_cvd_certificate_directory_defaults_and_fails_early (__main__.DevelopmentAcceptanceCaptureTests.test_cvd_certificate_directory_defaults_and_fails_early) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 6.004s
+
+OK
+<end of output>
+Test time =   6.12 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_development_acceptance_capture" end time: Oct 11 15:18 UTC
+"largefile_development_acceptance_capture" time elapsed: 00:00:06
+----------------------------------------------------------
+
+19/32 Testing: largefile_clamscan_admission
+19/32 Test: largefile_clamscan_admission
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_clamscan_admission_test.py" "/workspace/builds/c-asan-ubsan/clamscan/clamscan" "/workspace/source"
+Directory: /workspace/source
+"largefile_clamscan_admission" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.31 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_clamscan_admission" end time: Oct 11 15:18 UTC
+"largefile_clamscan_admission" time elapsed: 00:00:00
+----------------------------------------------------------
+
+20/32 Testing: largefile_clamd_report_protocol
+20/32 Test: largefile_clamd_report_protocol
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_clamd_report_protocol_test.py"
+Directory: /workspace/source
+"largefile_clamd_report_protocol" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_fildesreport_passes_descriptor_and_framed_report (__main__.FildesReportProtocolTests.test_fildesreport_passes_descriptor_and_framed_report) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.003s
+
+OK
+<end of output>
+Test time =   0.14 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_clamd_report_protocol" end time: Oct 11 15:18 UTC
+"largefile_clamd_report_protocol" time elapsed: 00:00:00
+----------------------------------------------------------
+
+21/32 Testing: largefile_zip_late_member
+21/32 Test: largefile_zip_late_member
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_zip_late_member_test.py"
+Directory: /workspace/source
+"largefile_zip_late_member" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+test_custom_sizes_round_trip_through_streaming_fixture_and_oracle (__main__.ZipLateMemberTests.test_custom_sizes_round_trip_through_streaming_fixture_and_oracle) ... ok
+test_empty_archive_is_rejected_without_index_error (__main__.ZipLateMemberTests.test_empty_archive_is_rejected_without_index_error) ... ok
+test_exact_outer_size_accounts_for_zip64_headers_and_end_records (__main__.ZipLateMemberTests.test_exact_outer_size_accounts_for_zip64_headers_and_end_records) ... ok
+test_exact_outer_size_rejects_layout_that_cannot_use_zip64 (__main__.ZipLateMemberTests.test_exact_outer_size_rejects_layout_that_cannot_use_zip64) ... ok
+test_fixture_bytes_are_reproducible (__main__.ZipLateMemberTests.test_fixture_bytes_are_reproducible) ... ok
+test_marker_tampering_is_rejected_by_raw_oracle (__main__.ZipLateMemberTests.test_marker_tampering_is_rejected_by_raw_oracle) ... ok
+test_oracle_binds_late_member_and_marker_offset (__main__.ZipLateMemberTests.test_oracle_binds_late_member_and_marker_offset) ... ok
+test_truncated_member_is_rejected (__main__.ZipLateMemberTests.test_truncated_member_is_rejected) ... ok
+test_zip64_directory_metadata_is_parsed (__main__.ZipLateMemberTests.test_zip64_directory_metadata_is_parsed) ... ok
+test_zip64_extra_values_preserve_original_field_positions (__main__.ZipLateMemberTests.test_zip64_extra_values_preserve_original_field_positions) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.368s
+
+OK
+<end of output>
+Test time =   0.46 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_zip_late_member" end time: Oct 11 15:18 UTC
+"largefile_zip_late_member" time elapsed: 00:00:00
+----------------------------------------------------------
+
+22/32 Testing: largefile_clamonacc_stream_deadline
+22/32 Test: largefile_clamonacc_stream_deadline
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_clamonacc_stream_deadline_regression.sh"
+Directory: /workspace/source
+"largefile_clamonacc_stream_deadline" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+clamonacc stream deadline regression passed
+<end of output>
+Test time =   0.25 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_clamonacc_stream_deadline" end time: Oct 11 15:18 UTC
+"largefile_clamonacc_stream_deadline" time elapsed: 00:00:00
+----------------------------------------------------------
+
+23/32 Testing: largefile_procfs_tree_rss
+23/32 Test: largefile_procfs_tree_rss
+Command: "/usr/bin/sh" "/workspace/source/tools/largefile_procfs_tree_rss_test.sh"
+Directory: /workspace/source
+"largefile_procfs_tree_rss" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+large-file procfs tree RSS test passed
+<end of output>
+Test time =   0.05 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_procfs_tree_rss" end time: Oct 11 15:18 UTC
+"largefile_procfs_tree_rss" time elapsed: 00:00:00
+----------------------------------------------------------
+
+24/32 Testing: largefile_procfs_tree_metrics
+24/32 Test: largefile_procfs_tree_metrics
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_procfs_tree_metrics_test.py"
+Directory: /workspace/source
+"largefile_procfs_tree_metrics" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+large-file procfs tree metrics test passed
+<end of output>
+Test time =  10.03 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_procfs_tree_metrics" end time: Oct 11 15:18 UTC
+"largefile_procfs_tree_metrics" time elapsed: 00:00:10
+----------------------------------------------------------
+
+25/32 Testing: largefile_procfs_tree_oom
+25/32 Test: largefile_procfs_tree_oom
+Command: "/usr/bin/python3" "/workspace/source/tools/largefile_procfs_tree_oom_test.py"
+Directory: /workspace/source
+"largefile_procfs_tree_oom" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+large-file procfs OOM test passed
+<end of output>
+Test time =   0.16 sec
+----------------------------------------------------------
+Test Passed.
+"largefile_procfs_tree_oom" end time: Oct 11 15:18 UTC
+"largefile_procfs_tree_oom" time elapsed: 00:00:00
+----------------------------------------------------------
+
+26/32 Testing: clamav_milter_quota
+26/32 Test: clamav_milter_quota
+Command: "/workspace/builds/c-asan-ubsan/unit_tests/check_clamfi_quota"
+Directory: /workspace/builds/c-asan-ubsan/unit_tests
+"clamav_milter_quota" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.02 sec
+----------------------------------------------------------
+Test Passed.
+"clamav_milter_quota" end time: Oct 11 15:18 UTC
+"clamav_milter_quota" time elapsed: 00:00:00
+----------------------------------------------------------
+
+27/32 Testing: clamav_milter_protocol
+27/32 Test: clamav_milter_protocol
+Command: "/usr/bin/python3" "/workspace/source/unit_tests/milter_protocol_test.py"
+Directory: /workspace/source/unit_tests
+"clamav_milter_protocol" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+milter protocol cases: {'clean': 'a', 'infected': 'r', 'exact_limit': 'a', 'limit_plus_one': 't'} (extra database: none)
+<end of output>
+Test time =   5.57 sec
+----------------------------------------------------------
+Test Passed.
+"clamav_milter_protocol" end time: Oct 11 15:18 UTC
+"clamav_milter_protocol" time elapsed: 00:00:05
+----------------------------------------------------------
+
+28/32 Testing: libclamav_rust
+28/32 Test: libclamav_rust
+Command: "/usr/bin/cmake" "-E" "env" "RUSTUP_SKIP_SELF_UPDATE=1" "RUSTUP_TOOLCHAIN=stable" "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=env LD_PRELOAD=/usr/lib/gcc/x86_64-linux-gnu/12/libasan.so:/usr/lib/gcc/x86_64-linux-gnu/12/libubsan.so" "CARGO_CMD=test" "CARGO_TARGET_DIR=/workspace/builds/c-asan-ubsan" "RUSTFLAGS= -C link-arg=-fsanitize=address,undefined" "RUSTC=/src/build/bin/rustc" "/src/build/bin/cargo" "test" "--locked" "--target" "x86_64-unknown-linux-gnu" "--release" "--target-dir" "/workspace/builds/c-asan-ubsan" "--color" "always"
+Directory: /workspace/source/libclamav_rust
+"libclamav_rust" start time: Oct 11 15:18 UTC
+Output:
+----------------------------------------------------------
+[1m[33mwarning[0m[1m: virtual workspace defaulting to `resolver = "1"` despite one or more workspace members being on edition 2021 which implies `resolver = "2"`[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: to keep the current resolver, specify `workspace.resolver = "1"` in the workspace root's manifest
+  [1m[94m= [0m[1mnote[0m: to use the edition 2021 resolver, specify `workspace.resolver = "2"` in the workspace root's manifest
+  [1m[94m= [0m[1mnote[0m: for more details see https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions
+[1m[92m   Compiling[0m cfg-if v1.0.3
+[1m[92m   Compiling[0m num-traits v0.2.19
+[1m[92m   Compiling[0m stable_deref_trait v1.2.1
+[1m[92m   Compiling[0m memchr v2.7.6
+[1m[92m   Compiling[0m zerofrom v0.1.6
+[1m[92m   Compiling[0m libc v0.2.177
+[1m[92m   Compiling[0m yoke v0.8.0
+[1m[92m   Compiling[0m bitflags v2.9.4
+[1m[92m   Compiling[0m either v1.15.0
+[1m[92m   Compiling[0m crossbeam-utils v0.8.21
+[1m[92m   Compiling[0m num-integer v0.1.46
+[1m[92m   Compiling[0m zerovec v0.11.4
+[1m[92m   Compiling[0m unicode-ident v1.0.19
+[1m[92m   Compiling[0m rayon-core v1.13.0
+[1m[92m   Compiling[0m writeable v0.6.1
+[1m[92m   Compiling[0m litemap v0.8.0
+[1m[92m   Compiling[0m crossbeam-epoch v0.9.18
+[1m[92m   Compiling[0m log v0.4.28
+[1m[92m   Compiling[0m simd-adler32 v0.3.7
+[1m[92m   Compiling[0m crossbeam-deque v0.8.6
+[1m[92m   Compiling[0m tinystr v0.8.1
+[1m[92m   Compiling[0m potential_utf v0.1.3
+[1m[92m   Compiling[0m anyhow v1.0.100
+[1m[92m   Compiling[0m thiserror v2.0.17
+[1m[92m   Compiling[0m typenum v1.19.0
+[1m[92m   Compiling[0m equator v0.4.2
+[1m[92m   Compiling[0m icu_locale_core v2.0.0
+[1m[92m   Compiling[0m zerotrie v0.2.2
+[1m[92m   Compiling[0m smallvec v1.15.1
+[1m[92m   Compiling[0m minimal-lexical v0.2.1
+[1m[92m   Compiling[0m crc32fast v1.5.0
+[1m[92m   Compiling[0m icu_properties_data v2.0.1
+[1m[92m   Compiling[0m icu_normalizer_data v2.0.0
+[1m[92m   Compiling[0m aligned-vec v0.6.4
+[1m[92m   Compiling[0m icu_provider v2.0.0
+[1m[92m   Compiling[0m nom v7.1.3
+[1m[92m   Compiling[0m generic-array v0.14.9
+[1m[92m   Compiling[0m icu_collections v2.0.0
+[1m[92m   Compiling[0m num-bigint v0.4.6
+[1m[92m   Compiling[0m wasm-bindgen-shared v0.2.104
+[1m[92m   Compiling[0m arrayvec v0.7.6
+[1m[92m   Compiling[0m adler2 v2.0.1
+[1m[92m   Compiling[0m zerocopy v0.8.27
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m v_frame v0.3.9
+[1m[92m   Compiling[0m rayon v1.11.0
+[1m[92m   Compiling[0m aho-corasick v1.1.3
+[1m[92m   Compiling[0m num-rational v0.4.2
+[1m[92m   Compiling[0m as-slice v0.2.1
+[1m[92m   Compiling[0m proc-macro2 v1.0.101
+[1m[92m   Compiling[0m once_cell v1.21.3
+[1m[92m   Compiling[0m utf8parse v0.2.2
+[1m[92m   Compiling[0m regex-syntax v0.8.8
+[1m[92m   Compiling[0m anstyle-parse v0.2.7
+[1m[92m   Compiling[0m av-scenechange v0.14.1
+[1m[92m   Compiling[0m regex-automata v0.4.13
+[1m[92m   Compiling[0m aligned v0.4.3
+[1m[92m   Compiling[0m icu_properties v2.0.1
+[1m[92m   Compiling[0m icu_normalizer v2.0.0
+[1m[92m   Compiling[0m wasm-bindgen v0.2.104
+[1m[92m   Compiling[0m openssl-sys v0.9.117
+[1m[92m   Compiling[0m rustix v1.1.2
+[1m[92m   Compiling[0m itertools v0.14.0
+[1m[92m   Compiling[0m core2 v0.4.0
+[1m[92m   Compiling[0m serde_core v1.0.228
+[1m[92m   Compiling[0m quote v1.0.41
+[1m[92m   Compiling[0m is_terminal_polyfill v1.70.1
+[1m[92m   Compiling[0m iana-time-zone v0.1.64
+[1m[92m   Compiling[0m linux-raw-sys v0.11.0
+[1m[92m   Compiling[0m y4m v0.8.0
+[1m[92m   Compiling[0m anstyle v1.0.13
+[1m[92m   Compiling[0m colorchoice v1.0.4
+[1m[92m   Compiling[0m quick-error v2.0.1
+[1m[92m   Compiling[0m anstyle-query v1.1.4
+[1m[92m   Compiling[0m anstream v0.6.21
+[1m[92m   Compiling[0m chrono v0.4.42
+[1m[92m   Compiling[0m profiling v1.0.17
+[1m[92m   Compiling[0m bitstream-io v4.9.0
+[1m[92m   Compiling[0m regex v1.12.2
+[1m[92m   Compiling[0m idna_adapter v1.2.1
+[1m[92m   Compiling[0m half v2.7.1
+[1m[92m   Compiling[0m rav1e v0.8.1
+[1m[92m   Compiling[0m maybe-rayon v0.1.1
+[1m[92m   Compiling[0m av1-grain v0.2.4
+[1m[92m   Compiling[0m flate2 v1.1.4
+[1m[92m   Compiling[0m crypto-common v0.1.6
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m prettyplease v0.2.37
+[1m[92m   Compiling[0m serde v1.0.228
+[1m[92m   Compiling[0m rustix v0.38.44
+[1m[92m   Compiling[0m clang-sys v1.8.1
+[1m[92m   Compiling[0m imgref v1.12.0
+[1m[92m   Compiling[0m strsim v0.11.1
+[1m[92m   Compiling[0m weezl v0.1.10
+[1m[92m   Compiling[0m new_debug_unreachable v1.0.6
+[1m[92m   Compiling[0m tinyvec_macros v0.1.1
+[1m[92m   Compiling[0m utf8_iter v1.0.4
+[1m[92m   Compiling[0m foreign-types-shared v0.1.1
+[1m[92m   Compiling[0m strength_reduce v0.2.4
+[1m[92m   Compiling[0m linux-raw-sys v0.4.15
+[1m[92m   Compiling[0m zune-core v0.4.12
+[1m[92m   Compiling[0m clap_lex v0.7.6
+[1m[92m   Compiling[0m percent-encoding v2.3.2
+[1m[92m   Compiling[0m clap_builder v4.5.49
+[1m[92m   Compiling[0m form_urlencoded v1.2.2
+[1m[92m   Compiling[0m zune-jpeg v0.4.21
+[1m[92m   Compiling[0m transpose v0.2.3
+[1m[92m   Compiling[0m foreign-types v0.3.2
+[1m[92m   Compiling[0m idna v1.1.0
+[1m[92m   Compiling[0m tinyvec v1.10.0
+[1m[92m   Compiling[0m thiserror v1.0.69
+[1m[92m   Compiling[0m openssl v0.10.81
+[1m[92m   Compiling[0m loop9 v0.1.5
+[1m[92m   Compiling[0m fax v0.2.6
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m syn v2.0.106
+[1m[92m   Compiling[0m avif-serialize v0.8.6
+[1m[92m   Compiling[0m fdeflate v0.3.7
+[1m[92m   Compiling[0m zune-inflate v0.2.54
+[1m[92m   Compiling[0m getrandom v0.3.3
+[1m[92m   Compiling[0m primal-check v0.3.4
+[1m[92m   Compiling[0m pxfm v0.1.25
+[1m[92m   Compiling[0m num-complex v0.4.6
+[1m[92m   Compiling[0m libloading v0.8.9
+[1m[92m   Compiling[0m zune-core v0.5.0
+[1m[92m   Compiling[0m bytemuck v1.24.0
+[1m[92m   Compiling[0m byteorder-lite v0.1.0
+[1m[92m   Compiling[0m nu-ansi-term v0.50.3
+[1m[92m   Compiling[0m home v0.5.11
+[1m[92m   Compiling[0m color_quant v1.1.0
+[1m[92m   Compiling[0m bit_field v0.10.3
+[1m[92m   Compiling[0m glob v0.3.3
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m lebe v0.5.3
+[1m[92m   Compiling[0m rgb v0.8.52
+[1m[92m   Compiling[0m ravif v0.12.0
+[1m[92m   Compiling[0m exr v1.74.0
+[1m[92m   Compiling[0m gif v0.14.1
+[1m[92m   Compiling[0m flexi_logger v0.30.2
+[1m[92m   Compiling[0m which v4.4.2
+[1m[92m   Compiling[0m image-webp v0.2.4
+[1m[92m   Compiling[0m qoi v0.4.1
+[1m[92m   Compiling[0m zune-jpeg v0.5.8
+[1m[92m   Compiling[0m enumflags2 v0.7.12
+[1m[92m   Compiling[0m rustfft v6.4.1
+[1m[92m   Compiling[0m moxcms v0.7.7
+[1m[92m   Compiling[0m png v0.18.0
+[1m[92m   Compiling[0m clap v4.5.49
+[1m[92m   Compiling[0m url v2.5.7
+[1m[92m   Compiling[0m clam-sigutil v1.2.4 (https://github.com/Cisco-Talos/clamav-signature-util?tag=1.2.4#7cfeb7f6)
+[1m[92m   Compiling[0m tiff v0.10.3
+[1m[92m   Compiling[0m enum-variants-strings v0.3.0
+[1m[92m   Compiling[0m bindgen v0.65.1
+[1m[92m   Compiling[0m xattr v1.6.1
+[1m[92m   Compiling[0m cexpr v0.6.0
+[1m[92m   Compiling[0m filetime v0.2.26
+[1m[92m   Compiling[0m itertools v0.10.5
+[1m[92m   Compiling[0m encoding_rs v0.8.35
+[1m[92m   Compiling[0m downcast-rs v2.0.2
+[1m[92m   Compiling[0m shlex v1.3.0
+[1m[92m   Compiling[0m strum v0.27.2
+[1m[92m   Compiling[0m peeking_take_while v0.1.2
+[1m[92m   Compiling[0m bitflags v1.3.2
+[1m[92m   Compiling[0m hex v0.4.3
+[1m[92m   Compiling[0m hex-literal v1.0.0
+[1m[92m   Compiling[0m lazycell v1.3.0
+[1m[92m   Compiling[0m hashbrown v0.16.0
+[1m[92m   Compiling[0m fastrand v2.3.0
+[1m[92m   Compiling[0m rustc-hash v1.1.0
+[1m[92m   Compiling[0m widestring v1.2.1
+[1m[92m   Compiling[0m uuid v1.18.1
+[1m[92m   Compiling[0m lazy_static v1.5.0
+[1m[92m   Compiling[0m humantime v2.3.0
+[1m[92m   Compiling[0m equivalent v1.0.2
+[1m[92m   Compiling[0m bytes v1.11.1
+[1m[92m   Compiling[0m indexmap v2.11.4
+[1m[92m   Compiling[0m onenote_parser v0.3.1 (/workspace/source/libclamav_rust/onenote_parser)
+[1m[33mwarning[0m[1m: unused import: `crate::fsshttpb::data::exguid::ExGuid`[0m
+ [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:3:5
+  [1m[94m|[0m
+[1m[94m3[0m [1m[94m|[0m use crate::fsshttpb::data::exguid::ExGuid;
+  [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: fields `guid` and `serial` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data/serial_number.rs:12:9
+   [1m[94m|[0m
+[1m[94m11[0m [1m[94m|[0m pub struct SerialNumber {
+   [1m[94m|[0m            [1m[94m------------[0m [1m[94mfields in this struct[0m
+[1m[94m12[0m [1m[94m|[0m     pub guid: Guid,
+   [1m[94m|[0m         [1m[33m^^^^[0m
+[1m[94m13[0m [1m[94m|[0m     pub serial: u64,
+   [1m[94m|[0m         [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `SerialNumber` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: fields `compound` and `length` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data/stream_object.rs:14:9
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m pub struct ObjectHeader {
+   [1m[94m|[0m            [1m[94m------------[0m [1m[94mfields in this struct[0m
+[1m[94m14[0m [1m[94m|[0m     pub compound: bool,
+   [1m[94m|[0m         [1m[33m^^^^^^^^[0m
+[1m[94m15[0m [1m[94m|[0m     pub object_type: ObjectType,
+[1m[94m16[0m [1m[94m|[0m     pub length: u64,
+   [1m[94m|[0m         [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `id`, `size`, `chunk_reference`, and `data` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:30:16
+   [1m[94m|[0m
+[1m[94m29[0m [1m[94m|[0m pub(crate) struct DataElementFragment {
+   [1m[94m|[0m                   [1m[94m-------------------[0m [1m[94mfields in this struct[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) id: ExGuid,
+   [1m[94m|[0m                [1m[33m^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) size: u64,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) chunk_reference: DataElementFragmentChunkReference,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) data: ReaderBlob,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `DataElementFragment` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `offset` and `length` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/data_element_fragment.rs:38:16
+   [1m[94m|[0m
+[1m[94m37[0m [1m[94m|[0m pub(crate) struct DataElementFragmentChunkReference {
+   [1m[94m|[0m                   [1m[94m---------------------------------[0m [1m[94mfields in this struct[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) offset: u64,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+[1m[94m39[0m [1m[94m|[0m     pub(crate) length: u64,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `DataElementFragmentChunkReference` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `metadata` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:22:16
+   [1m[94m|[0m
+[1m[94m20[0m [1m[94m|[0m pub(crate) struct ObjectGroup {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfield in this struct[0m
+[1m[94m21[0m [1m[94m|[0m     pub(crate) declarations: Vec<ObjectGroupDeclaration>,
+[1m[94m22[0m [1m[94m|[0m     pub(crate) metadata: Vec<ObjectGroupMetadata>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectGroup` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `blob_id` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:42:9
+   [1m[94m|[0m
+[1m[94m40[0m [1m[94m|[0m     Blob {
+   [1m[94m|[0m     [1m[94m----[0m [1m[94mfield in this variant[0m
+[1m[94m41[0m [1m[94m|[0m         object_id: ExGuid,
+[1m[94m42[0m [1m[94m|[0m         blob_id: ExGuid,
+   [1m[94m|[0m         [1m[33m^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectGroupDeclaration` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `change_frequency` is never read[0m
+   [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/object_group.rs:167:16
+    [1m[94m|[0m
+[1m[94m166[0m [1m[94m|[0m pub(crate) struct ObjectGroupMetadata {
+    [1m[94m|[0m                   [1m[94m-------------------[0m [1m[94mfield in this struct[0m
+[1m[94m167[0m [1m[94m|[0m     pub(crate) change_frequency: ObjectChangeFrequency,
+    [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `ObjectGroupMetadata` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:57:16
+   [1m[94m|[0m
+[1m[94m55[0m [1m[94m|[0m pub(crate) struct StorageIndexManifestMapping {
+   [1m[94m|[0m                   [1m[94m---------------------------[0m [1m[94mfield in this struct[0m
+[1m[94m56[0m [1m[94m|[0m     pub(crate) mapping_id: ExGuid,
+[1m[94m57[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexManifestMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:65:16
+   [1m[94m|[0m
+[1m[94m62[0m [1m[94m|[0m pub(crate) struct StorageIndexCellMapping {
+   [1m[94m|[0m                   [1m[94m-----------------------[0m [1m[94mfield in this struct[0m
+[1m[94m...[0m
+[1m[94m65[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexCellMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `serial` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/data_element/storage_index.rs:72:16
+   [1m[94m|[0m
+[1m[94m70[0m [1m[94m|[0m pub(crate) struct StorageIndexRevisionMapping {
+   [1m[94m|[0m                   [1m[94m---------------------------[0m [1m[94mfield in this struct[0m
+[1m[94m71[0m [1m[94m|[0m     pub(crate) revision_mapping: ExGuid,
+[1m[94m72[0m [1m[94m|[0m     pub(crate) serial: SerialNumber,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StorageIndexRevisionMapping` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `file_type`, `file`, `legacy_file_version`, and `file_format` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/fsshttpb/packaging.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct OneStorePackaging {
+   [1m[94m|[0m                   [1m[94m-----------------[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) file_type: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) file: Guid,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) legacy_file_version: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) file_format: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `OneStorePackaging` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `0` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property/time.rs:36:29
+   [1m[94m|[0m
+[1m[94m36[0m [1m[94m|[0m pub(crate) struct Timestamp(u64);
+   [1m[94m|[0m                   [1m[94m---------[0m [1m[33m^^^[0m
+   [1m[94m|[0m                   [1m[94m|[0m
+   [1m[94m|[0m                   [1m[94mfield in this struct[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: consider removing this field
+   [1m[94m= [0m[1mnote[0m: `Timestamp` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/embedded_file_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) picture_container: Option<ExGuid>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) is_layout_size_set_by_user: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) text: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) text_language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m26[0m [1m[94m|[0m     pub(crate) layout_alignment_in_parent: Option<LayoutAlignment>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) layout_alignment_self: Option<LayoutAlignment>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) source_path: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) file_type: FileType,
+[1m[94m32[0m [1m[94m|[0m     pub(crate) picture_width: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) picture_height: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) recording_duration: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `last_modified`, `is_layout_size_set_by_user`, and `language_code` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/image_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m22[0m [1m[94m|[0m     pub(crate) is_layout_size_set_by_user: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `created_at` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/note_tag_container.rs:26:16
+   [1m[94m|[0m
+[1m[94m24[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) definition: Option<ExGuid>,
+[1m[94m26[0m [1m[94m|[0m     pub(crate) created_at: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `last_modified` and `language_code` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/number_list_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_element_node.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) created_at: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) author_original: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) author_most_recent: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+[1m[94m26[0m [1m[94m|[0m     pub(crate) is_deletable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) is_selectable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m28[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_group.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/outline_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) layout_tight_alignment: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) is_deletable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m34[0m [1m[94m|[0m     pub(crate) is_title_date: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m35[0m [1m[94m|[0m     pub(crate) is_selectable: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m36[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) is_read_only: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) descendants_cannot_be_moved: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m39[0m [1m[94m|[0m     pub(crate) tight_layout: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `entity_guid`, `cached_title`, `schema_revision_in_order_to_read`, `schema_revision_in_order_to_write`, `created_at`, and `is_deleted` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_metadata.rs:15:16
+   [1m[94m|[0m
+[1m[94m14[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m15[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) cached_title: String,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_read: Option<u32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_write: Option<u32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) page_level: i32,
+[1m[94m20[0m [1m[94m|[0m     pub(crate) created_at: Timestamp,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m21[0m [1m[94m|[0m     pub(crate) is_deleted: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) cached_title: Option<String>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m23[0m [1m[94m|[0m     pub(crate) orientation_portrait: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m24[0m [1m[94m|[0m     pub(crate) page_width: Option<f32>,  // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m25[0m [1m[94m|[0m     pub(crate) page_height: Option<f32>, // FIXME: Force this?
+[1m[94m26[0m [1m[94m|[0m     pub(crate) page_margin_origin_x: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m27[0m [1m[94m|[0m     pub(crate) page_margin_origin_y: Option<f32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m28[0m [1m[94m|[0m     pub(crate) page_margin_left: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^[0m
+[1m[94m29[0m [1m[94m|[0m     pub(crate) page_margin_right: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) page_margin_top: Option<f32>,  // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) page_margin_bottom: Option<f32>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) page_size: PageSize,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `entity_guid`, `page_metadata`, and `created_at` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/page_series_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) page_spaces: Vec<CellId>,
+[1m[94m21[0m [1m[94m|[0m     pub(crate) page_metadata: Vec<ExGuid>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m22[0m [1m[94m|[0m     pub(crate) created_at: Option<Timestamp>, // FIXME: Force this?
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `hyperlink_protected` and `hidden` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/paragraph_style_object.rs:37:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m...[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) hyperlink_protected: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m38[0m [1m[94m|[0m     pub(crate) hidden: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: multiple fields are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/rich_text_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified_time: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+[1m[94m20[0m [1m[94m|[0m     pub(crate) tight_layout: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m30[0m [1m[94m|[0m     pub(crate) is_title_time: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) is_boiler_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^[0m
+[1m[94m32[0m [1m[94m|[0m     pub(crate) is_title_date: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m33[0m [1m[94m|[0m     pub(crate) is_title_text: bool,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m36[0m [1m[94m|[0m     pub(crate) language_code: Option<u32>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m37[0m [1m[94m|[0m     pub(crate) rtl: bool,
+   [1m[94m|[0m                [1m[33m^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `schema_revision_in_order_to_read` and `schema_revision_in_order_to_write` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/section_metadata_node.rs:14:16
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m14[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_read: u32,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m15[0m [1m[94m|[0m     pub(crate) schema_revision_in_order_to_write: u32,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `context_id`, `entity_guid`, and `created_at` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/section_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfields in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) context_id: ExGuid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) entity_guid: Guid,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) page_series: Vec<ExGuid>,
+[1m[94m20[0m [1m[94m|[0m     pub(crate) created_at: Timestamp,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_cell_node.rs:18:16
+   [1m[94m|[0m
+[1m[94m17[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m18[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_node.rs:19:16
+   [1m[94m|[0m
+[1m[94m18[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m19[0m [1m[94m|[0m     pub(crate) last_modified: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/table_row_node.rs:16:16
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     pub(crate) last_modified: Option<Time>,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `last_modified_time` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/one/property_set/title_node.rs:17:16
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m pub(crate) struct Data {
+   [1m[94m|[0m                   [1m[94m----[0m [1m[94mfield in this struct[0m
+[1m[94m17[0m [1m[94m|[0m     pub(crate) last_modified_time: Time,
+   [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `Data` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `header` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:25:5
+   [1m[94m|[0m
+[1m[94m23[0m [1m[94m|[0m pub(crate) struct OneStore<'a> {
+   [1m[94m|[0m                   [1m[94m--------[0m [1m[94mfield in this struct[0m
+[1m[94m24[0m [1m[94m|[0m     schema: Guid,
+[1m[94m25[0m [1m[94m|[0m     header: StoreHeader,
+   [1m[94m|[0m     [1m[33m^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `OneStore` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `file_identity`, `ancestor_identity`, `last_code_version_that_wrote_to_it`, and `file_name_crc` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/header.rs:16:5
+   [1m[94m|[0m
+[1m[94m15[0m [1m[94m|[0m pub(crate) struct StoreHeader {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfields in this struct[0m
+[1m[94m16[0m [1m[94m|[0m     file_identity: Guid,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^[0m
+[1m[94m17[0m [1m[94m|[0m     ancestor_identity: Guid,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^[0m
+[1m[94m18[0m [1m[94m|[0m     last_code_version_that_wrote_to_it: Option<u32>,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[94m19[0m [1m[94m|[0m     file_name_crc: u32,
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `StoreHeader` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: fields `id` and `context` are never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/object_space.rs:24:5
+   [1m[94m|[0m
+[1m[94m23[0m [1m[94m|[0m pub(crate) struct ObjectSpace<'a> {
+   [1m[94m|[0m                   [1m[94m-----------[0m [1m[94mfields in this struct[0m
+[1m[94m24[0m [1m[94m|[0m     id: ExGuid,
+   [1m[94m|[0m     [1m[33m^^[0m
+[1m[94m25[0m [1m[94m|[0m     context: ExGuid,
+   [1m[94m|[0m     [1m[33m^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ObjectSpace` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+[1m[33mwarning[0m[1m: field `0` is never read[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/types/property.rs:21:16
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m     ContextIds(u32),
+   [1m[94m|[0m     [1m[94m----------[0m [1m[33m^^^[0m
+   [1m[94m|[0m     [1m[94m|[0m
+   [1m[94m|[0m     [1m[94mfield in this variant[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `PropertyValue` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+[1m[96mhelp[0m: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   [1m[94m|[0m
+[1m[94m21[0m [91m- [0m    ContextIds([91mu32[0m),
+[1m[94m21[0m [92m+ [0m    ContextIds([92m()[0m),
+   [1m[94m|[0m
+
+[1m[33mwarning[0m[1m: associated function `parse` is never used[0m
+   [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/types/property.rs:115:19
+    [1m[94m|[0m
+[1m[94m 26[0m [1m[94m|[0m impl PropertyValue {
+    [1m[94m|[0m [1m[94m------------------[0m [1m[94massociated function in this implementation[0m
+[1m[94m...[0m
+[1m[94m115[0m [1m[94m|[0m     pub(crate) fn parse(property_id: PropertyId, reader: Reader) -> Result<PropertyValue> {
+    [1m[94m|[0m                   [1m[33m^^^^^[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's named elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:35:46
+   [1m[94m|[0m
+[1m[94m35[0m [1m[94m|[0m     pub(crate) fn data_root(&'a self) -> &'a ObjectSpace {
+   [1m[94m|[0m                              [1m[94m--[0m           [1m[94m--[0m [1m[33m^^^^^^^^^^^[0m [1m[33mthe same lifetime is hidden here[0m
+   [1m[94m|[0m                              [1m[94m|[0m            [1m[94m|[0m
+   [1m[94m|[0m                              [1m[94m|[0m            [1m[94mthe same lifetime is named here[0m
+   [1m[94m|[0m                              [1m[94mthe lifetime is named here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   [1m[94m= [0m[1mnote[0m: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+[1m[96mhelp[0m: consistently use `'a`
+   [1m[94m|[0m
+[1m[94m35[0m [1m[94m| [0m    pub(crate) fn data_root(&'a self) -> &'a ObjectSpace[92m<'a>[0m {
+   [1m[94m|[0m                                                         [92m++++[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's elided elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/mod.rs:44:36
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m|[0m pub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore> {
+   [1m[94m|[0m                                    [1m[33m^^^^^^^^^^^^^^^^^^[0m            [1m[33m^^^^^^^^[0m [1m[33mthe same lifetime is hidden here[0m
+   [1m[94m|[0m                                    [1m[33m|[0m
+   [1m[94m|[0m                                    [1m[33mthe lifetime is elided here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+[1m[96mhelp[0m: use `'_` for type paths
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m| [0mpub(crate) fn parse_store(package: &OneStorePackaging) -> Result<OneStore[92m<'_>[0m> {
+   [1m[94m|[0m                                                                          [92m++++[0m
+
+[1m[33mwarning[0m[1m: hiding a lifetime that's elided elsewhere is confusing[0m
+  [1m[94m--> [0mlibclamav_rust/onenote_parser/src/onestore/object_space.rs:31:30
+   [1m[94m|[0m
+[1m[94m31[0m [1m[94m|[0m     pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object> {
+   [1m[94m|[0m                              [1m[33m^^^^^[0m                        [1m[33m^^^^^^^[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33m||[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33m|the same lifetime is hidden here[0m
+   [1m[94m|[0m                              [1m[33m|[0m                            [1m[33mthe same lifetime is elided here[0m
+   [1m[94m|[0m                              [1m[33mthe lifetime is elided here[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+[1m[96mhelp[0m: use `'_` for type paths
+   [1m[94m|[0m
+[1m[94m31[0m [1m[94m| [0m    pub(crate) fn get_object(&self, id: ExGuid) -> Option<&Object[92m<'_>[0m> {
+   [1m[94m|[0m                                                                  [92m++++[0m
+
+[1m[92m   Compiling[0m tempfile v3.23.0
+[1m[92m   Compiling[0m tar v0.4.46
+[1m[92m   Compiling[0m image v0.25.9
+[1m[33mwarning[0m: `onenote_parser` (lib) generated 39 warnings (run `cargo fix --lib -p onenote_parser` to apply 4 suggestions)
+[1m[92m   Compiling[0m clamav_rust v0.0.1 (/workspace/source/libclamav_rust)
+[1m[92m   Compiling[0m rustdct v0.7.1
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m sha1 v0.10.6
+[1m[92m   Compiling[0m bzip2-rs v0.1.2
+[1m[92m   Compiling[0m delharc v0.6.1 (/workspace/source/libclamav_rust/delharc)
+[1m[92m   Compiling[0m byteorder v1.5.0
+[1m[92m   Compiling[0m unicode-segmentation v1.12.0
+[1m[92m   Compiling[0m hex-literal v0.4.1
+[1m[92m   Compiling[0m md5 v0.7.0
+[1m[92m   Compiling[0m base64 v0.21.7
+[1m[33mwarning[0m[1m: use of deprecated method `openssl::asn1::Asn1StringRef::as_utf8`: truncates at the first interior NUL byte; use `to_string` instead[0m
+   [1m[94m--> [0mlibclamav_rust/src/codesign.rs:664:50
+    [1m[94m|[0m
+[1m[94m664[0m [1m[94m|[0m         .and_then(|name_entry| name_entry.data().as_utf8().ok())
+    [1m[94m|[0m                                                  [1m[33m^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(deprecated)]` on by default
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:328:18
+    [1m[94m|[0m
+[1m[94m328[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:353:18
+    [1m[94m|[0m
+[1m[94m353[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:379:18
+    [1m[94m|[0m
+[1m[94m379[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:393:18
+    [1m[94m|[0m
+[1m[94m393[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:421:18
+    [1m[94m|[0m
+[1m[94m421[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:435:18
+    [1m[94m|[0m
+[1m[94m435[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:463:18
+    [1m[94m|[0m
+[1m[94m463[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: use of deprecated method `sha2::digest::generic_array::GenericArray::<T, N>::as_slice`: please upgrade to generic-array 1.x[0m
+   [1m[94m--> [0mlibclamav_rust/src/css_image_extract.rs:477:18
+    [1m[94m|[0m
+[1m[94m477[0m [1m[94m|[0m             hash.as_slice(),
+    [1m[94m|[0m                  [1m[33m^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: calls to `std::str::from_utf8` with an invalid literal always return an error[0m
+   [1m[94m--> [0mlibclamav_rust/src/ffi_util.rs:294:25
+    [1m[94m|[0m
+[1m[94m294[0m [1m[94m|[0m         if let Err(e) = std::str::from_utf8(b"\x80") {
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^^^^^^^^^^^^[0m[1m[94m-------[0m[1m[33m^[0m
+    [1m[94m|[0m                                             [1m[94m|[0m
+    [1m[94m|[0m                                             [1m[94mthe literal was valid UTF-8 up to the 0 bytes[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(invalid_from_utf8)]` on by default
+
+[1m[33mwarning[0m: `clamav_rust` (lib test) generated 10 warnings
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 46s
+[1m[92m     Running[0m unittests src/lib.rs (/workspace/builds/c-asan-ubsan/x86_64-unknown-linux-gnu/release/deps/clamav_rust-02f7e27f05627ab1)
+
+running 161 tests
+test alz::tests::alz_crc32_matches_known_payload ... ok
+test alz::tests::bzip2_complete_stream_consumes_exact_extent ... ok
+test alz::tests::deflate_error_preserves_output_produced_before_error ... ok
+test alz::tests::bzip2_trailing_compressed_bytes_are_rejected_after_scan ... ok
+test alz::tests::bzip2_error_preserves_output_produced_before_error ... ok
+test alz::tests::deflate_limit_uses_decompressed_size_not_header ... ok
+test alz::tests::deflate_output_size_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::directory_payload_is_fail_visible_after_metadata ... ok
+test alz::tests::exhausted_total_limit_does_not_record_unsupported_method ... ok
+test alz::tests::exhausted_total_limit_skips_later_extraction ... ok
+test alz::tests::exhausted_total_limit_uses_stored_size_for_nocomp ... ok
+test alz::tests::deflate_trailing_compressed_bytes_are_rejected_after_scan ... ok
+test alz::tests::extraction_error_does_not_stop_later_entries ... ok
+test alz::tests::invalid_payload_bounds_reports_metadata_before_parse_error ... ok
+test alz::tests::later_parse_error_preserves_earlier_extracted_entries ... ok
+test alz::tests::exhausted_total_limit_records_compressed_entry_with_zero_declared_size ... ok
+test alz::tests::metadata_file_positions_are_one_based_and_include_skipped_entries ... ok
+test alz::tests::queued_file_limit_allows_tiny_current_member ... ok
+test alz::tests::queued_file_limit_ignores_unsupported_entries ... ok
+test alz::tests::queued_file_limit_ignores_tiny_members ... ok
+test alz::tests::queued_file_limit_skips_later_extraction ... ok
+test alz::tests::queued_file_limit_does_not_trust_compressed_tiny_hint ... ok
+test alz::tests::queued_file_limit_stops_before_later_invalid_payload_bounds ... ok
+test alz::tests::reader_stream_path_preserves_member_output ... ok
+test alz::tests::reader_stream_path_requires_end_marker ... ok
+test alz::tests::reader_stream_preserves_in_range_header_read_failure ... ok
+test alz::tests::reader_stream_preserves_in_range_member_read_failure ... ok
+test alz::tests::stop_decision_preserves_earlier_extracted_entries ... ok
+test alz::tests::stop_decision_runs_for_directory_entries ... ok
+test alz::tests::stop_decision_stops_archive_traversal ... ok
+test alz::tests::stored_crc_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::stored_output_size_mismatch_is_rejected_after_scanning_partial ... ok
+test alz::tests::successful_empty_member_does_not_double_count_previous_output ... ok
+test alz::tests::tiny_stored_file_bypasses_partial_size_budget ... ok
+test alz::tests::total_limit_does_not_set_per_file_limit ... ok
+test alz::tests::total_limit_ignores_tiny_members ... ok
+test alz::tests::total_limit_skips_extraction_when_remaining_budget_is_tiny ... ok
+test alz::tests::total_limit_uses_checked_remaining_budget ... ok
+test alz::tests::trailing_bytes_after_end_marker_are_fail_visible ... ok
+test alz::tests::unsupported_method_with_invalid_payload_bounds_reports_parse_error ... ok
+test alz::tests::unsupported_method_is_recorded_for_scanner_admission ... ok
+test alz::tests::zero_compressed_deflate_member_is_parse_error ... ok
+test alz::tests::zero_compressed_nonzero_declared_size_is_parse_error ... ok
+test alz::tests::total_limit_records_compressed_entry_when_remaining_budget_is_tiny ... ok
+test cdiff::tests::cdiff_ffi_rejects_a_null_verifier ... ok
+test cdiff::tests::add_delete_exchange ... ok
+test cdiff::tests::delete_first_line ... ok
+test cdiff::tests::delete_last_line ... ok
+test cdiff::tests::delete_line_not_match ... ok
+test cdiff::tests::delete_out_of_bounds ... ok
+test cdiff::tests::exchange_first_line ... ok
+test cdiff::tests::exchange_out_of_bounds ... ok
+test cdiff::tests::delete_second_line ... ok
+test cdiff::tests::exchange_last_line ... ok
+test cdiff::tests::hash_reader_matches_sha256_without_whole_input_storage ... ok
+test cdiff::tests::get_hash_rejects_a_length_past_eof ... ok
+test cdiff::tests::malformed_command_remainder_is_fail_visible ... ok
+test cdiff::tests::exchange_second_line ... ok
+test cdiff::tests::parse_move_fail_eof ... ok
+test cdiff::tests::parse_move_fail_int ... ok
+test cdiff::tests::process_lines_rejects_declared_body_size_mismatch ... ok
+test cdiff::tests::parse_move_works ... ok
+test cdiff::tests::script2cdiff_missing_hyphen ... ok
+test cdiff::tests::read_size_accepts_a_short_valid_header ... ok
+test cdiff::tests::move_db ... ok
+test cdiff::tests::signature_footer_offset_rejects_a_short_file ... ok
+test codesign::tests::bounded_file_rejects_individual_allocation_overflow ... ok
+test codesign::tests::verifier_new_rejects_null_error_output ... ok
+test css_image_extract::tests::extract_data_image_gif ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_in_quotes ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_in_quotes_2 ... ok
+test codesign::tests::malformed_signature_header_is_fail_visible ... ok
+test ctx::tests::current_fmap_rejects_missing_recursion_stack ... ok
+test css_image_extract::tests::extract_data_image_gif_and_png_invalid_type ... ok
+test css_image_extract::tests::extract_data_image_gif_in_quotes ... ok
+test ctx::tests::current_fmap_rejects_recursion_level_outside_stack ... ok
+test cvd::tests::ffi_null_arguments_are_fail_visible ... ok
+test cvd::tests::cvd_open_null_path_populates_error_output ... ok
+test cvd::tests::time_getter_handles_pre_epoch_value ... ok
+test cvd::tests::from_file_rejects_creation_time_overflow ... ok
+test evidence::tests::evidence_queries_reject_null_handles ... ok
+test evidence::tests::evidence_mutations_reject_null_handles_with_errors ... ok
+test ffi_layout_tests::widened_matcher_ffi_layout_matches_c ... ok
+test ffi_layout_tests::scan_context_ffi_layout_matches_c ... ok
+test cvd::tests::unpack_to_propagates_archive_entry_failures ... ok
+test ffi_util::tests::basic ... ok
+test ffi_util::tests::size ... ok
+test fmap::tests::need_failure_is_reported_as_a_read_failure ... ok
+test fmap::tests::need_off_rejects_out_of_bounds_before_callback ... ok
+test fmap::tests::reader_copies_bounded_windows_and_releases_each_window ... ok
+test fmap::tests::reader_in_range_callback_failure_is_distinct_from_eof ... ok
+test fmap::tests::reader_never_requests_more_than_the_destination_buffer ... ok
+test fmap::tests::reader_rejects_negative_seek_without_changing_position ... ok
+test fmap::tests::reader_seek_end_uses_checked_map_length ... ok
+test fmap::tests::whole_input_rejects_oversized_maps_before_residency_request ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_invalid_image_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_null_error_output ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_accepts_valid_image ... ok
+test fuzzy_hash::tests::fuzzy_hash_calculation_rejects_short_output_before_decoding ... ok
+test fuzzy_hash::tests::fuzzy_hash_check_rejects_null_matcher_data ... ok
+test fuzzy_hash::tests::fuzzy_hash_load_rejects_null_map_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_check_rejects_null_state ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_loads_and_finds_exact_image_hashes ... ok
+test fuzzy_hash::tests::fuzzy_hash_load_rejects_null_signature_with_error ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_loads_multiple_metadata_records_for_one_hash ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_matches_within_declared_hamming_distance ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_rejects_distance_above_hash_width ... ok
+test fuzzy_hash::tests::fuzzy_hash_map_rejects_extra_signature_fields ... ok
+test fuzzy_hash::tests::fuzzy_hash_reader_rejects_null_scan_context_with_null_argument_status ... ok
+test logging::tests::log_messages_with_nul_are_sanitized ... ok
+LibClamAV info: darkness
+LibClamAV Warning: my old
+LibClamAV Error: friend.
+test logging::tests::parse_move_works ... ok
+test onenote::tests::from_bytes_rejects_modern_parse_failure_without_legacy_record ... ok
+test onenote::tests::from_bytes_rejects_truncated_legacy_attachment ... ok
+test onenote::tests::legacy_iterator_checked_payload_range ... ok
+test onenote::tests::legacy_reader_contains_source_reader_panics_and_aborts_sink ... ok
+test onenote::tests::legacy_reader_aborts_after_sink_begin_failure ... ok
+test onenote::tests::legacy_reader_aborts_after_sink_failure ... ok
+test onenote::tests::legacy_reader_does_not_scan_beyond_declared_length ... ok
+test onenote::tests::legacy_reader_handles_short_source_reads ... ok
+test onenote::tests::legacy_reader_preserves_source_read_failure ... ok
+test onenote::tests::legacy_reader_rejects_declared_length_before_fixed_prefix ... ok
+test onenote::tests::legacy_reader_rejects_eof_before_declared_file_length ... ok
+test onenote::tests::legacy_reader_retries_interrupted_reads ... ok
+test onenote::tests::legacy_reader_finds_marker_across_scan_window_boundary ... ok
+test onenote::tests::legacy_scan_borrows_attachment_bytes ... ok
+test onenote::tests::legacy_reader_finds_marker_after_scan_window ... ok
+test onenote::tests::legacy_scan_rejects_truncated_attachment ... ok
+test onenote::tests::modern_reader_contains_source_reader_panics ... ok
+test onenote::tests::only_format_and_parse_failures_enter_legacy_fallback ... ok
+test onenote::tests::resource_failures_never_enter_legacy_fallback ... ok
+test onenote::tests::scan_bytes_rejects_modern_parse_failure_without_legacy_record ... ok
+test scanners::tests::alz_metadata_directory_limit_hard_failure_stops_with_terminal_status ... ok
+test scanners::tests::alz_metadata_directory_limit_success_continues ... ok
+test scanners::tests::alz_metadata_limit_failure_is_fail_visible ... ok
+test scanners::tests::alz_metadata_limit_hard_failure_stops_with_terminal_status ... ok
+test scanners::tests::alz_metadata_limit_success_continues ... ok
+test scanners::tests::alz_metadata_scan_hard_error_stops ... ok
+test scanners::tests::alz_metadata_scan_format_error_stops ... ok
+test scanners::tests::alz_metadata_scan_virus_stops ... ok
+test scanners::tests::alz_metadata_scan_success_continues ... ok
+test scanners::tests::alz_metadata_size_rejects_platform_overflow ... ok
+test scanners::tests::lha_member_range_rejects_truncation_and_overflow ... ok
+test scanners::tests::lha_output_chunk_rejects_decoder_overflow ... ok
+test scanners::tests::lha_pathname_admission_rejects_expansion_overflow ... ok
+test scanners::tests::onenote_fallback_is_limited_to_shared_magic_format_failures ... ok
+test scanners::tests::rust_context_error_status_preserves_failure_class ... ok
+test scanners::tests::rust_fmap_callback_failure_status_is_preserved ... ok
+test scanners::tests::rust_parser_status_reconciles_sticky_clean_completion ... ok
+test scanners::tests::rust_reader_timeout_status_is_preserved ... ok
+test scanners::tests::rust_spool_cleanup_status_is_fail_visible ... ok
+test scanners::tests::rust_spool_write_retries_interrupted_syscalls ... ok
+test scanners::tests::temp_spool_cleanup_reports_path_inspection_failure ... ok
+test sys::fmap_layout_tests::cl_fmap_layout_matches_c_contract ... ok
+test scanners::tests::temp_spool_cleanup_rejects_replaced_path ... ok
+test util::tests::archive_metadata_filepos_rejects_narrowing ... ok
+LibClamAV Warning: err is NULL
+test util::tests::glob_null_error_output_is_fail_visible ... ok
+test util::tests::glob_pattern_errors_are_fail_visible ... ok
+LibClamAV Warning: path is NULL
+LibClamAV Warning: err is NULL
+test util::tests::mkdir_null_error_output_is_fail_visible ... ok
+test util::tests::mkdir_null_path_is_fail_visible ... ok
+test onenote::tests::legacy_reader_streams_attachment_chunks ... ok
+test cdiff::tests::process_lines_rejects_overlong_command_line ... ok
+
+test result: ok. 161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+<end of output>
+Test time = 107.18 sec
+----------------------------------------------------------
+Test Passed.
+"libclamav_rust" end time: Oct 11 15:20 UTC
+"libclamav_rust" time elapsed: 00:01:47
+----------------------------------------------------------
+
+29/32 Testing: clamscan
+29/32 Test: clamscan
+Command: "/usr/bin/pytest" "-v" "clamscan"
+Directory: /workspace/source/unit_tests
+"clamscan" start time: Oct 11 15:20 UTC
+Output:
+----------------------------------------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-7.2.1, pluggy-1.0.0+repack -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /workspace/source/unit_tests
+collecting ... collected 127 items
+
+clamscan/_basic_test.py::TC::test_00_version PASSED                      [  0%]
+clamscan/_basic_test.py::TC::test_01_all_testfiles PASSED                [  1%]
+clamscan/_basic_test.py::TC::test_02_all_testfiles_ign2 PASSED           [  2%]
+clamscan/allmatch_test.py::TC::test_exe_imphash_plus_zipsfx PASSED       [  3%]
+clamscan/allmatch_test.py::TC::test_exe_pattern_plus_zipsfx PASSED       [  3%]
+clamscan/allmatch_test.py::TC::test_many_sigs PASSED                     [  4%]
+clamscan/allmatch_test.py::TC::test_many_sigs_no_allmatch PASSED         [  5%]
+clamscan/allmatch_test.py::TC::test_pe_allmatch PASSED                   [  6%]
+clamscan/allmatch_test.py::TC::test_regression_cbc_and_ndb PASSED        [  7%]
+clamscan/allmatch_test.py::TC::test_regression_imphash_nosize PASSED     [  7%]
+clamscan/allmatch_test.py::TC::test_txt_plus_clam_zipsfx PASSED          [  8%]
+clamscan/allmatch_test.py::TC::test_zip_all_files PASSED                 [  9%]
+clamscan/allmatch_test.py::TC::test_zip_missing_centrals PASSED          [ 10%]
+clamscan/allmatch_test.py::TC::test_zip_no_central_directory PASSED      [ 11%]
+clamscan/allmatch_test.py::TC::test_zip_plus_zip PASSED                  [ 11%]
+clamscan/alz_test.py::TC::test_bzip2 PASSED                              [ 12%]
+clamscan/alz_test.py::TC::test_bzip2_with_binary PASSED                  [ 13%]
+clamscan/alz_test.py::TC::test_deflate PASSED                            [ 14%]
+clamscan/alz_test.py::TC::test_deflate_limit_uses_decompressed_size PASSED [ 14%]
+clamscan/alz_test.py::TC::test_encrypted_metadata_matches_before_extraction_skip PASSED [ 15%]
+clamscan/alz_test.py::TC::test_extraction_error_does_not_abort_archive_scan PASSED [ 16%]
+clamscan/alz_test.py::TC::test_inflated_header_size_does_not_skip_extraction PASSED [ 17%]
+clamscan/alz_test.py::TC::test_later_parse_error_does_not_skip_earlier_member_scan PASSED [ 18%]
+clamscan/alz_test.py::TC::test_metadata_filepos_counts_skipped_entries_from_one PASSED [ 18%]
+clamscan/alz_test.py::TC::test_total_limit_does_not_report_max_file_size PASSED [ 19%]
+clamscan/alz_test.py::TC::test_uncompressed PASSED                       [ 20%]
+clamscan/alz_test.py::TC::test_uncompressed_with_binary PASSED           [ 21%]
+clamscan/assorted_test.py::TC::test_00_version PASSED                    [ 22%]
+clamscan/assorted_test.py::TC::test_cvdload_no_sign_fips_limits PASSED   [ 22%]
+clamscan/assorted_test.py::TC::test_iso_missing_joliet PASSED            [ 23%]
+clamscan/assorted_test.py::TC::test_onenote_disabled PASSED              [ 24%]
+clamscan/assorted_test.py::TC::test_pe_cert_block PASSED                 [ 25%]
+clamscan/assorted_test.py::TC::test_pe_cert_trust PASSED                 [ 25%]
+clamscan/assorted_test.py::TC::test_pe_cert_trust_archive PASSED         [ 26%]
+clamscan/assorted_test.py::TC::test_split_zip PASSED                     [ 27%]
+clamscan/assorted_test.py::TC::test_weak_indicator_icon PASSED           [ 28%]
+clamscan/bytecode_test.py::TC::test_pdf_hook PASSED                      [ 29%]
+clamscan/container_sigs_test.py::TC::test_clamscan_container_cache PASSED [ 29%]
+clamscan/container_sigs_test.py::TC::test_container PASSED               [ 30%]
+clamscan/container_sigs_test.py::TC::test_intermediates PASSED           [ 31%]
+clamscan/container_sigs_test.py::TC::test_intermediates_cache PASSED     [ 32%]
+clamscan/embedded_files_test.py::TC::test_embedded_arjs PASSED           [ 33%]
+clamscan/embedded_files_test.py::TC::test_embedded_cabs PASSED           [ 33%]
+clamscan/embedded_files_test.py::TC::test_embedded_exes PASSED           [ 34%]
+clamscan/embedded_files_test.py::TC::test_embedded_zips PASSED           [ 35%]
+clamscan/fp_check_test.py::TC::test_alerts_on_normalized PASSED          [ 36%]
+clamscan/fp_check_test.py::TC::test_alerts_on_zip PASSED                 [ 37%]
+clamscan/fp_check_test.py::TC::test_fp_for_nonnormalized PASSED          [ 37%]
+clamscan/fp_check_test.py::TC::test_fp_for_nonnormalized_wild PASSED     [ 38%]
+clamscan/fp_check_test.py::TC::test_fp_for_normalized PASSED             [ 39%]
+clamscan/fp_check_test.py::TC::test_fp_for_normalized_fips_md5 PASSED    [ 40%]
+clamscan/fp_check_test.py::TC::test_fp_for_normalized_fips_sha1 PASSED   [ 40%]
+clamscan/fp_check_test.py::TC::test_fp_for_normalized_wild PASSED        [ 41%]
+clamscan/fp_check_test.py::TC::test_fp_for_zipped_file PASSED            [ 42%]
+clamscan/fp_check_test.py::TC::test_fp_for_zipped_file_wild PASSED       [ 43%]
+clamscan/fuzzy_img_hash_test.py::TC::test_sigs_bad_algorithm PASSED      [ 44%]
+clamscan/fuzzy_img_hash_test.py::TC::test_sigs_bad_hash PASSED           [ 44%]
+clamscan/fuzzy_img_hash_test.py::TC::test_sigs_good_allmatch PASSED      [ 45%]
+clamscan/fuzzy_img_hash_test.py::TC::test_sigs_hamming_distance PASSED   [ 46%]
+clamscan/hash_and_file_type_test.py::TC::test_file_type_hint PASSED      [ 47%]
+clamscan/hash_and_file_type_test.py::TC::test_hash_hint PASSED           [ 48%]
+clamscan/hash_and_file_type_test.py::TC::test_log_hash PASSED            [ 48%]
+clamscan/heuristics_test.py::TC::test_allmatch PASSED                    [ 49%]
+clamscan/heuristics_test.py::TC::test_allmatch_precedence PASSED         [ 50%]
+clamscan/heuristics_test.py::TC::test_hidden_by_strong_indicator PASSED  [ 51%]
+clamscan/heuristics_test.py::TC::test_only_heur PASSED                   [ 51%]
+clamscan/heuristics_test.py::TC::test_precedence PASSED                  [ 52%]
+clamscan/ignored_type_test.py::TC::test_ignored_type_preserves_raw_matching_and_fail_visible_status PASSED [ 53%]
+clamscan/image_extraction_test.py::TC::test_HTML_style_with_detection PASSED [ 54%]
+clamscan/image_extraction_test.py::TC::test_xls_jpeg_png PASSED          [ 55%]
+clamscan/image_extraction_test.py::TC::test_xls_with_detection PASSED    [ 55%]
+clamscan/installshield_test.py::TC::test_known_filename_layout_flags_are_accepted PASSED [ 56%]
+clamscan/lzh_lha_archive_test.py::TC::test_good_archives PASSED          [ 57%]
+clamscan/match_offsets_test.py::TC::test_LDB_VI PASSED                   [ 58%]
+clamscan/match_offsets_test.py::TC::test_yara_at_offset PASSED           [ 59%]
+clamscan/match_offsets_test.py::TC::test_yara_in_range PASSED            [ 59%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_doc PASSED                [ 60%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_doc_metadata PASSED       [ 61%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_docx PASSED               [ 62%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_docx_metadata PASSED      [ 62%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_dot PASSED                [ 63%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_dot_metadata PASSED       [ 64%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_ppsx PASSED               [ 65%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_ppsx_metadata PASSED      [ 66%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_pptx PASSED               [ 66%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_pptx_metadata PASSED      [ 67%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_xls PASSED                [ 68%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_xls_metadata PASSED       [ 69%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_xlsx PASSED               [ 70%]
+clamscan/ole2_encryption_test.py::TC::test_FAT_xlsx_metadata PASSED      [ 70%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_doc PASSED         [ 71%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_doc_metadata PASSED [ 72%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_docx PASSED        [ 73%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_docx_metadata PASSED [ 74%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_dot PASSED         [ 74%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_dot_metadata PASSED [ 75%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_ppsx PASSED        [ 76%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_ppsx_metadata PASSED [ 77%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_pptx PASSED        [ 77%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_pptx_metadata PASSED [ 78%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_xls PASSED         [ 79%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_xls_metadata PASSED [ 80%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_xlsx PASSED        [ 81%]
+clamscan/ole2_encryption_test.py::TC::test_ministream_xlsx_metadata PASSED [ 81%]
+clamscan/phishing_test.py::TC::test_not_enabled PASSED                   [ 82%]
+clamscan/phishing_test.py::TC::test_ssl_and_cloak PASSED                 [ 83%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_copy_allows_search_only_destination_dir PASSED [ 84%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_copy_does_not_act_on_replaced_source_link PASSED [ 85%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_copy_preserves_xattr SKIPPED [ 85%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_copy_uses_real_source_path_for_symlink_source PASSED [ 86%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_directory_replacement_does_not_redirect_copy_target PASSED [ 87%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_directory_replacement_does_not_redirect_move_target PASSED [ 88%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_move_allows_search_only_destination_dir PASSED [ 88%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_move_does_not_act_on_replaced_source_link PASSED [ 89%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_move_uses_real_source_path_for_symlink_source PASSED [ 90%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_remove_does_not_act_on_replaced_source_link PASSED [ 91%]
+clamscan/quarantine_toctou_test.py::TC::test_quarantine_remove_uses_real_source_path_for_symlink_source PASSED [ 92%]
+clamscan/r09_parser_policy_test.py::TC::test_recognized_parser_failures_keep_raw_detection_precedence PASSED [ 92%]
+clamscan/rar_backend_test.py::TC::test_rar_and_rarsfx_extract_nested_member PASSED [ 93%]
+clamscan/regex_test.py::TC::test_ldb_multi_pcre PASSED                   [ 94%]
+clamscan/regex_test.py::TC::test_ldb_offset_pcre PASSED                  [ 95%]
+clamscan/regex_test.py::TC::test_pcre_flag PASSED                        [ 96%]
+clamscan/regex_test.py::TC::test_slash_colon PASSED                      [ 96%]
+clamscan/regex_test.py::TC::test_yara PASSED                             [ 97%]
+clamscan/save_html_uris_test.py::TC::test_save_links PASSED              [ 98%]
+clamscan/save_pdf_uris_test.py::TC::test_out_of_order_links PASSED       [ 99%]
+clamscan/save_pdf_uris_test.py::TC::test_save_links PASSED               [100%]
+
+=============================== warnings summary ===============================
+../../../usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433
+  /usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/nodeids
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../../../usr/lib/python3/dist-packages/_pytest/stepwise.py:56
+  /usr/lib/python3/dist-packages/_pytest/stepwise.py:56: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/stepwise
+    session.config.cache.set(STEPWISE_CACHE_DIR, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 126 passed, 1 skipped, 2 warnings in 41.06s ==================
+<end of output>
+Test time =  41.88 sec
+----------------------------------------------------------
+Test Passed.
+"clamscan" end time: Oct 11 15:21 UTC
+"clamscan" time elapsed: 00:00:41
+----------------------------------------------------------
+
+30/32 Testing: clamd
+30/32 Test: clamd
+Command: "/usr/bin/pytest" "-v" "clamd_test.py"
+Directory: /workspace/source/unit_tests
+"clamd" start time: Oct 11 15:21 UTC
+Output:
+----------------------------------------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-7.2.1, pluggy-1.0.0+repack -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /workspace/source/unit_tests
+collecting ... collected 18 items
+
+clamd_test.py::TC::test_clamd_00_version PASSED                          [  5%]
+clamd_test.py::TC::test_clamd_01_ping_pong PASSED                        [ 11%]
+clamd_test.py::TC::test_clamd_02_clamdscan_version PASSED                [ 16%]
+clamd_test.py::TC::test_clamd_03_reload PASSED                           [ 22%]
+clamd_test.py::TC::test_clamd_04_all_testfiles PASSED                    [ 27%]
+clamd_test.py::TC::test_clamd_05_check_clamd PASSED                      [ 33%]
+clamd_test.py::TC::test_clamd_05a_quarantine_copy_uses_real_source_path PASSED [ 38%]
+clamd_test.py::TC::test_clamd_05b_quarantine_copy_modes_use_real_source_path PASSED [ 44%]
+clamd_test.py::TC::test_clamd_06_HeuristicScanPrecedence_off PASSED      [ 50%]
+clamd_test.py::TC::test_clamd_07_HeuristicScanPrecedence_on PASSED       [ 55%]
+clamd_test.py::TC::test_clamd_08_VirusEvent PASSED                       [ 61%]
+clamd_test.py::TC::test_clamd_09_clamdscan_ExcludePath PASSED            [ 66%]
+clamd_test.py::TC::test_clamd_10_allmatch_not_sticky PASSED              [ 72%]
+clamd_test.py::TC::test_clamd_11_alertexceedsmax_maxfilesize PASSED      [ 77%]
+clamd_test.py::TC::test_clamd_12_onenote_disabled PASSED                 [ 83%]
+clamd_test.py::TC::test_clamd_read_timeout_expires_at_deadline PASSED    [ 88%]
+clamd_test.py::TC::test_clamd_read_timeout_zero_waits_for_stream_data PASSED [ 94%]
+clamd_test.py::TC::test_clamd_read_timeout_zero_waits_for_stream_report_data PASSED [100%]
+
+=============================== warnings summary ===============================
+../../../usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433
+  /usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/nodeids
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../../../usr/lib/python3/dist-packages/_pytest/stepwise.py:56
+  /usr/lib/python3/dist-packages/_pytest/stepwise.py:56: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/stepwise
+    session.config.cache.set(STEPWISE_CACHE_DIR, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 18 passed, 2 warnings in 40.05s ========================
+<end of output>
+Test time =  40.85 sec
+----------------------------------------------------------
+Test Passed.
+"clamd" end time: Oct 11 15:22 UTC
+"clamd" time elapsed: 00:00:40
+----------------------------------------------------------
+
+31/32 Testing: freshclam
+31/32 Test: freshclam
+Command: "/usr/bin/pytest" "-v" "freshclam_test.py"
+Directory: /workspace/source/unit_tests
+"freshclam" start time: Oct 11 15:22 UTC
+Output:
+----------------------------------------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-7.2.1, pluggy-1.0.0+repack -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /workspace/source/unit_tests
+collecting ... collected 11 items
+
+freshclam_test.py::TC::test_freshclam_00_version PASSED                  [  9%]
+freshclam_test.py::TC::test_freshclam_01_file_copy PASSED                [ 18%]
+freshclam_test.py::TC::test_freshclam_02_http_403 PASSED                 [ 27%]
+freshclam_test.py::TC::test_freshclam_03_http_403_daemonized PASSED      [ 36%]
+freshclam_test.py::TC::test_freshclam_04_http_429 PASSED                 [ 45%]
+freshclam_test.py::TC::test_freshclam_05_cdiff_update PASSED             [ 54%]
+freshclam_test.py::TC::test_freshclam_05_cdiff_update_UNC SKIPPED (T...) [ 63%]
+freshclam_test.py::TC::test_freshclam_06_cdiff_partial_minus_1 PASSED    [ 72%]
+freshclam_test.py::TC::test_freshclam_07_cdiff_partial_minus_2 PASSED    [ 81%]
+freshclam_test.py::TC::test_freshclam_07_no_cdiff_out_of_date_cvd PASSED [ 90%]
+freshclam_test.py::TC::test_freshclam_08_cdiff_update_twice PASSED       [100%]
+
+=============================== warnings summary ===============================
+../../../usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433
+  /usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/nodeids
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../../../usr/lib/python3/dist-packages/_pytest/stepwise.py:56
+  /usr/lib/python3/dist-packages/_pytest/stepwise.py:56: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/stepwise
+    session.config.cache.set(STEPWISE_CACHE_DIR, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 10 passed, 1 skipped, 2 warnings in 3.77s ===================
+<end of output>
+Test time =   4.58 sec
+----------------------------------------------------------
+Test Passed.
+"freshclam" end time: Oct 11 15:22 UTC
+"freshclam" time elapsed: 00:00:04
+----------------------------------------------------------
+
+32/32 Testing: sigtool
+32/32 Test: sigtool
+Command: "/usr/bin/pytest" "-v" "sigtool_test.py"
+Directory: /workspace/source/unit_tests
+"sigtool" start time: Oct 11 15:22 UTC
+Output:
+----------------------------------------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-7.2.1, pluggy-1.0.0+repack -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /workspace/source/unit_tests
+collecting ... collected 8 items
+
+sigtool_test.py::TC::test_sigtool_00_version PASSED                      [ 12%]
+sigtool_test.py::TC::test_sigtool_01_run_cdiff PASSED                    [ 25%]
+sigtool_test.py::TC::test_sigtool_02_rust_logs_messages_work PASSED      [ 37%]
+sigtool_test.py::TC::test_sigtool_03_sign_and_verify PASSED              [ 50%]
+sigtool_test.py::TC::test_sigtool_04_diff PASSED                         [ 62%]
+sigtool_test.py::TC::test_sigtool_05_build PASSED                        [ 75%]
+sigtool_test.py::TC::test_sigtool_06_fuzzy_image_hash PASSED             [ 87%]
+sigtool_test.py::TC::test_sigtool_07_fuzzy_image_hash_has_no_whole_input_allocation PASSED [100%]
+
+=============================== warnings summary ===============================
+../../../usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433
+  /usr/lib/python3/dist-packages/_pytest/cacheprovider.py:433: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/nodeids
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../../../usr/lib/python3/dist-packages/_pytest/stepwise.py:56
+  /usr/lib/python3/dist-packages/_pytest/stepwise.py:56: PytestCacheWarning: could not create cache path /workspace/source/unit_tests/.pytest_cache/v/cache/stepwise
+    session.config.cache.set(STEPWISE_CACHE_DIR, [])
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 8 passed, 2 warnings in 2.13s =========================
+<end of output>
+Test time =   2.93 sec
+----------------------------------------------------------
+Test Passed.
+"sigtool" end time: Oct 11 15:22 UTC
+"sigtool" time elapsed: 00:00:02
+----------------------------------------------------------
+
+End testing: Oct 11 15:22 UTC
+
+largefile =  83.02 sec*proc
+
+release-controls =  83.02 sec*proc
+

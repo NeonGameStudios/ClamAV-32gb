@@ -1,0 +1,39 @@
+{
+  "record_type": "clamav32gb-pcre-execution-context-reconciliation",
+  "record_status": "continuation container ID reconciled from sidecar and Docker inspect; original context preserved unchanged",
+  "source_execution_context_sha256": "35a5b648a154f5bad6deee4bf49481110134196192329dc2a0fddcccdd5500db",
+  "reconciliation": {
+    "correction_reason": "The original continuation container_id was a noncanonical 48-character value with an omitted middle segment, not a valid prefix; the replacement is the full ID independently confirmed by the preserved sidecar and read-only Docker inspection.",
+    "changed_fields": [
+      "runs.continuation.container_id",
+      "runs.continuation.pid_namespace_identity"
+    ],
+    "source_recorded_container_id": "362739be6e85d2310121912cd3532b98c8aff97985e1e753d",
+    "canonical_container_id": "362739be6e85d2310121912cd3532b98c8aff97985e7dca884fc009e0e1e753d",
+    "detection_id_sidecar_sha256": "68e3ea6587c57cd9d7c69f8910d352cc6a3c4f34511e40046a080ff0cc58127c",
+    "continuation_id_sidecar_sha256": "48f8c463c1ef2fa84944c5b0f3021acbcf98aa38c013f501c581c8629c88f648",
+    "docker_provenance": {
+      "detection_state": "exited",
+      "detection_container_id": "16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "continuation_state": "exited",
+      "continuation_container_id": "362739be6e85d2310121912cd3532b98c8aff97985e7dca884fc009e0e1e753d",
+      "image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df"
+    }
+  },
+  "runs": {
+    "detection": {
+      "mcp_ssh_job_id": "job_53acb0a6a1094d189147d51ab833d184",
+      "container_id": "16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "root_pid": 7
+    },
+    "continuation": {
+      "mcp_ssh_job_id": "job_89354acd53404d3abdff8a3a92e9552e",
+      "container_id": "362739be6e85d2310121912cd3532b98c8aff97985e7dca884fc009e0e1e753d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:362739be6e85d2310121912cd3532b98c8aff97985e7dca884fc009e0e1e753d",
+      "root_pid": 7
+    }
+  }
+}

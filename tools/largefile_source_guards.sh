@@ -21,7 +21,7 @@ if command -v rg >/dev/null 2>&1; then
     }
 
     search_regex() {
-        rg -E -- "$@"
+        rg -- "$@"
     }
 else
     search_fixed() {
@@ -1700,6 +1700,18 @@ contains clamscan/manager.c 'cli_scanfile_ex2_with_temporary_bytes'
 contains clamscan/manager.c '#include "scanners.h"'
 contains clamscan/manager.c 'stdin exceeds MaxTemporarySize; refusing to stage more input'
 contains clamscan/manager.c 'temporary_over_limit'
+contains clamscan/manager.c 'ram_engine_gate_lease_check(state)'
+contains clamscan/manager.c 'flock(state->lease_fd, LOCK_EX | LOCK_NB)'
+contains common/optparser.c 'ram-scan-lease-ino'
+contains tools/largefile_ram_raw_scan.py 'lease.duplicate_for_worker()'
+contains tools/largefile_ram_raw_scan.py 'lease.clear_active_marker()'
+contains tools/largefile_ram_raw_scan.py 'validate_engine_first_profile(args)'
+contains tools/largefile_ram_raw_scan.py 'def uses_domain_memory_accounting(args)'
+contains tools/largefile_ram_raw_scan.py 'host_controller_gate.wait_for_permit('
+contains tools/largefile_ram_raw_scan.py 'coordinator_descriptor_closed'
+contains tools/largefile_ram_raw_scan.py 'post_permit_recheck'
+contains tools/largefile_ram_raw_scan.py 'max_source_bytes=backing_limit_bytes'
+contains tools/largefile_ram_host_controller_gate.py 'response["request_sha256"] != digest'
 contains libclamav/scanners.h 'cli_scanfile_ex2_with_temporary_bytes'
 contains libclamav/libclamav.map 'cli_scanfile_ex2_with_temporary_bytes;'
 contains tools/largefile_service_qualification.sh 'run_direct_stdin'
@@ -1757,10 +1769,21 @@ contains common/actions.c 'cl_error_t action_source_close(action_source_t *sourc
 contains common/actions.h 'CL_EREAD when a scan/action handle close fails'
 contains unit_tests/check_clamav.c 'test_action_source_close_reports_descriptor_failure'
 contains clamscan/manager.c 'CL_SCAN_COMPLETION_DETECTION_TERMINATED'
-if [ "$(grep -c -F 'info.files++;' "$root/clamscan/manager.c")" -ne 5 ]; then
-    echo 'large-file source guard failed: clamscan scan paths must count each completed/alerted file exactly once' >&2
-    exit 1
-fi
+python3 - "$root/clamscan/manager.c" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = source.index('static int scan_consumed_ram_cli(')
+end = source.index('\nstatic void scanfile(', start)
+consumed = source[start:end]
+ordinary = source[:start] + source[end:]
+# Preserve the five ordinary-path sites. Runtime tests also require a one-file
+# summary for each clean/detected consumed raw and ZIP input.
+if ordinary.count('info.files++;') != 5 or consumed.count('info.files++;') != 2:
+    raise SystemExit('large-file source guard failed: ordinary/consumed CLI file-count sites changed')
+if 'else if (status == CL_SUCCESS && completion == CL_SCAN_COMPLETION_COMPLETE && !state->force_error)' not in consumed:
+    raise SystemExit('large-file source guard failed: consumed completion count is not exclusive')
+PY
 contains libclamav/scan_report.c 'A detection is still the authoritative terminal outcome'
 contains unit_tests/check_clamav.c 'test_scan_report_detection_precedes_incomplete_state'
 contains libclamav/scan_report.c 'status == CL_BREAK'
@@ -1839,6 +1862,15 @@ contains libclamav_rust/src/cdiff.rs 'const CDIFF_MAX_LINE_SIZE: usize = 8 * 102
 contains libclamav_rust/src/cdiff.rs 'BodySizeMismatch'
 contains libclamav_rust/src/cdiff.rs 'fn process_lines_rejects_declared_body_size_mismatch'
 contains libclamav_rust/src/cdiff.rs 'fn process_lines_rejects_overlong_command_line'
+contains libclamav_rust/src/cdiff.rs 'fn read_dsig_tail<R: Read + Seek>'
+contains libclamav_rust/src/cdiff.rs 'let mut tail = [0u8; SIG_SIZE];'
+contains libclamav_rust/src/cdiff.rs 'reader.read_exact(&mut tail)?'
+contains libclamav_rust/src/cdiff.rs 'dsig.try_reserve_exact(signature.len())?'
+contains libclamav_rust/src/cdiff.rs 'verify_signature_source(&file, &signature_source, file_len)?'
+contains libclamav_rust/src/cdiff.rs 'read_dsig_accepts_full_width_signature_with_previous_delimiter'
+contains libclamav_rust/src/cdiff.rs 'read_dsig_tail_is_bounded_even_when_reader_never_reaches_eof'
+contains libclamav_rust/src/cdiff.rs 'read_dsig_rejects_append_after_expected_size_was_captured'
+not_contains libclamav_rust/src/cdiff.rs 'file.read_to_end(&mut dsig)?'
 contains libclamav_rust/src/cdiff.rs '.write_all(&dsig)'
 not_contains libclamav_rust/src/cdiff.rs 'assert!(!dsig_ptr.is_null())'
 not_contains libclamav_rust/src/cdiff.rs 'std::fs::read(&cdiff_file_name)'
@@ -3625,7 +3657,10 @@ contains libclamav/unzip.c 'ZIP temporary directory could not be removed'
 contains libclamav/unzip.c 'status = cli_merge_cleanup_status(status, CL_EUNLINK);'
 contains libclamav/unzip.c 'cli_scan_reserve_temporary(ctx, temporary_size)'
 contains libclamav/unzip.c 'cli_scan_release_temporary(ctx, temporary_reserved)'
-contains libclamav/unzip.c 'zip_scan_output(out_file, tempfile, ctx, original_filename, decrypted, zcb)'
+# Both ZIP paths must pass the layer attribute bit, not boolean true (which
+# aliases NORMALIZED and incorrectly suppresses logical-byte accounting).
+count_at_least libclamav/unzip.c 'decrypted ? LAYER_ATTRIBUTES_DECRYPTED : LAYER_ATTRIBUTES_NONE, zcb);' 2
+not_contains libclamav/unzip.c 'original_filename, decrypted, zcb)'
 contains libclamav/unzip.c 'ZIP encrypted member temporary output exceeded the configured limit'
 contains libclamav/unzip.c 'ZIP encrypted member temporary admission reached the configured time limit'
 contains libclamav/unzip.c 'ZIP encrypted member could not be staged completely'
@@ -4588,7 +4623,12 @@ contains libclamav/bytecode_api.c 'JavaScript normalization output could not be 
 contains libclamav/scanners.c 'Script normalized output could not be mapped for scanning'
 contains libclamav/scanners.c 'parser or decoder returned an unspecified error'
 contains libclamav/scanners.c 'cli_merge_scan_status(ooxml_status, cli_unzip(ctx))'
-contains libclamav/scanners.c 'cli_merge_scan_status(ret, cli_scanscript(ctx, type))'
+contains libclamav/scanners.c 'cli_merge_scan_status(ret, cli_scanscript(ctx, type,'
+contains libclamav/scanners.c 'cli_ram_ascii_final_reader_certificate(ctx, type, dettype,'
+contains libclamav/scanners.c 'raw_scan_completed, status, ret)'
+contains libclamav/scanners.c 'fmap_seal_consumed_ram_original_hashes(map)'
+contains libclamav/scanners.c 'fmap_consumed_ram_enter_final_use(map, true)'
+contains libclamav/scanners.c 'RAM normalized child failed complete residency/identity or custody admission'
 contains libclamav/scanners.c 'cli_merge_scan_status(ret, cli_scan_fmap(ctx, CL_TYPE_MAIL'
 contains libclamav/scanners.h 'cl_error_t cli_merge_scan_status(cl_error_t prior, cl_error_t current);'
 contains unit_tests/check_clamav.c 'test_sequential_parser_status_merge_is_fail_closed'
@@ -9667,6 +9707,7 @@ if ! cmp -s "$root/docs/largefile-inventory.tsv" "$inventory_tmp"; then
     echo 'large-file source guard failed: committed inventory is stale' >&2
     exit 1
 fi
+python3 -B "$root/tools/largefile_inventory_test.py"
 
 awk -F '\t' '
     NR == 1 { next }
@@ -9755,7 +9796,7 @@ contains tools/largefile_pcre_phase_evidence.py 'procfs-tree'
 contains tools/largefile_pcre_phase_evidence.py 'post-PCRE tree RSS does not fall below the 12 GiB budget'
 contains tools/largefile_pcre_phase_evidence.py 'deep_parse_started_after_release'
 contains tools/largefile_pcre_phase_evidence.py 'validate_runtime_markers'
-contains tools/largefile_pcre_phase_evidence.py 'proof_format_version") == 2'
+contains tools/largefile_pcre_phase_evidence.py 'proof_format_version") == 5'
 contains tools/largefile_pcre_phase_evidence.py 'for run in ("detection", "continuation")'
 contains tools/largefile_pcre_phase_evidence.py 'artifacts[f"{run}-process-log"]'
 contains tools/largefile_pcre_phase_evidence.py 'validate_fixture(artifacts["fixture"][0])'
@@ -9763,20 +9804,28 @@ contains tools/largefile_pcre_phase_evidence.py 'validate_match_offset(artifacts
 contains tools/largefile_pcre_phase_evidence.py 'SAMPLE_HEADER'
 contains tools/largefile_pcre_phase_evidence.py 'validate_resource_rows(artifacts, samples'
 contains tools/largefile_pcre_phase_evidence.py 'validate_configs(artifacts, identity, source_hash)'
-contains tools/largefile_pcre_phase_evidence.py 'validate_phase_events(artifacts)'
+contains tools/largefile_pcre_phase_evidence.py 'validate_phase_events(artifacts, identities)'
 contains tools/largefile_pcre_phase_evidence.py 'PCRE build identity does not bind'
 contains tools/largefile_pcre_phase_evidence_test.py 'test_sample_pid_set_must_include_root'
 contains tools/largefile_pcre_phase_evidence_test.py 'test_resource_sample_count_must_match_raw_trace'
 contains tools/largefile_pcre_phase_evidence_test.py 'test_build_cache_must_bind_manifest_identity'
+contains tools/largefile_pcre_phase_evidence_test.py 'test_v4_proof_without_namespace_bound_process_identity_is_rejected'
+contains tools/largefile_pcre_phase_evidence_test.py 'test_pcre_rss_sample_must_match_exact_root_identity'
 contains tools/largefile_deterministic_source_package.py 'gzip.GzipFile'
 contains tools/largefile_deterministic_source_package.py 'os.link(staged, output)'
 contains libclamav/matcher.c 'largefile_pcre_phase_dbg(ctx, "before-pcre"'
 contains libclamav/matcher.c 'largefile_pcre_phase_dbg(ctx, "pcre"'
 contains libclamav/matcher.c 'largefile_pcre_phase_dbg(ctx, "post-pcre-before-deep-parse"'
 contains libclamav/matcher.c 'CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE'
-contains libclamav/matcher.c 'const char event[] = "pcre-start\n"'
-contains libclamav/matcher.c 'const char event[] = "post-pcre\n"'
-contains libclamav/matcher.c 'const char event[] = "deep-parse\n"'
+contains libclamav/matcher.c 'record_len = snprintf(record, sizeof(record), "%s\t%zu\t%u\t%zu"'
+contains libclamav/matcher.c 'ctx->recursion_stack[ctx->recursion_level].object_id'
+contains libclamav/matcher.c 'event = "scan-start"'
+contains libclamav/matcher.c 'event = "subject-map-start"'
+contains libclamav/matcher.c 'event = "pcre-start"'
+contains libclamav/matcher.c 'event = "post-pcre"'
+contains libclamav/matcher.c 'event = "deep-parse"'
+contains libclamav/matcher.c 'phase_ok = largefile_pcre_phase_rendezvous(ctx, event, subject_bytes)'
+contains libclamav/matcher.c 'cli_mark_scan_incomplete(ctx, "qualification phase acknowledgement failed")'
 contains libclamav/matcher.c 'object_id=%zu recursion_level=%u'
 contains libclamav/scanners.c 'largefile_pcre_phase_dbg(ctx, "deep-parse"'
 contains libclamav/scanners.c 'bool raw_scan_completed'
@@ -9867,9 +9916,20 @@ python3 -B "$root/tools/largefile_fanotify_capture_test.py"
 python3 -B "$root/tools/largefile_fanotify_case_binder_test.py"
 python3 -B "$root/tools/largefile_fanotify_runtime_runner_test.py"
 python3 -B "$root/tools/largefile_pcre_phase_evidence_test.py"
+python3 -B "$root/tools/largefile_pcre_exact_tail_oracle_preflight_test.py"
+python3 -B "$root/tools/largefile_pcre_exact_tail_case_producer_test.py"
 python3 -B "$root/tools/largefile_development_service_capture_test.py"
 python3 -B "$root/tools/largefile_clamd_legacy_protocol_test.py"
 python3 -B "$root/tools/largefile_boundary_corpus_check_test.py"
+python3 -B "$root/tools/largefile_ram_frontend_capture_test.py"
+python3 -B "$root/tools/largefile_ram_raw_scan_test.py"
+python3 -B "$root/tools/largefile_ram_fullsize_pair_join_test.py"
+python3 -B "$root/tools/largefile_ram_host_controller_gate_test.py"
+python3 -B "$root/tools/largefile_ram_host_result_test.py"
+python3 -B "$root/tools/largefile_ram_scan_lease_test.py"
+python3 -B "$root/tools/largefile_ram_update_lease_test.py"
+python3 -B "$root/tools/largefile_ram_boundary_report_test.py"
+python3 -B "$root/tools/largefile_ram_roi_results_test.py"
 python3 -B "$root/tools/largefile_acceptance_cases.py" --check-map
 python3 -B "$root/tools/largefile_acceptance_cases.py" --check-records
 
@@ -9904,5 +9964,38 @@ contains libclamav/yc.c 'yc_poly_emulator_block(ctx, decryptor'
 contains libclamav/yc.c 'cli_scan_release_temporary(ctx, discarded)'
 contains libclamav/yc.c '(int32_t)offset + decryptor_adjustment'
 not_contains libclamav/yc.c 'unsigned int filesize'
+
+# Consumed RAM roots must map the sealed backing once, age only their private
+# PTEs, and use the shmem minor-fault path for bounded PCRE residency.
+contains libclamav/fmap.c 'roi_get_readonly_mapping(*input, 0, &readonly_mapping)'
+not_contains libclamav/fmap.c 'fmap_open_handle(owned, 0, owned->length, consumed_ram_pread, 1)'
+contains libclamav/fmap.c 'madvise(first, len, MADV_DONTNEED)'
+contains libclamav/fmap.c 'UFFD_FEATURE_MINOR_SHMEM'
+contains libclamav/fmap.c 'UFFDIO_CONTINUE'
+contains libclamav/ram_owned_input.c 'mmap(NULL, mapping_bytes, PROT_READ, MAP_PRIVATE, input->fd, 0)'
+contains libclamav/ram_owned_input.c 'munmap(owner->readonly_mapping, owner->readonly_mapping_bytes)'
+contains unit_tests/check_ram_owned_admission.c 'sealed_readonly_private_mapping_reused_and_closed_with_owner'
+contains unit_tests/CMakeLists.txt 'add_executable(check_consumed_fmap_aging EXCLUDE_FROM_ALL'
+contains unit_tests/CMakeLists.txt '"-Wl,--wrap=madvise" "-Wl,--wrap=mmap"'
+contains unit_tests/check_consumed_fmap_aging.c 'fmap_has_consumed_ram(map) && map->aging && map->data == readonly_alias'
+contains unit_tests/check_consumed_fmap_aging.c 'map->aging_cursor = map->pages - 1'
+contains unit_tests/check_consumed_fmap_aging.c 'direct_alias_dontneed_calls > 0'
+contains unit_tests/check_consumed_fmap_aging.c 'fixed_mapping_replacements == 0'
+contains unit_tests/check_consumed_fmap_aging.c 'fmap_close_consumed_ram(&map)'
+not_contains unit_tests/CMakeLists.txt 'add_test(NAME consumed_fmap_aging'
+
+# Production database evidence consumed by the qualification verifier must
+# retain the V2 callback-event schema and fail closed before engine compile.
+contains clamscan/CMakeLists.txt 'target_compile_definitions(clamscan PRIVATE CLAMAV_RAM_DB_LOAD_ATTESTATION=1)'
+contains clamscan/manager.c 'CLAMAV_RAM_DB_LOAD_ATTESTATION_V2 digest_status=%s callback_events='
+contains clamscan/manager.c 'scope=parsed_sigload_callback_events_only'
+not_contains clamscan/manager.c 'CLAMAV_RAM_DB_LOAD_ATTESTATION_V1'
+ordered_after clamscan/manager.c 'ram_db_load_attestation_log(&database_load_attestation, info.sigs)' 'cl_engine_compile(engine)'
+contains tools/largefile_ram_frontend_capture.py 'def wait_for_database_load_attestation'
+contains tools/largefile_ram_frontend_capture.py 'DB_LOAD_TYPE_EVENT_RE'
+contains tools/largefile_ram_frontend_capture.py 'type totals disagree with aggregate counts'
+contains tools/largefile_ram_raw_scan.py 'capture.wait_for_database_load_attestation('
+ordered_after tools/largefile_ram_raw_scan.py 'wait_engine_gate_ready(engine_gate_parent' 'capture.wait_for_database_load_attestation('
+ordered_after tools/largefile_ram_raw_scan.py 'capture.wait_for_database_load_attestation(' 'host_controller_gate.wait_for_permit('
 
 echo 'large-file source guards passed'

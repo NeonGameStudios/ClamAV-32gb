@@ -32,6 +32,7 @@
 #include "matcher.h"
 #include "matcher-ac.h"
 #include "matcher-pcre.h"
+#include "r89-pcre-trace.h"
 #include "mpool.h"
 #include "readdb.h"
 #include "regex_pcre.h"
@@ -567,6 +568,11 @@ int cli_pcre_qoff(struct cli_pcre_meta *pm, size_t length, size_t *adjbuffer, si
 
 cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, size_t length, const char **virname, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, const struct cli_pcre_off *data, cli_ctx *ctx)
 {
+    return cli_pcre_scanbuf_trace(buffer,length,virname,res,root,mdata,data,ctx,NULL);
+}
+
+cl_error_t cli_pcre_scanbuf_trace(const unsigned char *buffer, size_t length, const char **virname, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, const struct cli_pcre_off *data, cli_ctx *ctx, struct r89_pcre_trace *trace)
+{
     cl_error_t ret = CL_SUCCESS;
 
     struct cli_pcre_meta *pm = NULL;
@@ -691,7 +697,15 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, size_t length, const ch
 
             /* performance metrics */
             cli_event_time_start(p_sigevents, pm->sigtime_id);
+            r89_pcre_match_enter(trace,i,pm->lsigid,pm->flags,pd->options,
+                trace && trace->enabled && pm->lsigid[0] && root->ac_lsigtable &&
+                pm->lsigid[1]<root->ac_lsigs && root->ac_lsigtable[pm->lsigid[1]]
+                    ? root->ac_lsigtable[pm->lsigid[1]]->virname : NULL,
+                pd->expression,buffer+adjbuffer,adjlength,offset,options);
+            /* Optional metadata barrier; no branch changes the actual match. */
+            r97_pcre_observer_before(trace,ctx,buffer+adjbuffer,adjlength,offset,options);
             rc = cli_pcre_match(pd, buffer + adjbuffer, adjlength, offset, options, &p_res);
+            r89_pcre_match_exit(trace,rc);
             cli_event_time_stop(p_sigevents, pm->sigtime_id);
             /* if debug, generate a match report */
             if (cli_debug_flag)

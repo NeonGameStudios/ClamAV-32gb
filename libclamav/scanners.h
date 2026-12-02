@@ -61,6 +61,144 @@ cl_error_t cli_magic_scan_desc_type_reserved(int desc, const char *filepath, cli
  */
 cl_error_t cli_merge_cleanup_status(cl_error_t status, cl_error_t cleanup_status);
 
+/* PRIVATE SOURCE PROTOTYPE: genuine checked single-Stored catalogue TLS only.
+ * Preflights actual limits/reserves temporary bytes BEFORE R17 consumption;
+ * uses common descriptor scan/push/verify/pop/checked-close path afterward.
+ * Called by the genuine complete single-Stored parser cut. Constructor takes
+ * and ends exact checked catalogue TLS BEFORE transform/child matching. The
+ * parser owns the actual completed-member counter (increment before child).
+ * No observer protocol admission, FD export or public ABI is supplied. */
+cl_error_t cli_magic_scan_prepared_stored_member(cli_ctx *ctx, size_t *num_files_unzipped);
+
+struct roi_input;
+
+#define CLI_CONSUMED_RAM_PROFILE_VERSION 5U
+
+enum cli_ram_stored_policy {
+    CLI_RAM_STORED_EXISTING = 0,
+    CLI_RAM_STORED_REQUIRE_VIEW = 1
+};
+
+/** Private attestation by a trusted compiled caller, never automatic inference
+ * from engine callback registration or matching function pointers alone.
+ * The caller vouches for its callback implementations AND callback_context:
+ * neither retains original-input maps, pointers or capabilities, and
+ * no_original_postwork attests that no original-input work remains in the
+ * caller after the scan. The engine and scan options must remain fixed for
+ * the entire call; fixed_engine and callback_context bind this exact call.
+ *
+ * cb_* are explicit expected callback identities supplied by the compiled
+ * caller, not a copy of arbitrary engine slots. Only these callback slots
+ * are described by version 1; unknown slots/consumers are unsupported. A
+ * profile alone never authorizes source-page release. The profile and its
+ * context must outlive all scan users; pending cleanup is not permission to
+ * invoke callbacks or retain borrowed original-input data after return.
+ */
+struct cli_consumed_ram_profile {
+    uint32_t version;
+    const struct cl_engine *fixed_engine;
+    void *callback_context;
+    bool no_original_postwork;
+    enum cli_ram_stored_policy stored_policy; /* Fixed for the whole call. */
+    bool terminal_residency_required; /* Stable root, observed before checked release. */
+    bool kernel_seals_required; /* Immutable backing; does not prove residency continuity. */
+    bool allocation_domain_required; /* Bound to native owner; qualification remains separate. */
+    clcb_virus_found cb_virus_found;
+    clcb_meta cb_meta;
+    clcb_pre_cache cb_pre_cache;
+    clcb_post_scan cb_post_scan;
+};
+
+/** Narrow ZIP caller admission: trusted fixed consumed profile, canonical
+ * top-level owning ZIP, no keep-temp or sticky/abort state. Does not certify
+ * extraction completeness, encryption/retry/diagnostic exclusions or residency;
+ * unzip must establish those before using the owned-member helper below. */
+bool cli_consumed_zip_member_eligible(const cli_ctx *ctx);
+/* Policy is bound by the dedicated compiled caller, never inferred from env. */
+bool cli_ram_stored_view_required(const cli_ctx *ctx);
+/** Same child limits/stack/type/name handling as descriptor reserved scan.
+ * Requires sole caller-owned tmpfs fd with complete CRC/readback-verified bytes,
+ * cache observation BEFORE any readback/hash, expected SHA256 computed by separate bounded
+ * readback, and no diagnostic/retention aliases. Removes the locator before
+ * ROI transfer; updates still_named and fd only as ownership changes. Child is
+ * parent-owned before any consumer; checked close uses actual parent slot.
+ * cleanup_pending means parent still owns member/raw custody: caller must retain
+ * its temporary charge, abort further work and checked-close the parent chain.
+ * On rejection fd remains caller-owned unless set -1. No fallback on failure.
+ * Normalized child is owned by the member. Compressed archive remains pinned.
+ */
+cl_error_t cli_magic_scan_zip_owned_member_reserved(int *fd, const char *filepath,
+                                                    cli_ctx *ctx, const char *name,
+                                                    const unsigned char sha256[32],
+                                                    bool *still_named, bool *cleanup_pending);
+
+/** Internal, explicit consumed-RAM scan; not a CLI/default activation.
+ * input and *input, verdict_out, last_alert_out, engine, scanoptions, report_out,
+ * and pending_cleanup are required. Both *report_out and *pending_cleanup
+ * must initially be NULL; occupied slots are never overwritten. scanned_out,
+ * display_name and context are optional. display_name is only a label passed
+ * to scan_common, not a file to open or a trusted type/hash hint.
+ *
+ * Uses fmap_open_consumed_ram and the existing scan_common with unchanged
+ * scan options/callbacks/order, no trusted hash hint, and no retirement. Size
+ * admission is checked before constructing the fmap. *input is consumed ONLY
+ * if fmap_open_consumed_ram succeeds; earlier rejection leaves it caller-owned
+ * (ROI health/admission failures may poison it). Once consumed it is never
+ * returned through input, even when scanning or cleanup fails.
+ *
+ * Caller owns the returned report, including on failure after report creation.
+ * A nonempty report slot is rejected without allocation; allocation failure
+ * leaves the slot NULL and input untouched. Required integrity/cleanup failures
+ * are non-complete and counted as skipped; detections/alerts are preserved.
+ * API status follows the finalized report: a positive allmatch verdict may
+ * still have CL_SUCCESS with RESOURCE_FAILURE completion. Always inspect the
+ * report AND pending_cleanup, not return status alone. Earlier non-detection
+ * failures retain their more specific report outcome.
+ *
+ * If checked close cannot destroy the map, ownership is returned exclusively
+ * in *pending_cleanup, with an incomplete report. After all API/pointer users
+ * are quiescent the caller MUST retry fmap_close_consumed_ram(pending_cleanup)
+ * until the pointer clears; do not call fmap_free or scan this pending map.
+ * The pending map owns the ROI/pin/pager dependencies; do not free the report
+ * as a means of closing it. The report has independent storage and may be
+ * freed separately. Successful cleanup retry does NOT upgrade this scan's
+ * incomplete report or authorize claiming successful qualification.
+ *
+ * Borrowed ROI slices retain the root until checked cleanup. There is no raw
+ * FD or implicit equivalence for FD-dependent callbacks/parsers. Unknown consumers
+ * cannot be certified by this entry. Caller must honor ROI exclusive ownership
+ * and ensure callbacks do not retain maps/pointers after scan_common returns.
+ */
+cl_error_t cli_scan_consumed_ram_ex2(
+    struct roi_input **input,
+    const char *display_name,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    cl_scan_report_t **report_out,
+    fmap_t **pending_cleanup);
+
+/** Private caller-profile variant of cli_scan_consumed_ram_ex2. Ownership,
+ * report and checked pending-cleanup contracts above are unchanged. The
+ * caller supplies the explicit trusted attestation described by profile;
+ * this declaration does not activate reclamation or infer caller safety.
+ */
+cl_error_t cli_scan_consumed_ram_profile_ex2(
+    struct roi_input **input,
+    const char *display_name,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const struct cli_consumed_ram_profile *profile,
+    cl_scan_report_t **report_out,
+    fmap_t **pending_cleanup);
+
 /**
  * @brief Scan a descriptor while accounting for caller-owned staged bytes.
  *
@@ -70,6 +208,27 @@ cl_error_t cli_merge_cleanup_status(cl_error_t status, cl_error_t cleanup_status
  * MaxTemporarySize ceiling.
  */
 cl_error_t cli_scandesc_ex2_with_temporary_bytes(
+    int desc,
+    const char *filename,
+    cl_verdict_t *verdict_out,
+    const char **last_alert_out,
+    uint64_t *scanned_out,
+    const struct cl_engine *engine,
+    struct cl_scan_options *scanoptions,
+    void *context,
+    const char *hash_hint,
+    char **hash_out,
+    const char *hash_alg,
+    const char *file_type_hint,
+    char **file_type_out,
+    uint64_t temporary_bytes_reserved,
+    cl_scan_report_t **report_out);
+
+/** Internal opt-in only: caller supplies a cooperatively owned, unlinked,
+ * fully resident tmpfs descriptor and retains its own fd. Admission verifies
+ * private RAM attributes; required own-fd cleanup failures are report-visible.
+ * No backing pages are retired. Ordinary descriptor callers do not use this. */
+cl_error_t cli_scandesc_private_ram_ex2(
     int desc,
     const char *filename,
     cl_verdict_t *verdict_out,

@@ -1360,6 +1360,11 @@ START_TEST(test_largefile_admission_rejects_unbounded_logical_budget)
     memset(reason, 0, sizeof(reason));
     ck_assert_int_eq(clamd_largefile_admission_check(engine, NULL, "/tmp", reason, sizeof(reason)), 0);
     ck_assert_str_eq(reason, "MaxScanSize=0 disables the certified 64 GiB logical scan budget");
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCANSIZE,
+                                       (long long)CLI_MAX_LOGICAL_SCAN_SIZE + 1), CL_SUCCESS);
+    memset(reason, 0, sizeof(reason));
+    ck_assert_int_eq(clamd_largefile_admission_check(engine, NULL, "/tmp", reason, sizeof(reason)), 0);
+    ck_assert_str_eq(reason, "MaxScanSize exceeds the certified 64 GiB daemon logical scan budget");
     cl_engine_free(engine);
 }
 END_TEST
@@ -1439,6 +1444,29 @@ START_TEST(test_maxscantime_cli_boundaries)
         ck_assert_ptr_null(optparse(NULL, 3, argv, 0, OPT_CLAMD, 0, NULL));
     }
     opterr = saved_opterr;
+}
+END_TEST
+
+START_TEST(test_maxscantime_default_matches_engine)
+{
+    char *argv[] = {"clamd", NULL};
+    struct optstruct *opts;
+    const struct optstruct *option;
+    struct cl_engine *engine;
+
+    optind = 1;
+    opts = optparse(NULL, 1, argv, 0, OPT_CLAMD, 0, NULL);
+    ck_assert_ptr_nonnull(opts);
+    option = optget(opts, "MaxScanTime");
+    ck_assert_ptr_nonnull(option);
+    ck_assert_int_eq(option->active, 0);
+    ck_assert_int_eq(option->numarg, CLI_DEFAULT_TIMELIMIT);
+
+    engine = cl_engine_new();
+    ck_assert_ptr_nonnull(engine);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_MAX_SCANTIME, NULL), CLI_DEFAULT_TIMELIMIT);
+    cl_engine_free(engine);
+    optfree(opts);
 }
 END_TEST
 
@@ -2794,6 +2822,7 @@ static Suite *test_clamd_suite(void)
     tcase_add_test(tc_parser, test_dsreport_rejects_multiple_report_frames);
 #endif
     tcase_add_test(tc_parser, test_maxscantime_cli_boundaries);
+    tcase_add_test(tc_parser, test_maxscantime_default_matches_engine);
     tcase_add_test(tc_parser, test_numeric_option_parser_rejects_overflow);
     tcase_add_test(tc_parser, test_stream_limit_zero_selects_large_file_ceiling);
     tcase_add_test(tc_parser, test_stream_chunk_length_is_wrap_safe);

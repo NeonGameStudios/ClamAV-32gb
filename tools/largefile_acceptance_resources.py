@@ -44,7 +44,8 @@ NONNEGATIVE_FIELDS = {
     "temporary_peak_bytes", "oom_events_peak", "oom_kill_events_peak",
     "oom_cgroup_count",
 }
-MAX_RSS_KB = 40 * 1024 * 1024
+MAX_RSS_KB = 32 * 1024 * 1024
+PCRE_RSS_KB = 40 * 1024 * 1024
 POST_PCRE_RSS_KB = 12 * 1024 * 1024
 MAX_TEMP_BYTES = 64 * 1024 * 1024 * 1024
 
@@ -124,8 +125,8 @@ def validate_resource_rows(
             fail(f"acceptance resource record has no samples at line {line_number}")
         if not row["platform"].startswith("Linux-") or "x86_64" not in row["platform"]:
             fail(f"acceptance resource record is not from certified Linux x86-64 at line {line_number}")
-        if rss > MAX_RSS_KB:
-            fail(f"acceptance resource record RSS exceeds the 40 GiB ceiling at line {line_number}")
+        if rss >= MAX_RSS_KB:
+            fail(f"acceptance resource record RSS is not below the 32 GiB whole-workload ceiling at line {line_number}")
         if pss > rss:
             fail(f"acceptance resource record PSS exceeds RSS at line {line_number}")
         if vas < rss:
@@ -149,10 +150,12 @@ def validate_resource_rows(
         if is_pcre:
             pcre_value = integer(pcre_peak, "pcre_rss_peak_kb", line_number)
             post_value = integer(post_peak, "post_pcre_rss_peak_kb", line_number)
-            if pcre_value > MAX_RSS_KB:
+            if pcre_value > PCRE_RSS_KB:
                 fail(f"acceptance resource record PCRE RSS exceeds 40 GiB at line {line_number}")
             if post_value >= POST_PCRE_RSS_KB:
                 fail(f"acceptance resource record post-PCRE RSS is not below 12 GiB at line {line_number}")
+            if pcre_value > rss or post_value > rss:
+                fail(f"acceptance resource record phase peak exceeds its whole-workload RSS peak at line {line_number}")
         elif pcre_peak != "-" or post_peak != "-":
             fail(f"non-PCRE acceptance resource record carries PCRE phase peaks at line {line_number}")
 

@@ -5,14 +5,20 @@ The wrapped command is sampled while it is alive.  RSS/PSS/VAS, swap, faults,
 I/O, OOM counters, and temporary-tree size come from separate fail-closed
 samplers; no budget value is copied into the result. Temporary-tree size sums
 apparent regular-file sizes by unique device/inode, so hard-link owner markers
-do not duplicate a spool's usage. A PCRE-aware command may
-write the phase protocol named by ``CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE``:
-``pcre-start``, ``post-pcre``, and ``complete``.  PCRE rows are rejected
-unless both phase peaks were actually sampled.
+do not duplicate a spool's usage. A PCRE-aware command writes identity-bound
+``subject-map-start``, ``pcre-start``, ``post-pcre``, and ``deep-parse`` events
+to ``CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE``, followed by ``complete``. RSS
+rows retain the object ID, recursion level, and subject size active at each
+sample. Legacy phase-name-only records are rejected because they cannot
+attribute whole-workload peaks to the subject being scanned.
 
 The command's exit status is returned after a successful resource row is
 written.  This lets callers preserve acceptance outcomes such as malformed,
 limit, or application-failure cases while still requiring resource evidence.
+The direct-file limit edge and tiny whole-image fuzzy behavior use the
+scanner's existing scan-start rendezvous so they cannot finish before their
+first live process-tree sample. This does not substitute for full-workload
+or PCRE-phase memory qualification.
 """
 
 from __future__ import annotations
@@ -41,8 +47,13 @@ METRIC_FIELDS = (
     "minor_faults_peak", "major_faults_peak", "read_bytes_peak",
     "write_bytes_peak", "cancelled_write_bytes_peak",
 )
-PHASE_EVENTS = {"pcre-start", "post-pcre", "deep-parse", "complete"}
+PHASE_EVENTS = {
+    "scan-start", "subject-map-start", "pcre-start", "post-pcre",
+    "deep-parse", "complete",
+}
 PHASE_SAMPLE_LABELS = {
+    "scan-start": "workload",
+    "subject-map-start": "pre-pcre",
     "pcre-start": "pcre",
     "post-pcre": "post-pcre",
     "deep-parse": "deep-parse",
@@ -215,11 +226,12 @@ def append_sample_trace(
     process_count: int,
     root_pid: int,
     sampled_pids: str,
+    phase_identity: tuple[int, int, int] | None = None,
 ) -> None:
     """Write one ordered, timestamped process-tree sample."""
     if sequence < 1 or phase not in {
-        "before-pcre", "pcre", "post-pcre-before-deep-parse", "deep-parse",
-        "complete",
+        "workload", "before-pcre", "pcre", "post-pcre-before-deep-parse",
+        "deep-parse", "complete",
     }:
         fail("sample trace has an invalid sequence or phase")
     pids = sampled_pids.split(",")
@@ -229,10 +241,18 @@ def append_sample_trace(
             or any(not pid.isdigit() or int(pid) < 1 for pid in pids)
             or str(root_pid) not in pids):
         fail("sample trace has invalid resource values")
+    if phase_identity is None:
+        identity_fields = ("-", "-", "-")
+    else:
+        if (len(phase_identity) != 3 or
+                any(not isinstance(value, int) or value < 0 for value in phase_identity)):
+            fail("sample trace has invalid phase object identity")
+        identity_fields = tuple(str(value) for value in phase_identity)
     try:
         stream.write(
             f"{sequence}\t{time.time_ns()}\t{phase}\t{rss_kb}\t"
-            f"{tree_rss_kb}\t{process_count}\t{root_pid}\t{sampled_pids}\n"
+            f"{tree_rss_kb}\t{process_count}\t{root_pid}\t{sampled_pids}\t"
+            f"{identity_fields[0]}\t{identity_fields[1]}\t{identity_fields[2]}\n"
         )
         stream.flush()
     except (AttributeError, OSError) as error:
@@ -253,51 +273,156 @@ def oom_sample(pid: int) -> dict[str, str | int]:
     }
 
 
+def parse_phase_event(line: str) -> tuple[str, tuple[int, int, int] | None]:
+    fields = line.split("\t")
+    event = fields[0]
+    if event == "complete":
+        if len(fields) != 1:
+            fail("completion event must not carry a PCRE object identity")
+        return event, None
+    if event not in PHASE_EVENTS or len(fields) != 4:
+        fail(f"phase protocol event is malformed or lacks identity: {line}")
+    if any(not value.isascii() or not value.isdigit() or len(value) > 20 or
+           (len(value) > 1 and value[0] == "0") for value in fields[1:]):
+        fail(f"phase protocol object identity is invalid: {line}")
+    identity = tuple(int(value) for value in fields[1:])
+    if identity[0] >= 1 << 64 or identity[1] >= 1 << 32 or identity[2] >= 1 << 64:
+        fail("phase protocol object identity exceeds native field width")
+    if event != "deep-parse" and identity[2] == 0:
+        fail(f"phase protocol subject size is zero: {line}")
+    return event, identity
+
+
 def phase_events(path: Path) -> list[str]:
-    if path.is_symlink():
-        fail(f"phase protocol is symlinked: {path}")
+    # Bound the live file even if it grows after the initial metadata check.
+    # This limits collector allocations; it is not a host peak measurement.
+    cap = 1024 * 1024
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            stream = os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                fail("phase protocol is not a regular file")
+            data = stream.read(cap + 1)
+        if len(data) > cap:
+            fail("phase protocol exceeds collector size limit")
+        lines = data.decode("utf-8").splitlines()
     except (OSError, UnicodeError) as error:
         raise CaptureError(f"cannot read phase protocol {path}: {error}") from error
     events: list[str] = []
-    state = "pre-pcre"
+    object_states: dict[tuple[int, int], tuple[str, int]] = {}
+    complete = False
     for line_number, line in enumerate(lines, start=1):
-        event = line.strip()
-        if not event:
+        record = line.strip()
+        if not record:
             continue
-        if event not in PHASE_EVENTS:
-            fail(f"phase protocol has an unknown event at line {line_number}: {event}")
-        if event == "pcre-start":
-            if state not in {"pre-pcre", "pcre"}:
-                fail(f"phase protocol starts PCRE after post-PCRE at line {line_number}")
-            state = "pcre"
-        elif event == "post-pcre":
-            if state not in {"pcre", "post-pcre"}:
-                fail(f"phase protocol enters post-PCRE without PCRE at line {line_number}")
-            state = "post-pcre"
-        elif event == "deep-parse":
-            if state not in {"post-pcre", "deep-parse"}:
-                fail(f"phase protocol enters deep parse before post-PCRE at line {line_number}")
-            state = "deep-parse"
+        event, identity = parse_phase_event(record)
+        if complete:
+            fail(f"phase protocol has an event after completion at line {line_number}")
+        if event == "complete":
+            complete = True
         else:
-            state = "complete"
-        events.append(event)
+            assert identity is not None
+            key = identity[:2]
+            previous = object_states.get(key)
+            if event == "scan-start":
+                if previous and previous[0] in {"subject-map-start", "pcre-start"}:
+                    fail(f"phase protocol changes objects before releasing active PCRE at line {line_number}")
+                object_states[key] = (event, identity[2])
+            elif event == "subject-map-start":
+                if previous and previous[0] in {"subject-map-start", "pcre-start"}:
+                    fail(f"phase protocol restarts an active subject at line {line_number}")
+                object_states[key] = (event, identity[2])
+            elif event == "pcre-start":
+                if not previous or previous[0] != "subject-map-start" or previous[1] != identity[2]:
+                    fail(f"phase protocol starts PCRE without matching subject map at line {line_number}")
+                object_states[key] = (event, identity[2])
+            elif event == "post-pcre":
+                if not previous or previous[0] != "pcre-start" or previous[1] != identity[2]:
+                    fail(f"phase protocol releases a subject without matching PCRE at line {line_number}")
+                object_states[key] = (event, identity[2])
+            else:
+                if identity[2] and previous and previous[1] not in {0, identity[2]}:
+                    fail(f"phase protocol deep-parse identity conflicts at line {line_number}")
+                object_states[key] = (event, identity[2] or (previous[1] if previous else 0))
+        events.append(record)
     return events
 
 
-def phase_state(path: Path) -> str:
+def phase_protocol_version(path: Path) -> tuple[int, int, int, int, int]:
+    """Return a no-follow version token for the append-only phase protocol."""
+    if path.is_symlink():
+        fail(f"phase protocol is symlinked: {path}")
+    try:
+        metadata = path.lstat()
+    except OSError as error:
+        raise CaptureError(f"cannot stat phase protocol {path}: {error}") from error
+    if not stat.S_ISREG(metadata.st_mode):
+        fail(f"phase protocol is not a regular file: {path}")
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def phase_snapshot(path: Path) -> tuple[str, tuple[int, int, int] | None]:
     state = "pre-pcre"
-    for event in phase_events(path):
-        if event == "pcre-start":
-            state = "pcre"
+    identity: tuple[int, int, int] | None = None
+    sizes: dict[tuple[int, int], int] = {}
+    for record in phase_events(path):
+        event, observed = parse_phase_event(record)
+        if event == "scan-start":
+            state, identity = "workload", observed
+        elif event == "subject-map-start":
+            assert observed is not None
+            sizes[observed[:2]] = observed[2]
+            state, identity = "pre-pcre", observed
+        elif event == "pcre-start":
+            state, identity = "pcre", observed
         elif event == "post-pcre":
-            state = "post-pcre"
+            state, identity = "post-pcre", observed
         elif event == "deep-parse":
-            state = "deep-parse"
+            assert observed is not None
+            size = sizes.get(observed[:2], observed[2])
+            state, identity = "deep-parse", (observed[0], observed[1], size)
         else:
-            state = "complete"
-    return state
+            state, identity = "complete", None
+    return state, identity
+
+
+def phase_state(path: Path) -> str:
+    return phase_snapshot(path)[0]
+
+
+def phase_event_identity(event: str, path: Path) -> tuple[int, int, int] | None:
+    """Return the identity carried by this event, not the protocol's latest event."""
+    event_name, identity = parse_phase_event(event)
+    if identity is None or (event_name != "deep-parse" or identity[2] != 0):
+        return identity
+
+    # deep-parse deliberately carries a zero subject size. Recover its size
+    # from the preceding subject-map event for the same object, stopping at
+    # this exact event so later objects cannot relabel the boundary.
+    subject_size = 0
+    found = False
+    for record in phase_events(path):
+        observed_event, observed_identity = parse_phase_event(record)
+        if record == event:
+            found = True
+            break
+        if (observed_event == "subject-map-start" and observed_identity is not None
+                and observed_identity[:2] == identity[:2]):
+            subject_size = observed_identity[2]
+    if not found:
+        fail("phase event disappeared before its identity could be captured")
+    return identity[0], identity[1], subject_size
 
 
 def append_phase_event(path: Path, event: str) -> None:
@@ -340,6 +465,7 @@ def record_sample_measurement(
     current: dict[str, int],
     phase_peaks: dict[str, int | None],
     sample_trace: object | None = None,
+    phase_identity: tuple[int, int, int] | None = None,
 ) -> dict[str, int | str]:
     for key in ("oom_events", "oom_kill_events"):
         if int(oom[key]) < int(baseline_oom[key]):
@@ -366,7 +492,7 @@ def record_sample_measurement(
         current[destination] = max(current[destination], metric[source])
     current["temporary_peak_bytes"] = max(current["temporary_peak_bytes"], temporary_bytes)
 
-    if state not in {"pre-pcre", "pcre", "post-pcre", "deep-parse", "complete"}:
+    if state not in {"workload", "pre-pcre", "pcre", "post-pcre", "deep-parse", "complete"}:
         fail(f"sample has an invalid phase: {state}")
     # The application writes post-pcre immediately after releasing the full
     # subject, but Linux may take a short interval to reclaim the unlocked
@@ -385,6 +511,7 @@ def record_sample_measurement(
         )
     if sample_trace is not None:
         sample_phase = {
+            "workload": "workload",
             "pre-pcre": "before-pcre",
             "pcre": "pcre",
             "post-pcre": "post-pcre-before-deep-parse",
@@ -406,6 +533,7 @@ def record_sample_measurement(
             metric["process_count"],
             metric["root_pid"],
             metric["sampled_pids"],
+            phase_identity,
         )
     return current
 
@@ -419,18 +547,33 @@ def sample_row(
     phase_peaks: dict[str, int | None],
     sample_trace: object | None = None,
     phase_override: str | None = None,
+    phase_identity: tuple[int, int, int] | None = None,
 ) -> dict[str, int | str]:
-    metric = metric_sample(pid)
-    oom = oom_sample(pid)
+    # Bind an RSS snapshot only to a protocol state that remained stable while
+    # the independent process-tree/OOM/temp samplers ran. The scanner pauses
+    # at rendezvous boundaries, but a periodic sample can race the append that
+    # announces the next object or PCRE phase. Retrying avoids assigning the
+    # pre-transition RSS to the post-transition object identity.
+    for _attempt in range(3):
+        version_before = phase_protocol_version(phase_file)
+        metric = metric_sample(pid)
+        oom = oom_sample(pid)
+        temporary_bytes = temporary_size(temporary_root)
+        observed_state, observed_identity = phase_snapshot(phase_file)
+        if version_before == phase_protocol_version(phase_file):
+            break
+    else:
+        fail("phase protocol changed during three consecutive resource snapshots")
     return record_sample_measurement(
         metric,
         oom,
-        temporary_size(temporary_root),
-        phase_override or phase_state(phase_file),
+        temporary_bytes,
+        phase_override or observed_state,
         baseline_oom,
         current,
         phase_peaks,
         sample_trace,
+        phase_identity if phase_identity is not None else observed_identity,
     )
 
 
@@ -445,9 +588,11 @@ def phase_event_sample(
     sample_trace: object | None = None,
 ) -> dict[str, int | str]:
     """Capture one external procfs snapshot for an observed runtime event."""
-    label = PHASE_SAMPLE_LABELS.get(event)
+    event_name, _ = parse_phase_event(event)
+    label = PHASE_SAMPLE_LABELS.get(event_name)
     if label is None:
         return current
+    identity = phase_event_identity(event, phase_file)
     return sample_row(
         pid,
         temporary_root,
@@ -457,6 +602,7 @@ def phase_event_sample(
         phase_peaks,
         sample_trace,
         phase_override=label,
+        phase_identity=identity,
     )
 
 
@@ -464,11 +610,15 @@ def phase_event_measurement(
     event: str,
     pid: int,
     baseline_oom: dict[str, str | int],
-) -> tuple[str, dict[str, int], dict[str, str | int], int] | None:
+    phase_file: Path,
+) -> tuple[str, dict[str, int], dict[str, str | int], int,
+           tuple[int, int, int] | None] | None:
     """Take the metric snapshot for a phase event without sharing sampler state."""
-    label = PHASE_SAMPLE_LABELS.get(event)
+    event_name, _ = parse_phase_event(event)
+    label = PHASE_SAMPLE_LABELS.get(event_name)
     if label is None:
         return None
+    identity = phase_event_identity(event, phase_file)
     # The phase boundary needs an independent RSS/tree snapshot.  For
     # post-PCRE, wait for the actual process-tree RSS to fall below the
     # contract before acknowledging the application.  This preserves the
@@ -487,20 +637,27 @@ def phase_event_measurement(
         metric,
         dict(baseline_oom),
         0,
+        identity,
     )
     return measurement
 
 
 def write_phase_ack(path: Path, event: str) -> None:
     """Release one opt-in scanner phase rendezvous after sampling it."""
-    if path.is_symlink():
-        fail(f"phase acknowledgement is symlinked: {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        fail("safe phase acknowledgement creation is unavailable")
     try:
-        descriptor = os.open(path, flags | nofollow, 0o600)
+        payload = f"{event}\n".encode("ascii")
+    except UnicodeEncodeError as error:
+        raise CaptureError("phase acknowledgement is not ASCII") from error
+    # Never overwrite an unconsumed ACK. An existing entry means the boundary
+    # cannot be safely associated with this acknowledgement.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
         try:
-            payload = f"{event}\n".encode("ascii")
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                fail(f"phase acknowledgement is not a regular file: {path}")
             offset = 0
             while offset < len(payload):
                 written = os.write(descriptor, payload[offset:])
@@ -511,6 +668,33 @@ def write_phase_ack(path: Path, event: str) -> None:
             os.close(descriptor)
     except OSError as error:
         raise CaptureError(f"cannot write phase acknowledgement {path}: {error}") from error
+
+
+def verify_short_start_ack_consumed(path: Path, acknowledged_boundaries: list[str]) -> None:
+    """Fail closed unless a sampled start acknowledgement is no longer present.
+
+    Absence is a protocol observation, not cryptographic proof of who removed
+    the file or that all process generations were sampled.
+    """
+    if "scan-start" not in acknowledged_boundaries:
+        fail("short-case capture lacks a sampled scan-start boundary")
+    try:
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+            fail("safe phase acknowledgement inspection is unavailable")
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise CaptureError(f"cannot inspect phase acknowledgement {path}: {error}") from error
+    try:
+        try:
+            # Relative no-follow stat treats even a dangling symlink as present.
+            os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise CaptureError(f"cannot inspect phase acknowledgement {path}: {error}") from error
+    finally:
+        os.close(directory)
+    fail("short-case scan-start acknowledgement remains unconsumed")
 
 
 def watch_phase_events(
@@ -525,6 +709,7 @@ def watch_phase_events(
     ack_file: Path,
     stop: threading.Event,
     errors: list[CaptureError],
+    acknowledged_boundaries: list[str],
 ) -> None:
     """Observe phase writes while the regular sampler is collecting metrics."""
     seen = 0
@@ -536,15 +721,16 @@ def watch_phase_events(
             new_events = events[seen:]
             seen = len(events)
             for event in new_events:
+                event_name = event.split("\t", 1)[0]
                 try:
                     measurement = phase_event_measurement(
-                        event, process.pid, baseline_oom
+                        event, process.pid, baseline_oom, phase_file
                     )
                 except CaptureError as error:
                     # Do not strand the scanner at an opt-in rendezvous when
                     # the independent sampler itself fails; the capture then
                     # fails closed after the command exits.
-                    if event in PHASE_SAMPLE_LABELS:
+                    if event_name in PHASE_SAMPLE_LABELS:
                         try:
                             write_phase_ack(ack_file, event)
                         except CaptureError as ack_error:
@@ -552,7 +738,7 @@ def watch_phase_events(
                     errors.append(error)
                     return
                 if measurement is not None:
-                    state, metric, oom, temporary_bytes = measurement
+                    state, metric, oom, temporary_bytes, phase_identity = measurement
                     try:
                         # Serialize and append the independent boundary sample
                         # before releasing the application rendezvous. Otherwise
@@ -568,11 +754,17 @@ def watch_phase_events(
                                 current,
                                 phase_peaks,
                                 sample_trace,
+                                phase_identity,
                             )
                             current["sample_count"] = (
                                 int(current["sample_count"]) + 1
                             )
                             write_phase_ack(ack_file, event)
+                            # This is evidence of both a completed boundary
+                            # sample and a successful acknowledgement write.
+                            # Recording only the phase-file event can race an
+                            # early exit before this watcher samples it.
+                            acknowledged_boundaries.append(event_name)
                     except CaptureError as error:
                         try:
                             write_phase_ack(ack_file, event)
@@ -692,7 +884,8 @@ def capture(args: argparse.Namespace) -> int:
         sample_trace_stream = sample_trace.open("w", encoding="utf-8")
         sample_trace_stream.write(
             "sequence\ttimestamp_ns\tphase\trss_kb\ttree_rss_kb\t"
-            "process_count\troot_pid\tsampled_pids\n"
+            "process_count\troot_pid\tsampled_pids\tphase_object_id\t"
+            "phase_recursion_level\tphase_subject_bytes\n"
         )
         sample_trace_stream.flush()
 
@@ -710,9 +903,35 @@ def capture(args: argparse.Namespace) -> int:
             pass
 
     environment = os.environ.copy()
-    environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE"] = str(phase_file)
-    environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL"] = "pcre-start,post-pcre,complete"
-    environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE"] = str(phase_ack_file)
+    phase_environment = (
+        "CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE",
+        "CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL",
+        "CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE",
+    )
+    for name in phase_environment:
+        environment.pop(name, None)
+    limit_start_rendezvous = (
+        args.kind == "clamscan" and args.id == "file" and
+        args.case_id == "clamscan:file:limit-edge"
+    )
+    short_start_rendezvous = limit_start_rendezvous or (
+        args.kind == "matcher" and args.id == "fuzzy-image" and
+        args.case_id == "matcher:fuzzy-image:required-behavior"
+    )
+    if (args.kind == "matcher" and args.id == "pcre" and
+            args.case_id.startswith("matcher:pcre:full-subject-")):
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE"] = str(phase_file)
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL"] = (
+            "scan-start,subject-map-start,pcre-start,post-pcre,deep-parse,complete"
+        )
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE"] = str(phase_ack_file)
+    elif short_start_rendezvous:
+        # These reviewed short cases are too short for a polling-only
+        # observer. Sample the real scanner at its existing boundary before
+        # acknowledging it; do not substitute a sleep or a budget estimate.
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_FILE"] = str(phase_file)
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_PROTOCOL"] = "scan-start"
+        environment["CLAMAV_LARGEFILE_RESOURCE_PHASE_ACK_FILE"] = str(phase_ack_file)
     try:
         process = subprocess.Popen(
             args.command,
@@ -744,6 +963,7 @@ def capture(args: argparse.Namespace) -> int:
     sample_lock = threading.Lock()
     phase_watch_stop = threading.Event()
     phase_watch_errors: list[CaptureError] = []
+    acknowledged_boundaries: list[str] = []
     phase_watch_thread: threading.Thread | None = None
     next_regular_sample = 0.0
     try:
@@ -759,6 +979,7 @@ def capture(args: argparse.Namespace) -> int:
                             current, phase_peaks, sample_trace_stream, sample_lock,
                             phase_ack_file,
                             phase_watch_stop, phase_watch_errors,
+                            acknowledged_boundaries,
                         ),
                         name="largefile-phase-watch",
                         daemon=True,
@@ -813,6 +1034,13 @@ def capture(args: argparse.Namespace) -> int:
             phase_watch_errors.append(
                 CaptureError("phase event sampler did not stop after command exit")
             )
+    if short_start_rendezvous:
+        try:
+            # Inspect before collector cleanup can remove the acknowledgement.
+            verify_short_start_ack_consumed(phase_ack_file, acknowledged_boundaries)
+        except CaptureError as error:
+            if sampling_error is None:
+                sampling_error = error
     cleanup_phase_ack()
     if phase_watch_errors and sampling_error is None:
         sampling_error = phase_watch_errors[0]

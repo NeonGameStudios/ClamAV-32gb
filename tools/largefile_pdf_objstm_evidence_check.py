@@ -54,6 +54,16 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SOURCE_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
+def expected_incomplete_reason(case, outcome):
+    if outcome == "unsupported":
+        return "PDF encrypted stream uses unsupported encryption or has no usable key"
+    if case == "fault-truncated-ciphertext" and outcome == "malformed":
+        return "PDF AES stream has an invalid IV or ciphertext length"
+    if case == "fault-bad-padding" and outcome == "malformed":
+        return "PDF AES stream has invalid PKCS#7 padding"
+    return "PDF object-stream parsing did not complete"
+
+
 def fail(message):
     raise SystemExit(f"PDF object-stream evidence check failed: {message}")
 
@@ -336,6 +346,7 @@ def main():
         fail("results do not contain exactly the required cases")
     for row in result_rows:
         _, encryption, malformed, outcome = CASES[row["case"]]
+        incomplete_reason = expected_incomplete_reason(row["case"], outcome)
         expected_status = "1" if outcome == "detection" else "2"
         if row["status"] != expected_status or row["result"] != "pass":
             fail(f"{row['case']} does not have the exact status/pass result")
@@ -360,36 +371,33 @@ def main():
             )
         elif outcome == "password":
             required += (
-                "encrypted PDF found, user password is NOT empty, cannot decrypt!",
                 "pdf_find_and_extract_objs: encrypted pdf found, not decryptable",
-                "PDF object-stream parsing did not complete",
+                incomplete_reason,
             )
         elif outcome == "unsupported":
             required += (
-                "encrypted PDF found, user password is empty, will attempt to decrypt",
-                "PDF object-stream parsing did not complete",
+                "check_user_password: user password is empty",
+                incomplete_reason,
             )
             if row["case"] == "fault-bad-cfm":
-                required += ("parse_enc_method: StdCF CFM: Bogus",)
+                required += ("parse_enc_method: StdCF CFM: /Bogus",)
+            elif row["case"] == "fault-scalar-cfm":
+                required += ("parse_enc_method: StdCF CFM: 42",)
         elif outcome == "malformed":
             required += (
-                "encrypted PDF found, user password is empty, will attempt to decrypt",
+                "check_user_password: user password is empty",
                 "pdf_stream_decrypt_reader: decrypting AESV2 stream in bounded CBC blocks",
-                "PDF object-stream parsing did not complete",
+                incomplete_reason,
             )
-            if row["case"] == "fault-truncated-ciphertext":
-                required += ("PDF AES stream has an invalid IV or ciphertext length",)
-            else:
-                required += ("PDF AES stream has invalid PKCS#7 padding",)
         if any(value not in text for value in required):
             fail(f"{row['case']} log is missing a required parser oracle")
         if (
             outcome == "unsupported"
-            and row["case"] != "fault-bad-cfm"
+            and row["case"] not in ("fault-bad-cfm", "fault-scalar-cfm")
             and "parse_enc_method: StdCF CFM:" in text
         ):
             fail(f"{row['case']} unexpectedly selected a malformed crypt method")
-        incomplete = "PDF object-stream parsing did not complete" in text
+        incomplete = incomplete_reason in text
         if incomplete != (malformed or outcome != "detection"):
             fail(f"{row['case']} malformed-status oracle is incorrect")
         has_bounded_rc4 = (
@@ -402,7 +410,7 @@ def main():
             "pdf_stream_decrypt_reader: decrypting AESV3 stream in bounded CBC blocks" in text
         )
         has_empty_password = (
-            "encrypted PDF found, user password is empty, will attempt to decrypt" in text
+            "check_user_password: user password is empty" in text
         )
         if outcome == "unsupported":
             expected_diagnostics = (False, False, False, True)
@@ -465,11 +473,20 @@ def main():
             fail(f"{row['case']} structured report target is incorrect")
         if outcome == "detection":
             if (
-                report.get("status") != 0
-                or report.get("verdict") not in (2, 3)
+                report.get("verdict") not in (2, 3)
                 or report.get("completion") != "DETECTION_TERMINATED"
             ):
                 fail(f"{row['case']} structured detection outcome is incorrect")
+            if row["case"] == "malformed":
+                if (
+                    report.get("status") != 26
+                    or report.get("reason") != "PDF object-stream parsing did not complete"
+                    or not isinstance(report.get("skipped_operations"), int)
+                    or report["skipped_operations"] < 1
+                ):
+                    fail("malformed structured detection did not retain its parse failure")
+            elif report.get("status") != 0 or report.get("skipped_operations") != 0:
+                fail(f"{row['case']} structured detection is not clean")
         elif outcome == "password":
             reason = report.get("reason")
             if (

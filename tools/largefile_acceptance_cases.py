@@ -35,10 +35,20 @@ RECORD_HEADER = [
 ]
 CASE_ROOT_HEADER = ["kind", "id", "case_id", "relative_root"]
 CASE_ROOT_PATH = "provenance/case-evidence-roots.tsv"
+LIBRARY_EDGE_BYTES = 32 * 1024 * 1024 * 1024
+LIBRARY_TRACE_HEADER = [
+    "sequence", "timestamp_ns", "phase", "rss_kb", "tree_rss_kb",
+    "process_count", "root_pid", "sampled_pids", "phase_object_id",
+    "phase_recursion_level", "phase_subject_bytes",
+]
 
 HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 CASE_ID_RE = re.compile(r"[a-z0-9_-]+:[^\t,]+:[a-z0-9_-]+\Z")
 NONNEGATIVE_RE = re.compile(r"[0-9]+\Z")
+WHOLE_OBJECT_DETECTION_CASE = (
+    "matcher", "fuzzy-image", "matcher:fuzzy-image:required-behavior",
+)
+FUZZY_IMAGE_ALERTS = {"logo.png.good", "logo.png.good.UNOFFICIAL"}
 RESOURCE_PHASE_TOKEN_RE = re.compile(
     r"(?:"
     r"(?P<measured>rss|pcre|post-pcre|temporary)(?:<=|<)[0-9]+(?:[A-Za-z]+)?|"
@@ -121,6 +131,12 @@ def fail(message: str) -> None:
     raise ValueError(message)
 
 
+def fuzzy_image_evidence():
+    """Load the specialized verifier only when checking the whole-object case."""
+    import largefile_fuzzy_image_evidence
+    return largefile_fuzzy_image_evidence
+
+
 def load_json(value: str, label: str):
     """Parse one structured JSON value without accepting duplicate keys."""
     def reject_duplicate_keys(pairs):
@@ -177,7 +193,13 @@ def parse_resource_phases(value: str, line_number: int) -> set[str]:
             expected_operator, expected_value = RESOURCE_PHASE_BUDGETS[phase]
             actual_operator = budget_match.group("operator")
             actual_value = int(budget_match.group("value"))
-            if actual_operator != expected_operator or actual_value > expected_value:
+            # Historical records declared an inclusive RSS ceiling. Accept
+            # that syntax for compatibility; qualifying resource records
+            # still have to pass the independent strict RSS validator.
+            allowed_operators = {expected_operator}
+            if phase == "rss":
+                allowed_operators.add("<")
+            if actual_operator not in allowed_operators or actual_value > expected_value:
                 fail(
                     f"acceptance record exceeds the {phase} resource budget "
                     f"at line {line_number}: {token!r}"
@@ -242,6 +264,13 @@ def verify_service_fixture(
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != expected_size:
             fail(f"{label} fixture size/type changed for {role}")
+        for key, field in (
+            ("device", "st_dev"), ("inode", "st_ino"),
+            ("mtime_ns", "st_mtime_ns"), ("ctime_ns", "st_ctime_ns"),
+        ):
+            if key in identity and (type(identity[key]) is not int or
+                                    identity[key] != getattr(before, field)):
+                fail(f"{label} fixture {key} metadata differs for {role}")
         allocated = before.st_blocks * 512
         if expected_allocated is not None and allocated != expected_allocated:
             fail(f"{label} fixture allocation changed for {role}")
@@ -287,6 +316,9 @@ def verify_direct_scan_artifacts(
     if "provenance/direct-oracle.json" not in artifact_names:
         fail(f"direct scan record does not retain its independent oracle at line {line_number}")
     oracle = load_json_object(oracle_path.read_text(encoding="utf-8"), "direct scan oracle")
+    if row["completion"] == "DETECTION_TERMINATED" and \
+            (type(oracle.get("alert_offset")) is not int or oracle["alert_offset"] < 0):
+        fail(f"direct scan oracle lacks an integer alert offset at line {line_number}")
     if oracle.get("case_id") != row["case_id"] or \
             oracle.get("alert_signature", "-") != row["alert_signature"] or \
             oracle.get("alert_offset") != (
@@ -332,6 +364,7 @@ def verify_direct_scan_artifacts(
             valid_outcome = valid_outcome and \
                 row["alert_offset_source"] == "structured-report" and \
                 row["alert_offset_evidence"] == report_name and \
+                type(report.get("last_alert_offset")) is int and \
                 report.get("last_alert_offset") == int(row["alert_offset"])
         elif row["alert_offset_scope"] == "nested-member":
             valid_outcome = valid_outcome and \
@@ -373,10 +406,217 @@ def verify_direct_scan_artifacts(
         fail(f"direct scan log lacks the size-limit diagnostic at line {line_number}")
 
 
+def verify_library_direct_artifacts(
+    row: dict[str, str], identity: dict, artifact_names: set[str], root: Path,
+    line_number: int, relocated: bool = False,
+) -> None:
+    """Bind a copy-free path/fd/fmap API case to its actual per-call report."""
+    required = {
+        "scan-report.jsonl", "provenance/probe-result.txt",
+        "provenance/oracle.json", "provenance/run.json",
+        "provenance/inputs-before.json", "provenance/inputs-after.json",
+        "provenance/source-content.sha256", "provenance/source-manifest.txt",
+        "provenance/probe-binary", "provenance/database.ndb",
+        "provenance/config.json", "provenance/acceptance-case-resources.tsv",
+        "provenance/samples.tsv",
+    }
+    if not required.issubset(artifact_names):
+        fail(f"library direct case lacks report/probe/oracle artifacts at line {line_number}")
+    api = row["id"]
+    suffix = row["case_id"].rsplit(":", 1)[-1]
+    mode = {"clean-edge": "clean", "detection-edge": "detect", "limit-edge": "limit"}.get(suffix)
+    if row["kind"] != "library" or api not in {"path", "fd", "fmap"} or mode is None:
+        fail(f"library direct case has an unsupported API/outcome at line {line_number}")
+    if any(type(identity.get(field)) is not int
+           for field in ("device", "inode", "mtime_ns", "ctime_ns")):
+        fail(f"library direct case lacks pre-scan file metadata at line {line_number}")
+    oracle_path = safe_evidence_file(root, "provenance/oracle.json", "library direct oracle")
+    oracle = load_json_object(oracle_path.read_text(encoding="utf-8"), "library direct oracle")
+    canonical_manifest = safe_evidence_file(
+        root, "provenance/source-content.sha256", "library canonical source manifest",
+    )
+    release_manifest = safe_evidence_file(
+        root, "provenance/source-manifest.txt", "library release source manifest",
+    )
+    config = safe_evidence_file(root, "provenance/config.json", "library scan config")
+    expected_offset = int(row["alert_offset"]) if row["completion"] == "DETECTION_TERMINATED" else None
+    if sha256(oracle_path) != row["oracle_sha256"] or \
+            type(oracle.get("version")) is not int or oracle["version"] != 1 or \
+            oracle.get("case_id") != row["case_id"] or \
+            oracle.get("api") != api or oracle.get("mode") != mode or \
+            oracle.get("input") != identity["input"] or \
+            oracle.get("fixture_role") != row["fixture_role"] or \
+            oracle.get("size") != identity["size"] or \
+            oracle.get("sha256") != row["fixture_sha256"] or \
+            oracle.get("completion") != row["completion"] or \
+            oracle.get("case_exit_code") != int(row["exit_code"]) or \
+            oracle.get("alert_signature") != row["alert_signature"] or \
+            oracle.get("alert_offset") != expected_offset or \
+            oracle.get("alert_offset_scope") != row["alert_offset_scope"] or \
+            oracle.get("source_manifest_sha256") != sha256(canonical_manifest) or \
+            row["source_manifest_sha256"] != sha256(canonical_manifest) or \
+            release_manifest.read_bytes() != canonical_manifest.read_bytes() or \
+            oracle.get("config_sha256") != row["config_sha256"] or \
+            row["config_sha256"] != sha256(config) or \
+            oracle.get("database_sha256") != row["database_sha256"]:
+        fail(f"library direct oracle contradicts the retained case at line {line_number}")
+    if mode == "limit" and oracle.get("reason") != row["reason"]:
+        fail(f"library direct limit oracle contradicts the retained case at line {line_number}")
+    probe_path = safe_evidence_file(root, "provenance/probe-binary", "library probe binary")
+    database = safe_evidence_file(root, "provenance/database.ndb", "library synthetic database")
+    if oracle.get("probe_binary_sha256") != sha256(probe_path) or \
+            row["build_identity_sha256"] != sha256(probe_path) or \
+            sha256(database) != row["database_sha256"]:
+        fail(f"library direct probe/database identity differs at line {line_number}")
+    report_path = safe_evidence_file(root, "scan-report.jsonl", "library direct report")
+    lines = [line for line in report_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(lines) != 1:
+        fail(f"library direct case lacks exactly one report at line {line_number}")
+    report = load_json_object(lines[0], "library direct report")
+    command_path = safe_evidence_file(root, "provenance/run.json", "library command result")
+    command = load_json_object(command_path.read_text(encoding="utf-8"), "library command result")
+    argv = command.get("probe_argv")
+    origin_root = None
+    if isinstance(argv, list) and len(argv) == 8 and isinstance(argv[0], str):
+        probe_argv_path = Path(argv[0])
+        if probe_argv_path.is_absolute() and ".." not in probe_argv_path.parts:
+            origin_root = probe_argv_path.parent.parent
+    if type(command.get("version")) is not int or command["version"] != 1 or \
+            type(command.get("exit_code")) is not int or command["exit_code"] != 0 or \
+            command.get("input_stable") is not True or \
+            command.get("oracle_sha256") != row["oracle_sha256"] or \
+            command.get("certsdir") != "/workspace/source/certs" or \
+            origin_root is None or (not relocated and origin_root != root) or \
+            argv != [str(origin_root / "provenance/probe-binary"), api, mode,
+                     identity["input"], str(origin_root / "provenance/database.ndb"),
+                     command.get("certsdir"), str(origin_root / "tmp"),
+                     str(origin_root / "scan-report.jsonl")]:
+        fail(f"library direct command did not bind the selected API/input at line {line_number}")
+    result_path = safe_evidence_file(root, "provenance/probe-result.txt", "library probe result")
+    result_lines = result_path.read_text(encoding="utf-8").splitlines()
+    fields = result_lines[0].split("\t") if len(result_lines) == 1 else []
+    names = ("api", "mode", "status", "verdict", "scanned", "signatures", "alert")
+    if len(fields) != len(names) or any(not field.startswith(name + "=")
+                                          for field, name in zip(fields, names)):
+        fail(f"library direct probe result is malformed at line {line_number}")
+    actual = {name: field[len(name) + 1:] for name, field in zip(names, fields)}
+    if actual["api"] != api or actual["mode"] != mode or actual["signatures"] != "1" or \
+            any(NONNEGATIVE_RE.fullmatch(actual[name]) is None
+                for name in ("status", "verdict", "scanned")):
+        fail(f"library direct probe result has wrong case identity at line {line_number}")
+    for field in (
+        "logical_bytes", "matcher_bytes", "contiguous_bytes", "temporary_bytes",
+        "files_scanned", "max_recursion_depth", "elapsed_ms", "parser_operations",
+        "detector_operations", "skipped_operations",
+    ):
+        if type(report.get(field)) is not int or report[field] != int(row[field]):
+            fail(f"library direct report {field} differs from its case at line {line_number}")
+    edge = LIBRARY_EDGE_BYTES
+    expected_size = edge + (mode == "limit")
+    if identity["size"] != expected_size:
+        fail(f"library direct case lacks exact edge size at line {line_number}")
+    if report.get("version") != 1 or report.get("target") != identity["input"] or \
+            type(report.get("root_size")) is not int or report["root_size"] != identity["size"] or \
+            report.get("completion") != row["completion"] or \
+            report.get("max_file_size") != edge or \
+            report.get("max_scan_size") != 2 * edge or \
+            report.get("max_matcher_work") != 8 * edge or \
+            report.get("max_contiguous_size") != edge or \
+            report.get("max_pcre_file_size") != edge or \
+            report.get("max_temporary_size") != 2 * edge or \
+            report.get("max_scan_time") != 14_400_000:
+        fail(f"library direct report has wrong input/outcome/limits at line {line_number}")
+    status, verdict = report.get("status"), report.get("verdict")
+    if type(status) is not int or type(verdict) is not int or \
+            actual["status"] != str(status) or actual["verdict"] != str(verdict) or \
+            actual["alert"] != (report.get("last_alert") or "-"):
+        fail(f"library direct probe result contradicts its report at line {line_number}")
+    scanned = int(actual["scanned"])
+    if mode == "clean":
+        valid = status == 0 and verdict in (0, 1) and \
+            scanned >= identity["size"] and report["logical_bytes"] == identity["size"] and \
+            report["files_scanned"] > 0 and report["skipped_operations"] == 0 and \
+            report.get("last_alert") in (None, "") and report.get("last_alert_offset") is None
+    elif mode == "detect":
+        valid = status == 1 and verdict in (2, 3) and \
+            expected_offset is not None and expected_offset < identity["size"] and \
+            row["alert_offset_scope"] == "root-input" and \
+            row["alert_offset_source"] == "structured-report" and \
+            row["alert_offset_evidence"] == "scan-report.jsonl" and \
+            report.get("last_alert") == row["alert_signature"] and \
+            type(report.get("last_alert_offset")) is int and \
+            report["last_alert_offset"] == expected_offset and \
+            scanned > expected_offset and report["skipped_operations"] == 0
+    else:
+        valid = status == 24 and verdict in (0, 1) and scanned == 0 and \
+            row["reason"] == "Heuristics.Limits.Exceeded.MaxFileSize" and \
+            report.get("reason") == row["reason"] and \
+            report["files_scanned"] == 0 and \
+            report["logical_bytes"] == 0 and report["matcher_bytes"] == 0 and \
+            report["parser_operations"] == 0 and report["skipped_operations"] > 0 and \
+            report.get("last_alert") in (None, "") and report.get("last_alert_offset") is None
+    if not valid:
+        fail(f"library direct report contradicts its case at line {line_number}")
+    verify_library_direct_trace(row, root, line_number)
+    temporary = root / "tmp"
+    if not temporary.is_dir() or temporary.is_symlink() or any(temporary.iterdir()):
+        fail(f"library direct temporary root is not clean at line {line_number}")
+
+
+def verify_library_direct_trace(row: dict[str, str], root: Path, line_number: int) -> None:
+    """Recheck a library case's raw process-tree samples at acceptance time."""
+    import largefile_acceptance_resources as resources
+
+    resource_path = safe_evidence_file(
+        root, resources.RESOURCE_PATH, "library measured resource row",
+    )
+    resource_rows = resources.read_resources(resource_path)
+    if len(resource_rows) != 1:
+        fail(f"library direct case lacks one resource row at line {line_number}")
+    key = (row["kind"], row["id"], row["case_id"])
+    resources.validate_resource_rows(resource_rows, {key: row}, (key[:2],))
+    resource = resource_rows[0]
+    if resources.resource_marker(row["resource_phase"]) != sha256(resource_path):
+        fail(f"library direct case does not bind its resource row at line {line_number}")
+    trace_path = safe_evidence_file(root, "provenance/samples.tsv", "library raw RSS trace")
+    samples = read_tsv(trace_path, LIBRARY_TRACE_HEADER)
+    if not samples or len(samples) != int(resource["sample_count"]):
+        fail(f"library direct case has no matching raw sample count at line {line_number}")
+    previous_time = 0
+    root_pid = None
+    peak = 0
+    for sequence, sample in enumerate(samples, start=1):
+        numeric = ("sequence", "timestamp_ns", "rss_kb", "tree_rss_kb",
+                   "process_count", "root_pid")
+        if any(NONNEGATIVE_RE.fullmatch(sample[field]) is None for field in numeric):
+            fail(f"library direct sample has an invalid numeric field at line {line_number}")
+        timestamp = int(sample["timestamp_ns"])
+        pid = sample["root_pid"]
+        pids = sample["sampled_pids"].split(",")
+        if int(sample["sequence"]) != sequence or timestamp <= previous_time or \
+                int(pid) < 1 or (root_pid is not None and pid != root_pid) or \
+                int(sample["process_count"]) < 1 or len(pids) != int(sample["process_count"]) or \
+                len(set(pids)) != len(pids) or pid not in pids or \
+                any(NONNEGATIVE_RE.fullmatch(value) is None or int(value) < 1 for value in pids) or \
+                int(sample["rss_kb"]) > int(sample["tree_rss_kb"]):
+            fail(f"library direct sample trace is inconsistent at line {line_number}")
+        if sample["phase"] not in {"workload", "before-pcre", "deep-parse", "complete"}:
+            fail(f"library direct case unexpectedly entered PCRE at line {line_number}")
+        root_pid = pid
+        previous_time = timestamp
+        peak = max(peak, int(sample["tree_rss_kb"]))
+    if peak != int(resource["rss_peak_kb"]):
+        fail(f"library direct RSS peak differs from raw samples at line {line_number}")
+
+
 def verify_alert_offset_artifact(
     row: dict[str, str], root: Path, line_number: int,
 ) -> None:
     """Recheck the explicitly scoped offset source retained by a case."""
+    validate_detection_binding(row, line_number)
+    if row["alert_offset_scope"] == "whole-object":
+        fuzzy_image_evidence().verify_capture(row, root, sys.modules[__name__])
+        return
     path = safe_evidence_file(
         root, row["alert_offset_evidence"],
         f"acceptance record offset evidence at line {line_number}",
@@ -391,6 +631,7 @@ def verify_alert_offset_artifact(
         report = load_json_object(reports[0], "root-input offset report")
         if report.get("completion") != "DETECTION_TERMINATED" or \
                 report.get("last_alert") != row["alert_signature"] or \
+                type(report.get("last_alert_offset")) is not int or \
                 report.get("last_alert_offset") != int(row["alert_offset"]):
             fail(f"root-input offset report contradicts its acceptance record at line {line_number}")
         return
@@ -404,6 +645,122 @@ def verify_alert_offset_artifact(
     trace = rf"(?:^|[ \t])signature {escaped} matched at {re.escape(row['alert_offset'])}(?=[ \t\r\n]|$)"
     if re.search(trace, path.read_text(encoding="utf-8", errors="replace")) is None:
         fail(f"nested-member matcher log lacks the exact signature offset at line {line_number}")
+
+
+def verify_pcre_exact_tail_derivation(
+    row: dict[str, str], root: Path, artifact_names: set[str], line_number: int,
+) -> None:
+    """Bind an R04 exact-tail row to one independently verified R13 PCRE run.
+
+    The R13 full-subject case ID is retained, not renamed. Its detection leg
+    may be reused only when a separate oracle, native alert offset, and R04
+    resource row all describe that same execution.
+    """
+    import largefile_acceptance_resources as resources
+    import largefile_pcre_exact_tail_oracle_preflight as preflight
+    import largefile_pcre_phase_evidence as pcre
+
+    proof_name = "provenance/pcre-rss-phase-evidence.json"
+    oracle_name = "provenance/pcre-exact-tail-oracle.json"
+    resource_name = resources.RESOURCE_PATH
+    required = {proof_name, oracle_name, resource_name, row["alert_offset_evidence"]}
+    if not required <= artifact_names:
+        fail(f"PCRE exact-tail case lacks retained derivation artifacts at line {line_number}")
+
+    proof_path = safe_evidence_file(root, proof_name, "PCRE phase proof")
+    document, _, samples = pcre.validate_with_summary(proof_path, root)
+    by_role = {item["role"]: item for item in document["artifacts"]}
+    subject = document["subject"]
+    if row["sanitizer"] not in {"development", "release"}:
+        fail(f"PCRE exact-tail case has unsupported sanitizer identity at line {line_number}")
+    if row["sanitizer"] == "release":
+        required.add(preflight.PREFLIGHT_NAME)
+        if not required <= artifact_names:
+            fail(f"PCRE exact-tail release case lacks retained preflight at line {line_number}")
+    report_name = by_role["detection-scan-report"]["path"]
+    if row["alert_offset_evidence"] != report_name or \
+            row["source_manifest_sha256"] != document["source_manifest_sha256"] or \
+            row["build_identity_sha256"] != document["identity"]["build_identity"]["sha256"] or \
+            row["config_sha256"] != by_role["detection-config"]["sha256"] or \
+            row["database_sha256"] != by_role["detection-database"]["sha256"] or \
+            row["fixture_sha256"] != by_role["fixture"]["sha256"] or \
+            row["platform"] != document["platform"] or \
+            row["fixture_role"] != "pcre-exact-root" or \
+            row["alert_signature"] != subject["expected_signature"] or \
+            row["alert_offset"] != str(subject["expected_offset"]):
+        fail(f"PCRE exact-tail case differs from its verified detection run at line {line_number}")
+
+    oracle_path = safe_evidence_file(root, oracle_name, "PCRE exact-tail oracle")
+    oracle = load_json_object(oracle_path.read_text(encoding="utf-8"), "PCRE exact-tail oracle")
+    marker_hex = oracle.get("marker_hex")
+    if oracle.get("version") != 1 or oracle.get("case_id") != row["case_id"] or \
+            oracle.get("fixture_sha256") != row["fixture_sha256"] or \
+            oracle.get("signature") != row["alert_signature"] or \
+            type(oracle.get("offset")) is not int or \
+            oracle["offset"] != subject["expected_offset"] or \
+            not isinstance(marker_hex, str) or \
+            not re.fullmatch(r"(?:[0-9a-f]{2}){1,1048576}", marker_hex) or \
+            row["oracle_sha256"] != sha256(oracle_path):
+        fail(f"PCRE exact-tail oracle is not independently bound at line {line_number}")
+    marker = bytes.fromhex(marker_hex)
+    fixture = Path(by_role["fixture"]["path"])
+    if not fixture.is_absolute():
+        fixture = root / fixture
+    if oracle["offset"] + len(marker) > pcre.EXACT_SIZE_BYTES:
+        fail(f"PCRE exact-tail marker extends beyond the root at line {line_number}")
+    with fixture.open("rb") as stream:
+        stream.seek(oracle["offset"])
+        if stream.read(len(marker)) != marker:
+            fail(f"PCRE exact-tail oracle marker is absent from the root at line {line_number}")
+    if row["sanitizer"] == "release":
+        preflight.validate_release_binding(root, document, by_role, oracle_path, fixture)
+
+    report = load_json_object(
+        safe_evidence_file(root, report_name, "PCRE detection report").read_text(encoding="utf-8"),
+        "PCRE detection report",
+    )
+    if report.get("version") != 1 or \
+            type(report.get("last_alert_offset")) is not int or \
+            report["last_alert_offset"] != oracle["offset"] or \
+            row["exit_code"] != str(subject["exit_code"]) or \
+            any(type(report.get(field)) is not int or
+                report[field] != int(row[field]) for field in (
+                    "logical_bytes", "matcher_bytes", "contiguous_bytes",
+                    "temporary_bytes", "files_scanned", "max_recursion_depth",
+                    "elapsed_ms", "parser_operations", "detector_operations",
+                    "skipped_operations",
+                )):
+        fail(f"PCRE exact-tail native report differs from its case at line {line_number}")
+
+    original_rows = resources.read_resources(
+        safe_evidence_file(root, by_role["detection-resource-row"]["path"],
+                           "PCRE detection resource row"))
+    derived_path = safe_evidence_file(root, resource_name, "PCRE derived resource row")
+    derived_rows = resources.read_resources(derived_path)
+    matching = [item for item in derived_rows if
+                (item["kind"], item["id"], item["case_id"]) ==
+                ("matcher", "pcre", "matcher:pcre:exact-tail")]
+    if len(original_rows) != 1 or len(matching) != 1 or \
+            resources.resource_marker(row["resource_phase"]) != sha256(derived_path) or \
+            any(matching[0][field] != original_rows[0][field]
+                for field in resources.RESOURCE_HEADER if field != "case_id") or \
+            int(matching[0]["sample_count"]) != samples["detection"]["sample_count"]:
+        fail(f"PCRE exact-tail resource row is not a faithful derivation at line {line_number}")
+
+
+def validate_detection_binding(row: dict[str, str], line_number: int) -> None:
+    """Keep the one whole-object case disjoint from positional detections."""
+    if (row["kind"], row["id"], row["case_id"]) == WHOLE_OBJECT_DETECTION_CASE:
+        fuzzy_image_evidence().validate_binding(row)
+    elif row["alert_signature"] == "-" or \
+            not isinstance(row["alert_offset"], str) or \
+            not NONNEGATIVE_RE.fullmatch(row["alert_offset"]) or \
+            (row["alert_offset_scope"], row["alert_offset_source"]) not in {
+                ("root-input", "structured-report"), ("nested-member", "matcher-debug-log"),
+            }:
+        fail(f"detection case lacks an exact alert binding at line {line_number}")
+    if row["alert_offset_evidence"] in {"", "-"}:
+        fail(f"detection case lacks explicit offset scope/source evidence at line {line_number}")
 
 
 def safe_evidence_file(root: Path, value: str, label: str) -> Path:
@@ -641,6 +998,8 @@ def validate_records(
         if row["exit_code"] not in {"0", "1", "2"}:
             fail(f"acceptance record has an invalid exit code at line {line_number}")
         completion = row["completion"]
+        if case_key == WHOLE_OBJECT_DETECTION_CASE and completion != "DETECTION_TERMINATED":
+            fail(f"whole-object fuzzy-image behavior requires detection at line {line_number}")
         if completion not in completions:
             fail(f"acceptance record has an invalid completion at line {line_number}")
         allowed_completions = case_completion_contract(row["case_id"])
@@ -659,13 +1018,7 @@ def validate_records(
         if row["exit_code"] != expected_exit or row["verdict"] not in verdicts:
             fail(f"acceptance record has contradictory outcome fields at line {line_number}")
         if completion == "DETECTION_TERMINATED":
-            if row["alert_signature"] == "-" or not NONNEGATIVE_RE.fullmatch(row["alert_offset"]):
-                fail(f"detection case lacks an exact alert binding at line {line_number}")
-            if (row["alert_offset_scope"], row["alert_offset_source"]) not in {
-                ("root-input", "structured-report"),
-                ("nested-member", "matcher-debug-log"),
-            } or row["alert_offset_evidence"] in {"", "-"}:
-                fail(f"detection case lacks explicit offset scope/source evidence at line {line_number}")
+            validate_detection_binding(row, line_number)
         elif row["alert_signature"] != "-" or row["alert_offset"] != "-":
             fail(f"non-detection case carries an alert binding at line {line_number}")
         elif (row["alert_offset_scope"], row["alert_offset_source"],
@@ -742,8 +1095,15 @@ def validate_records(
                     )
             inputs_path = root / "provenance/service-inputs-before.json"
             after_inputs_path = root / "provenance/service-inputs-after.json"
-            direct_inputs_path = root / "provenance/direct-inputs-before.json"
-            direct_after_path = root / "provenance/direct-inputs-after.json"
+            library_direct = key[0] == "library" and key[1] in {"path", "fd", "fmap"}
+            direct_inputs_path = root / (
+                "provenance/inputs-before.json" if library_direct
+                else "provenance/direct-inputs-before.json"
+            )
+            direct_after_path = root / (
+                "provenance/inputs-after.json" if library_direct
+                else "provenance/direct-inputs-after.json"
+            )
             direct_present = (
                 direct_inputs_path.exists() or direct_inputs_path.is_symlink() or
                 direct_after_path.exists() or direct_after_path.is_symlink()
@@ -801,8 +1161,8 @@ def validate_records(
                     fail(f"service input fixture role has conflicting hashes at line {line_number}")
                 fixture_bound = True
             if direct_present:
-                if key != ("clamscan", "file"):
-                    fail(f"direct input identity is only valid for clamscan:file at line {line_number}")
+                if key != ("clamscan", "file") and not library_direct:
+                    fail(f"direct input identity is not valid for this capability at line {line_number}")
                 if not direct_inputs_path.is_file() or not direct_after_path.is_file():
                     fail(f"direct input identity requires before and after evidence at line {line_number}")
                 if direct_inputs_path not in artifact_paths or direct_after_path not in artifact_paths:
@@ -825,10 +1185,20 @@ def validate_records(
                         not isinstance(identity.get("input"), str) or \
                         type(identity.get("size")) is not int:
                     fail(f"direct input identity does not match its case at line {line_number}")
-                verify_direct_scan_artifacts(row, identity, set(artifact_names), root, line_number)
+                if library_direct:
+                    verify_library_direct_artifacts(
+                        row, identity, set(artifact_names), root, line_number,
+                        relocated=evidence_root is not None and root != evidence_root.resolve(),
+                    )
+                else:
+                    verify_direct_scan_artifacts(row, identity, set(artifact_names), root, line_number)
                 verify_service_fixture(
                     identity, row["fixture_sha256"], role, label="direct input",
                 )
+                fixture_bound = True
+            if case_key == ("matcher", "pcre", "matcher:pcre:exact-tail"):
+                verify_pcre_exact_tail_derivation(
+                    row, root, set(artifact_names), line_number)
                 fixture_bound = True
             if not fixture_bound and row["fixture_sha256"] not in artifact_hashes:
                 # Runtime/parser evidence may not have service-input JSON, but

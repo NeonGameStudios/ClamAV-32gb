@@ -3455,7 +3455,9 @@ cl_error_t cli_bytecode_prepare2(struct cl_engine *engine, struct cli_all_bc *bc
         return CL_SUCCESS;
     }
 
-    engine->bytecode_mode = CL_BYTECODE_MODE_AUTO;
+    /* The caller selected Auto, forced interpreter/JIT, or comparison mode.
+     * Replacing that choice here silently runs qualification in the wrong
+     * runtime and also disables the caller's fail-closed forced-JIT policy. */
     cli_detect_environment(&bcs->env);
     switch (bcs->env.arch) {
         case arch_i386:
@@ -3634,7 +3636,8 @@ int cli_bytecode_file_size_compatible(uint64_t file_size)
 cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
                                 const struct cli_all_bc *bcs, unsigned bc_idx,
                                 const uint32_t *lsigcnt,
-                                const uint64_t *lsigsuboff, fmap_t *map)
+                                const uint64_t *lsigsuboff, fmap_t *map,
+                                uint64_t alert_anchor)
 {
     cl_error_t ret;
     struct cli_bc_ctx ctx;
@@ -3739,8 +3742,18 @@ cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
     }
     if (ctx.virname) {
         cl_error_t rc;
+        uint64_t discarded_offset;
         cli_dbgmsg("Bytecode found virus: %s\n", ctx.virname);
 
+        /* This successful CBC detection owns the optional alert coordinate.
+         * Do not let prior matcher work supply a stale offset when this
+         * logical trigger has no unique anchor. */
+        (void)cli_scan_report_take_match_offset(cctx->report, &discarded_offset);
+        /* Attribute only a sole, unique logical-trigger anchor supplied by
+         * the matcher. This is not an inferred bytecode-internal position;
+         * compound/repeated/unknown triggers deliberately supply NONE. */
+        if (alert_anchor != CLI_OFF_NONE64 && alert_anchor < (uint64_t)map->len)
+            cli_set_match_offset(cctx, alert_anchor);
         rc = cli_append_virus(cctx, ctx.virname);
 
         bytecode_context_reset(&ctx);

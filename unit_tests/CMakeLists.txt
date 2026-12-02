@@ -107,6 +107,105 @@ endif()
 #
 # Test executables
 #
+# Tiny direct-cache observer cases. Separate translation units and disabled LTO
+# preserve the syscall wrapper boundary. No scanner or large fixture is used.
+# Missing build-header support is SKIPPED, never a supported positive pass;
+# runtime denial/unavailability on a supported build fails the real-query case.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+   CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    add_executable(check_ram_db_load_attestation
+        check_ram_db_load_attestation.c
+        ${PROJECT_SOURCE_DIR}/clamscan/ram_db_load_attestation.c
+        ${PROJECT_SOURCE_DIR}/clamscan/ram_db_load_attestation.h)
+    target_include_directories(check_ram_db_load_attestation PRIVATE
+        ${PROJECT_SOURCE_DIR}/clamscan)
+    target_link_libraries(check_ram_db_load_attestation PRIVATE OpenSSL::Crypto)
+    add_test(NAME ram_db_load_attestation COMMAND check_ram_db_load_attestation)
+    set_tests_properties(ram_db_load_attestation PROPERTIES
+        TIMEOUT 30 RUN_SERIAL TRUE LABELS "ram;database;attestation")
+
+    add_executable(check_ram_cache_observer
+        check_ram_cache_observer.c
+        ${PROJECT_SOURCE_DIR}/libclamav/ram_cache_observer.c)
+    target_include_directories(check_ram_cache_observer PRIVATE
+        ${CMAKE_BINARY_DIR} ${PROJECT_SOURCE_DIR}/libclamav)
+    set_target_properties(check_ram_cache_observer PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION FALSE)
+    target_compile_options(check_ram_cache_observer PRIVATE "-fno-lto")
+    target_link_options(check_ram_cache_observer PRIVATE "-fno-lto" "-Wl,--wrap=syscall")
+    add_test(NAME ram_cache_observer COMMAND check_ram_cache_observer)
+    set_tests_properties(ram_cache_observer PROPERTIES
+        TIMEOUT 30 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
+        LABELS "ram;native;cache-observation")
+endif()
+
+# R28 source-only standalone ROI harness ports. These explicit build targets are
+# excluded from the default build and are NOT registered as runnable CTests.
+# Native startup pipes/ACK and retained-custody quarantine exit86 require a
+# reviewed, source-bound external runner after the testing hold is lifted.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+   CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    function(add_ram_owned_harness name)
+        add_executable(${name} EXCLUDE_FROM_ALL
+            ${name}.c
+            ram_owned_startup.h
+            ${PROJECT_SOURCE_DIR}/libclamav/ram_owned_input.c
+            ${PROJECT_SOURCE_DIR}/libclamav/ram_cache_observer.c
+            ${PROJECT_SOURCE_DIR}/libclamav/ram_swap_check.c)
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_BINARY_DIR} ${PROJECT_SOURCE_DIR}/libclamav)
+        target_compile_definitions(${name} PRIVATE _FILE_OFFSET_BITS=64)
+        set_target_properties(${name} PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION FALSE UNITY_BUILD FALSE)
+        target_compile_options(${name} PRIVATE "-fno-lto")
+        target_link_options(${name} PRIVATE "-fno-lto")
+        foreach(roi_wrap IN LISTS ARGN)
+            target_link_options(${name} PRIVATE "-Wl,--wrap=${roi_wrap}")
+        endforeach()
+        target_link_libraries(${name} PRIVATE OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
+    endfunction()
+    add_ram_owned_harness(check_ram_owned_admission
+        cli_ram_cache_observe close fallocate fallocate64 pread pread64)
+    add_ram_owned_harness(check_ram_owned_range
+        cli_ram_cache_observe close pread pread64 EVP_DigestUpdate crc32
+        EVP_MD_CTX_new EVP_md5 EVP_DigestFinal_ex EVP_sha1
+        pthread_mutex_unlock pthread_mutex_trylock)
+    add_ram_owned_harness(check_ram_owned_transform
+        cli_ram_cache_observe close pread pread64 pwrite pwrite64
+        ftruncate ftruncate64 pthread_mutex_unlock pthread_mutex_init
+        pthread_mutex_destroy EVP_DigestUpdate)
+    # Transport-only probe: no fixture, scanner, automatic build or CTest run.
+    # A separately reviewed parent must drive bounded positive/negative cases.
+    add_executable(check_ram_owned_startup EXCLUDE_FROM_ALL
+        check_ram_owned_startup.c ram_owned_startup.h)
+    target_compile_definitions(check_ram_owned_startup PRIVATE _FILE_OFFSET_BITS=64)
+    set_target_properties(check_ram_owned_startup PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION FALSE UNITY_BUILD FALSE)
+    target_compile_options(check_ram_owned_startup PRIVATE "-fno-lto")
+    target_link_options(check_ram_owned_startup PRIVATE "-fno-lto")
+
+    # Runtime-only direct-alias ageing check. It must be launched as a
+    # nonroot child of PID 1 by an externally bounded Linux control; do not
+    # register it with CTest or include it in the default build.
+    if(ENABLE_STATIC_LIB)
+        add_executable(check_consumed_fmap_aging EXCLUDE_FROM_ALL
+            check_consumed_fmap_aging.c)
+        target_include_directories(check_consumed_fmap_aging PRIVATE
+            ${CMAKE_BINARY_DIR} ${PROJECT_SOURCE_DIR}/libclamav)
+        target_compile_definitions(check_consumed_fmap_aging PRIVATE
+            _FILE_OFFSET_BITS=64)
+        set_target_properties(check_consumed_fmap_aging PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION FALSE UNITY_BUILD FALSE)
+        target_compile_options(check_consumed_fmap_aging PRIVATE "-fno-lto")
+        target_link_options(check_consumed_fmap_aging PRIVATE
+            "-fno-lto" "-Wl,--wrap=madvise" "-Wl,--wrap=mmap")
+        target_link_libraries(check_consumed_fmap_aging PRIVATE
+            ClamAV::libclamav_static)
+    endif()
+endif()
+
 add_executable(check_clamav)
 target_sources(check_clamav
     PRIVATE
@@ -187,7 +286,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_STATIC_LIB)
         CLAMAV_TEST_BYTECODE_CONTEXT_WRAP
         CLAMAV_TEST_BYTECODE_EXTRACT_WRAP
         CLAMAV_TEST_BYTECODE_PREPARE_WRAP
-        CLAMAV_TEST_GETTIMEOFDAY_WRAP)
+        CLAMAV_TEST_GETTIMEOFDAY_WRAP
+        CLAMAV_TEST_PCRE_JOIN_WRAP)
     target_link_options(check_clamav PRIVATE
         "-Wl,--wrap=mspack_create_cab_decompressor"
         "-Wl,--wrap=mspack_create_chm_decompressor"
@@ -208,6 +308,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_STATIC_LIB)
         "-Wl,--wrap=realloc"
         "-Wl,--wrap=cli_writen"
         "-Wl,--wrap=close"
+        "-Wl,--wrap=fopen"
+        "-Wl,--wrap=feof"
         "-Wl,--wrap=fclose"
         "-Wl,--wrap=ferror"
         "-Wl,--wrap=fgets"
@@ -239,7 +341,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_STATIC_LIB)
         "-Wl,--wrap=cli_bytecode_context_alloc"
         "-Wl,--wrap=cli_bytecode_run"
         "-Wl,--wrap=cli_bytecode_context_destroy"
-        "-Wl,--wrap=gettimeofday")
+        "-Wl,--wrap=gettimeofday"
+        "-Wl,--wrap=pthread_join")
     if(HAVE_STAT64)
         target_link_options(check_clamav PRIVATE "-Wl,--wrap=stat64")
     endif()
@@ -707,6 +810,26 @@ if(ENABLE_LARGE_FILE_QUALIFICATION_TEST)
         TIMEOUT 14400)
 endif()
 
+# The pager's focused tests are opt-in because userfaultfd may be unavailable
+# or denied on ordinary development hosts. In the explicit Linux qualification
+# profile, select the dedicated Check test case and make the opt-in visible in
+# CTest so a passing test cannot silently skip all pager coverage.
+if(ENABLE_LARGE_FILE_QUALIFICATION_TEST AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME largefile_pcre_pager_unit
+        COMMAND check_clamav
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_property(TEST largefile_pcre_pager_unit PROPERTY
+        ENVIRONMENT
+            ${ENVIRONMENT}
+            CLAMAV_TEST_USERFAULTFD_PAGER=1
+            CK_RUN_SUITE=cl_suite
+            CK_RUN_CASE=fmap_pcre_pager)
+    set_tests_properties(largefile_pcre_pager_unit PROPERTIES
+        LABELS "largefile;qualification"
+        RUN_SERIAL TRUE
+        TIMEOUT 120)
+endif()
+
 # The large-file harness must accept a valid per-row detection and fail closed
 # when the scanner returns no detection. This test uses a synthetic corpus and
 # executable scanner stubs, so it does not require a ClamAV binary or large
@@ -717,6 +840,27 @@ add_test(NAME largefile_poc_fail_closed
 add_test(NAME largefile_source_guards
     COMMAND sh "${CMAKE_SOURCE_DIR}/tools/largefile_source_guards.sh"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+foreach(llvm_link_scenario monolithic components partial universal missing backend backend-monolithic)
+    add_test(NAME llvm_link_selection_${llvm_link_scenario}
+        COMMAND ${CMAKE_COMMAND}
+            "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
+            "-DBINARY_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            "-DSCENARIO=${llvm_link_scenario}"
+            -P "${CMAKE_SOURCE_DIR}/tools/llvm_link_selection_test.cmake")
+endforeach()
+if(ENABLE_STATIC_LIB)
+    add_executable(check_clamav_static_link check_clamav_static_link.c)
+    target_link_libraries(check_clamav_static_link PRIVATE ClamAV::libclamav_static)
+    add_test(NAME libclamav_static_link COMMAND check_clamav_static_link)
+endif()
+if(LLVM_FOUND)
+    add_executable(check_llvm_shutdown check_llvm_shutdown.cpp)
+    target_include_directories(check_llvm_shutdown PRIVATE ${LLVM_INCLUDE_DIRS})
+    target_link_directories(check_llvm_shutdown PRIVATE ${LLVM_LIBRARY_DIRS})
+    target_link_libraries(check_llvm_shutdown PRIVATE ClamAV::libclamav ${LLVM_LIBRARIES})
+    add_test(NAME llvm_shutdown_late_stream COMMAND check_llvm_shutdown)
+    add_test(NAME llvm_shutdown_early_stream COMMAND check_llvm_shutdown early)
+endif()
 add_test(NAME largefile_runtime_evidence_check
     COMMAND sh "${CMAKE_SOURCE_DIR}/tools/largefile_runtime_evidence_check_test.sh"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -726,6 +870,13 @@ add_test(NAME largefile_service_evidence_check
 add_test(NAME largefile_acceptance_case_schema
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/largefile_acceptance_cases_test.py"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME ram_residency_reject_before_hash
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/largefile_ram_residency_test.py"
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(ram_residency_reject_before_hash PROPERTIES
+        TIMEOUT 30 LABELS "ram;source-regression;mock-only")
+endif()
 add_test(NAME largefile_binary_literal_oracle
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/largefile_binary_literal_oracle_test.py"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

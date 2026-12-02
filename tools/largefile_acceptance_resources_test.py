@@ -121,6 +121,24 @@ class AcceptanceResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OOM event"):
             resources.validate(self.records, self.root)
 
+    def test_whole_workload_rss_is_strictly_limited_to_32_gib(self):
+        self.resource["rss_peak_kb"] = str(resources.MAX_RSS_KB)
+        self.resource["vas_peak_kb"] = str(resources.MAX_RSS_KB)
+        self._write_resources()
+        with self.assertRaisesRegex(ValueError, "32 GiB whole-workload ceiling"):
+            resources.validate_resource_rows(
+                [self.resource],
+                {(self.case["kind"], self.case["id"], self.case["case_id"]): self.case},
+            )
+
+    def test_whole_workload_rss_just_below_32_gib_is_accepted(self):
+        self.resource["rss_peak_kb"] = str(resources.MAX_RSS_KB - 1)
+        self.resource["vas_peak_kb"] = str(resources.MAX_RSS_KB - 1)
+        resources.validate_resource_rows(
+            [self.resource],
+            {(self.case["kind"], self.case["id"], self.case["case_id"]): self.case},
+        )
+
     def test_pss_and_vas_relationships_are_rejected(self):
         self.resource["pss_peak_kb"] = "101"
         self._write_resources()
@@ -147,6 +165,8 @@ class AcceptanceResourceTests(unittest.TestCase):
             "kind": "matcher",
             "id": "pcre",
             "case_id": "matcher:pcre:exact-tail",
+            "rss_peak_kb": "200",
+            "vas_peak_kb": "500",
             "pcre_rss_peak_kb": "200",
             "post_pcre_rss_peak_kb": "100",
         })
@@ -158,6 +178,27 @@ class AcceptanceResourceTests(unittest.TestCase):
         self._write_resources()
         with self.assertRaisesRegex(ValueError, "post-PCRE RSS"):
             resources.validate(self.records, self.root)
+
+    def test_pcre_phase_retains_separate_40_gib_ceiling(self):
+        self.case.update({
+            "kind": "matcher",
+            "id": "pcre",
+            "case_id": "matcher:pcre:exact-tail",
+        })
+        self.resource.update({
+            "kind": "matcher",
+            "id": "pcre",
+            "case_id": "matcher:pcre:exact-tail",
+            "pcre_rss_peak_kb": str(resources.PCRE_RSS_KB + 1),
+            "post_pcre_rss_peak_kb": "100",
+        })
+        self._write_records()
+        self._write_resources()
+        with self.assertRaisesRegex(ValueError, "PCRE RSS exceeds 40 GiB"):
+            resources.validate_resource_rows(
+                [self.resource],
+                {(self.case["kind"], self.case["id"], self.case["case_id"]): self.case},
+            )
 
     def test_non_pcre_case_cannot_claim_phase_peaks(self):
         self.resource["pcre_rss_peak_kb"] = "1"

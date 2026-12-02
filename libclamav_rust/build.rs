@@ -124,13 +124,25 @@ fn main() -> Result<(), &'static str> {
         let rustflags = env::var("RUSTFLAGS")
             .or_else(|_| env::var("CARGO_ENCODED_RUSTFLAGS"))
             .unwrap_or_default();
-        // Rust test links use -nodefaultlibs.  When the C archive was built
-        // with sanitizers, request the runtimes explicitly so the mixed test
-        // binary can resolve the C instrumentation helpers.
-        if rustflags.contains("address") {
+        let rust_sanitizers = rustflags
+            // Cargo encodes build-script flags with U+001F; directly supplied
+            // RUSTFLAGS uses ordinary whitespace.
+            .split(|separator: char| {
+                separator.is_whitespace() || separator == '\u{1f}'
+            })
+            .filter_map(|flag| flag.strip_prefix("-Zsanitizer="))
+            .flat_map(|sanitizers| sanitizers.split(','))
+            .collect::<Vec<_>>();
+
+        // Rust's compiler sanitizer supplies its own runtime. Do not also link
+        // GNU libasan/libubsan for sanitizers enabled with -Zsanitizer: those
+        // runtimes can be incompatible. C/C++ sanitizer flags arrive as
+        // -C link-arg=-fsanitize=..., which rust-lld does not expand into the
+        // native runtime libraries needed by instrumented C archives.
+        if rustflags.contains("address") && !rust_sanitizers.contains(&"address") {
             println!("cargo:rustc-link-lib=asan");
         }
-        if rustflags.contains("undefined") {
+        if rustflags.contains("undefined") && !rust_sanitizers.contains(&"undefined") {
             println!("cargo:rustc-link-lib=ubsan");
         }
     }

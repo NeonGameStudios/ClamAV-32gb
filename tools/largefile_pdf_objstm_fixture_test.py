@@ -185,6 +185,21 @@ def main():
             cases += 1
 
         for filter_name in ("raw", "flate", "asciihex-flate"):
+            path = os.path.join(directory, f"clean-{filter_name}.pdf")
+            layout = fixture.object_stream_layout(
+                "javascript", None, False, include_marker=False
+            )
+            expected = b"".join(fixture.decoded_chunks(layout))
+            metadata = fixture.build_fixture(
+                path, filter_name=filter_name, include_marker=False
+            )
+            verify_pdf(path, metadata, expected)
+            assert metadata["marker_present"] == 0
+            assert metadata["marker"] == ""
+            assert fixture.MARKER not in expected
+            cases += 1
+
+        for filter_name in ("raw", "flate", "asciihex-flate"):
             path = os.path.join(directory, f"encrypted-{filter_name}.pdf")
             layout = fixture.object_stream_layout("javascript", None, False)
             expected = b"".join(fixture.decoded_chunks(layout))
@@ -291,6 +306,22 @@ def main():
         assert fixture.MARKER in malformed_expected
         cases += 1
 
+        malformed_clean_path = os.path.join(directory, "malformed-no-marker.pdf")
+        malformed_clean_layout = fixture.object_stream_layout(
+            "javascript", None, True, include_marker=False
+        )
+        malformed_clean_expected = b"".join(
+            fixture.decoded_chunks(malformed_clean_layout)
+        )
+        malformed_clean = fixture.build_fixture(
+            malformed_clean_path, malformed=True, include_marker=False
+        )
+        verify_pdf(malformed_clean_path, malformed_clean, malformed_clean_expected)
+        assert malformed_clean["object_count"] == 3
+        assert malformed_clean["marker_present"] == 0
+        assert fixture.MARKER not in malformed_clean_expected
+        cases += 1
+
         large_path = os.path.join(directory, "materialized.pdf")
         decoded_size = 2 * fixture.CHUNK_SIZE + 123
         large_layout = fixture.object_stream_layout("opaque", decoded_size, False)
@@ -303,6 +334,14 @@ def main():
         )
         verify_pdf(large_path, large, large_expected)
         assert large["decoded_size"] == decoded_size
+        # Independently inspect the bytes recovered from the written stream:
+        # a successful fixture round-trip alone does not prove the marker is
+        # late enough to exercise a parser crossing both chunk boundaries.
+        large_decoded = decode_stream(read_stream(large_path, large), "raw")
+        marker_at = large_decoded.find(fixture.MARKER)
+        assert large_decoded.count(fixture.MARKER) == 1
+        assert marker_at >= 2 * fixture.CHUNK_SIZE
+        assert decoded_size - marker_at < len(fixture.MARKER) + 64
         assert os.stat(large_path).st_blocks * 512 >= os.path.getsize(large_path)
         cases += 1
 

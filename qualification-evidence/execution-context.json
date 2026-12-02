@@ -1,0 +1,135 @@
+{
+  "record_type": "clamav32gb-pcre-execution-context",
+  "record_status": "measurements-reconciled; stock-proof-validator-not-run",
+  "source": {
+    "candidate_manifest_sha256": "c9268d0b58fbc2c1f073ae7a37862aa3a8e9737813a87ed7497066807e5e03ff",
+    "candidate_package_sha256": "9d9564ad6eddba2803a674244bbc32609429a5eea432767d01b862a79f055922",
+    "build_identity_cmakecache_sha256": "d003532d6c45c295fe9c8f3672afae3d55b056f94fec1b1f3292fed3f8e503a8",
+    "scanner_sha256": "015ffe7c264b8af79fa6142d06e43638967f81327adebf64b1c606de9fac53aa",
+    "fixture": {
+      "remote_path": "/qualification/r12-v4-zip-exact-20261003-450fa681-disk-input.zip",
+      "bytes": 34359738368,
+      "sha256": "450fa6814ec1c650461db9ae0fad6288aaa6d220642a00c2421d381eca99d85a",
+      "hash_note": "Reused the previously source-bound fixture hash; the 32-GiB fixture was not rehashed during this reconciliation."
+    }
+  },
+  "execution_policy": {
+    "host": "sonic1",
+    "login_profile": "sonic1-camera-key",
+    "docker_image_id": "sha256:c0c10e2d6e6675c201dc657276543462de64896e53ae44cb9ba725a3a12d86df",
+    "moby_default_seccomp_source": "moby/profiles/seccomp v0.1.0",
+    "moby_default_seccomp_sha256": "614a10576200907b151a3d6dfc6f6dcbe13b38fb7f8ac3ae7db5cfa1ffaed57d",
+    "custom_seccomp_sha256": "d32813942626321b8d0dec02484d3748003fe75b8a9267cdea91157b3b38835b",
+    "custom_seccomp_delta": {
+      "only_added_rule": "userfaultfd: SCMP_ACT_ALLOW only when argument 0 equals 526337 (0x80801; O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY)",
+      "default_action": "unchanged from Moby default",
+      "unconfined": false
+    },
+    "memory_limit_bytes": 42949672960,
+    "memory_swap_limit_bytes": 42949672960,
+    "network": "none",
+    "root_filesystem_read_only": true,
+    "container_user": "1000:1000",
+    "additional_capabilities": [],
+    "source_mount_read_only": true,
+    "only_test_evidence_mount_read_write": true,
+    "temporary_filesystem": "512 MiB /tmp tmpfs; noexec,nosuid,nodev",
+    "host_sysctl_or_docker_daemon_changed": false,
+    "original_build_container_changed": false
+  },
+  "attempts": [
+    {
+      "run": "r1",
+      "container_id": "e28e6713ff6bd983577185b0b16e81af454c2e80edfbd38dfd0b061e43ec56fa",
+      "exit_code": 2,
+      "outcome": "Harness argument error: evidence root was passed twice. Scan did not launch. Stopped container and evidence directory retained."
+    },
+    {
+      "run": "r2-detection",
+      "mcp_ssh_job_id": "job_53acb0a6a1094d189147d51ab833d184",
+      "container_id": "16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "root_pid_in_private_namespace": 7,
+      "exit_code": 1,
+      "oom_killed": false,
+      "outcome": "Expected synthetic signature detection; container stopped."
+    },
+    {
+      "run": "r2-continuation",
+      "mcp_ssh_job_id": "job_89354acd53404d3abdff8a3a92e9552e",
+      "container_id": "362739be6e85d2310121912cd3532b98c8aff97985e1e753d",
+      "root_pid_in_private_namespace": 7,
+      "exit_code": 0,
+      "oom_killed": false,
+      "outcome": "Clean COMPLETE scan; container stopped."
+    }
+  ],
+  "runs": {
+    "detection": {
+      "mcp_ssh_job_id": "job_53acb0a6a1094d189147d51ab833d184",
+      "container_id": "16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:16545819a84b7705f939a657e410f606c72c650642c5189a1a8acda1bc527ddc",
+      "root_pid": 7
+    },
+    "continuation": {
+      "mcp_ssh_job_id": "job_89354acd53404d3abdff8a3a92e9552e",
+      "container_id": "362739be6e85d2310121912cd3532b98c8aff97985e1e753d",
+      "pid_namespace_mode": "private",
+      "pid_namespace_identity": "private-container:362739be6e85d2310121912cd3532b98c8aff97985e1e753d",
+      "root_pid": 7
+    }
+  },
+  "limits_and_observations": {
+    "whole_workload_rss_budget_kb": 33554432,
+    "pcre_phase_rss_budget_kb": 41943040,
+    "post_pcre_rss_limit_kb_exclusive": 12582912,
+    "exact_root_identity": {
+      "object_id": 0,
+      "recursion_level": 0,
+      "subject_bytes": 34359738368
+    },
+    "detection": {
+      "samples": 1563,
+      "whole_workload_peak_kb": 31839252,
+      "peak_phase": "pcre",
+      "peak_sequence": 1549,
+      "pcre_phase_peak_kb": 31839252,
+      "exact_root_post_pcre_peak_kb": 51236,
+      "all_objects_post_pcre_peak_kb": 51236
+    },
+    "continuation": {
+      "samples": 10090,
+      "whole_workload_peak_kb": 32023452,
+      "peak_phase": "pcre",
+      "peak_sequence": 10076,
+      "pcre_phase_peak_kb": 32023452,
+      "exact_root_post_pcre_peak_kb": 52112,
+      "all_objects_post_pcre_peak_kb": 129876,
+      "all_objects_post_pcre_peak_identity": {
+        "object_id": 2,
+        "recursion_level": 2,
+        "subject_bytes": 34359705207,
+        "sequence": 8707
+      }
+    },
+    "continuation_report": {
+      "completion": "COMPLETE",
+      "files_scanned": 3,
+      "logical_bytes": 68719476384,
+      "matcher_bytes": 103104386304,
+      "temporary_bytes": 68719410414,
+      "temporary_limit_bytes": 68719476736,
+      "temporary_headroom_bytes": 66322,
+      "skipped_operations": 0
+    },
+    "oom_events_peak": 0,
+    "oom_kill_events_peak": 0,
+    "detection_report_semantics_caveat": "status=0/status_name=No viruses detected coexists with verdict=2 and last_alert=PcreZipTail32G.UNOFFICIAL. The frozen verifier explicitly expects this combination; retain the caveat for a future report-schema review."
+  },
+  "verification_limits": [
+    "Raw per-run traces, resource rows, phase events, reports, and source/build hashes were reconciled. The stock full proof CLI was not run.",
+    "The frozen stock verifier requires detection and continuation root_pid values to differ. Both independent containers use private PID namespaces and their scanner root PID is 7, so that check would reject distinct processes based only on equal namespace-local numeric PIDs.",
+    "The stock verifier hashes every retained artifact including the 32-GiB fixture before reaching its cross-run PID check. Avoided that full fixture reread because the already-observed check mismatch makes a stock pass impossible without changing the verifier or execution topology.",
+    "This pair demonstrates the measured memory limits under the narrowly scoped seccomp profile; it does not validate the separate pager same-tick mutation cases, full capability matrix, production CVD, fanotify matrix, or release gate."
+  ]
+}

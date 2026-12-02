@@ -10,9 +10,20 @@
 #include <string.h>
 
 #include "clamav.h"
+#include "ram_owned_input.h"
 
 struct cl_engine;
 struct cli_ctx_tag;
+struct cli_deferred_root;
+
+/* Private alert storage. Rust evidence borrows these names. The originating
+ * report MUST outlive its scan context/evidence and all last-alert readers,
+ * including after merge. Merge copies result strings, not evidence lifetime.
+ * No pointer into a deferred stage is ever published to evidence. */
+struct cli_deferred_alert_storage {
+    struct cli_deferred_alert_storage *next;
+    char name[1];
+};
 
 struct cl_scan_report {
     uint32_t version;
@@ -33,11 +44,52 @@ struct cl_scan_report {
     cl_scan_report_metrics_t metrics;
     cl_scan_report_limits_t limits;
 
+    /* Saturating count of reported required-cleanup failures. Keep this
+     * separate from skipped work so an existing size-limit result cannot hide
+     * a later cleanup failure. Zero alone is not a cleanup-completion witness. */
+    uint64_t required_cleanup_failures;
+
+    /* Private one-process/one-consumed-scan observer receipt. Cumulative
+     * counters merge by maximum, never by addition. No native addresses. */
+    bool native_residency_owned;
+    uint64_t native_residency_counts[5]; /* total, complete, empty, refused, terminal */
+    bool native_residency_terminal;
+    bool native_residency_debt_known;
+    uint64_t native_residency_retained_obligation;
+    uint64_t native_residency_bridge[128];
+
     uint64_t started_usec;
     bool finalized;
     bool has_result;
     bool string_allocation_failed;
+    /* Private optional collector binding, not ownership. Must be resolved
+     * before generic merge; the report must outlive its active collector. */
+    struct cli_deferred_root *deferred_root_binding;
+    /* Additional publication storage capped at 1 MiB per report, retained
+     * across receipt allocation/merge failures until explicit report free. */
+    struct cli_deferred_alert_storage *deferred_publications;
+    size_t deferred_publication_bytes;
+    bool deferred_binding_owned; /* R6 detached metadata only, never a live ctx/map owner. */
+    /* Sticky also when merge could not copy receipts. A failed merge never
+     * transfers source ownership; metadata allocation loss remains CL_EMEM. */
+    cl_error_t deferred_required_failure;
+    cl_verdict_t deferred_verdict;
+    char *deferred_alert;
+    uint64_t deferred_alert_offset;
+    bool deferred_alert_offset_valid;
+    /* Owned bounded JSON array text, no shared mutable json-c objects. */
+    char *deferred_receipts_json;
+    size_t deferred_receipts_bytes;
+    struct roi_teardown_receipt ram_teardown; /* Value custody; independent of destroyed fmap. */
 };
+
+/* Private report consumer support; no callback/content reads. Fields above
+ * retain strong+required failure across finish/merge without doubling work.
+ * Callers own serialized report lifetime just as for existing report APIs. */
+void cli_scan_report_apply_deferred_failure(cl_scan_report_t *report);
+/* Capture before closing the configured borrowed namespace FD, also after
+ * finish/cleanup. Terminal changes completion, never erases a detection. */
+void cli_scan_report_capture_ram_residency(cl_scan_report_t *report);
 
 /* The library report retains configured-limit failures as incomplete. A
  * command-line/service front end may opt into treating the specific
@@ -138,6 +190,21 @@ void cli_scan_report_note_post_scan_failure(
     cl_scan_report_t *report,
     cl_error_t status,
     const char *reason);
+
+/* Count a failed required cleanup during an active scan without finalizing or
+ * changing its outcome. The caller must also mark the cli_ctx incomplete so
+ * ancestor caches and the eventual report retain the skipped-work state. */
+void cli_scan_report_count_required_cleanup_failure(cl_scan_report_t *report);
+
+/* After report finalization, expose failure of a required private cleanup even
+ * for detected scans. Preserve detections and their status/alert; completion
+ * and skipped-work metadata must prevent a qualification pass. Count failures
+ * independently even when preserving an earlier incomplete status/reason. */
+void cli_scan_report_note_required_cleanup_failure(
+    cl_scan_report_t *report,
+    cl_error_t status,
+    const char *reason);
+
 
 /* Combine finalized child reports for front ends that walk a directory.  The
  * destination remains mutable and is finalized by the owning front end when

@@ -191,7 +191,7 @@ def load_oracle(path: Path) -> dict[str, tuple[int, str, int, str, str, str, str
 def expected_workloads() -> dict[str, tuple[str, str, bool]]:
     expected = {}
 
-    for mode in ("scanreport", "contscanreport", "multiscanreport", "allmatchscan", "fildesreport", "instreamreport"):
+    for mode in ("scanreport", "contscanreport", "multiscanreport", "allmatchscanreport", "fildesreport", "instreamreport"):
         expected[f"production_cvd_{mode}"] = ("report", "production", False)
     expected["production-clamscan"] = ("cli", "production", True)
     for worker in (1, 2):
@@ -342,8 +342,14 @@ def load_report(path: Path, label: str) -> dict:
 
 def validate_report(report: dict, label: str, oracle_row: tuple) -> None:
     expected_size, _, expected_exit, expected_completion, expected_signature, expected_offset, expected_type = oracle_row
+    fuzzy_case = label == acceptance_cases.WHOLE_OBJECT_DETECTION_CASE[2]
+    if fuzzy_case and (
+        expected_completion != "DETECTION_TERMINATED" or expected_offset != "-" or
+        expected_signature not in acceptance_cases.FUZZY_IMAGE_ALERTS or expected_type != "CL_TYPE_PNG"
+    ):
+        fail(f"{label} lacks the exact whole-object fuzzy-image oracle contract")
     validate_outcome(f"{label} oracle", expected_exit, expected_completion, expected_signature)
-    if report.get("version") != 1:
+    if type(report.get("version")) is not int or report.get("version") != 1:
         fail(f"{label} report schema version is not 1")
     if report.get("completion") != expected_completion:
         fail(f"{label} report completion does not match the oracle")
@@ -360,6 +366,8 @@ def validate_report(report: dict, label: str, oracle_row: tuple) -> None:
     if report["logical_bytes"] > report["max_scan_size"]:
         fail(f"{label} report exceeds its declared logical-byte budget")
     last_alert = report.get("last_alert")
+    if fuzzy_case and last_alert not in acceptance_cases.FUZZY_IMAGE_ALERTS:
+        fail(f"{label} report alert does not exactly match the whole-object oracle")
     if expected_signature == "-":
         if last_alert not in (None, "") or report.get("verdict") not in (0, 1):
             fail(f"{label} clean report contains an unexpected alert or verdict")
@@ -369,9 +377,14 @@ def validate_report(report: dict, label: str, oracle_row: tuple) -> None:
         fail(f"{label} report alert does not exactly match the oracle")
     elif report.get("verdict") not in (2, 3):
         fail(f"{label} detection report does not carry a non-clean verdict")
-    elif type(report.get("last_alert_offset")) is not int or report["last_alert_offset"] < 0:
+    elif fuzzy_case and report.get("last_alert_offset") is not None:
+        fail(f"{label} whole-object fuzzy-image report unexpectedly carries a byte offset")
+    elif expected_offset == "-" and not fuzzy_case:
+        fail(f"{label} has no approved non-positional alert contract")
+    elif not fuzzy_case and (type(report.get("last_alert_offset")) is not int or report["last_alert_offset"] < 0):
         fail(f"{label} detection report does not carry a native-width alert offset")
-    elif report["last_alert_offset"] != int(expected_offset):
+    elif not fuzzy_case and (not acceptance_cases.NONNEGATIVE_RE.fullmatch(expected_offset) or
+                            report["last_alert_offset"] != int(expected_offset)):
         fail(f"{label} report alert offset does not exactly match the oracle")
     if expected_completion == "DETECTION_TERMINATED" and report["status"] not in (0, 1):
         fail(f"{label} report status is invalid for a detection")
